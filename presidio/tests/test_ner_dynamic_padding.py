@@ -1,0 +1,371 @@
+"""Unit and contract tests for opt-in NER dynamic sequence padding."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import httpx
+import numpy as np
+import pytest
+
+from presidio import analyzer_server
+from presidio.model_artifact import ModelFile, ModelManifest
+from presidio.model_contract import (
+    DYNAMIC_PADDING_ENV,
+    INPUT_NAMES,
+    MODEL_ID,
+    MODEL_REVISION,
+    MODEL_VARIANT,
+    SEQUENCE_LENGTH,
+    parse_dynamic_padding,
+    validate_triton_config,
+)
+from presidio.model_profiles import PROFILES
+from presidio.ner.backend_settings import BackendSettings
+from presidio.ner.triton_model import TritonModel, label_digest
+from presidio.ner.triton_recognizer import (
+    EXPECTED_ID2LABEL,
+    MAX_CONTENT_TOKENS,
+    NERConfigurationError,
+    TritonNERRecognizer,
+)
+from presidio.tests.test_ner import FakeTokenizer
+from presidio.tests.test_onnx_artifact import fixture_metadata
+
+
+def _dynamic_fixture_model(*, dynamic_padding: bool, dynamic_export: bool = True, dynamic_dims: bool = True):
+    manifest = ModelManifest(
+        PROFILES["tiny2"].model_id,
+        PROFILES["tiny2"].revision,
+        "BertForTokenClassification",
+        "test",
+        "test",
+        (
+            ModelFile("model.safetensors", 1, "a" * 64),
+            ModelFile("tokenizer.json", 1, "b" * 64),
+        ),
+    )
+    config = {
+        "architectures": ["BertForTokenClassification"],
+        "id2label": EXPECTED_ID2LABEL,
+    }
+    params = {
+        "source_model_sha256": "a" * 64,
+        "tokenizer_sha256": "b" * 64,
+        "label_contract_sha256": label_digest(EXPECTED_ID2LABEL),
+        "precision": "fp32",
+        "model_profile": "tiny2",
+        "onnx_sha256": "c" * 64,
+    }
+    seq_dim = -1 if dynamic_dims else SEQUENCE_LENGTH
+    remote = {
+        "backend": "onnxruntime",
+        "max_batch_size": 32,
+        "parameters": {key: {"string_value": value} for key, value in params.items()},
+        "input": [
+            {"name": name, "data_type": "TYPE_INT64", "dims": [seq_dim]}
+            for name in INPUT_NAMES
+        ],
+        "output": [
+            {"name": "logits", "data_type": "TYPE_FP32", "dims": [seq_dim, 17]}
+        ],
+        "instance_group": [{"kind": "KIND_CPU"}],
+    }
+    state: dict = {"last_inputs": None, "all_shapes": [], "last_arrays": None}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/ready"):
+            return httpx.Response(200)
+        if request.url.path.endswith("/config"):
+            return httpx.Response(200, json=remote)
+        size = int(request.headers["Inference-Header-Content-Length"])
+        header = json.loads(request.content[:size])
+        state["last_inputs"] = header
+        shape = header["inputs"][0]["shape"]
+        state["all_shapes"].append(tuple(shape))
+        payload = request.content[size:]
+        offset = 0
+        arrays = {}
+        for item in header["inputs"]:
+            nbytes = item["parameters"]["binary_data_size"]
+            arrays[item["name"]] = np.frombuffer(
+                payload[offset : offset + nbytes], dtype="<i8"
+            ).reshape(item["shape"]).copy()
+            offset += nbytes
+        state["last_arrays"] = arrays
+        logits = np.zeros([*shape, 17], dtype="<f4")
+        logits[..., 0] = 5.0
+        out = {
+            "model_name": "tiny2",
+            "model_version": "1",
+            "outputs": [
+                {
+                    "name": "logits",
+                    "datatype": "FP32",
+                    "shape": list(logits.shape),
+                    "parameters": {"binary_data_size": logits.nbytes},
+                }
+            ],
+        }
+        encoded = json.dumps(out).encode()
+        return httpx.Response(
+            200,
+            content=encoded + logits.tobytes(),
+            headers={"Inference-Header-Content-Length": str(len(encoded))},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    trusted = dict(
+        schema_version=2,
+        model_profile="tiny2",
+        precision="fp32",
+        source_model_id=MODEL_ID,
+        source_revision=MODEL_REVISION,
+        source_variant=MODEL_VARIANT,
+        source_model_sha256="a" * 64,
+        tokenizer_sha256="b" * 64,
+        onnx_sha256="c" * 64,
+        label_contract_sha256=label_digest(EXPECTED_ID2LABEL),
+        sequence_length=SEQUENCE_LENGTH,
+        max_batch_size=32,
+        input_names=list(INPUT_NAMES),
+        opset=17,
+        source_files=[
+            dict(path=f.path, size=f.size, sha256=f.sha256) for f in manifest.files
+        ],
+        versions={
+            name: "test"
+            for name in (
+                "python",
+                "torch",
+                "transformers",
+                "onnx",
+                "onnxruntime",
+                "tokenizers",
+            )
+        },
+    )
+    if dynamic_export:
+        trusted["dynamic_sequence"] = True
+    model = TritonModel(
+        BackendSettings(backend="triton", url="http://test"),
+        manifest,
+        config,
+        client,
+        export_manifest=trusted,
+        dynamic_padding=dynamic_padding,
+    )
+    return model, state
+
+
+class _RecordingDynamicModel:
+    def __init__(self):
+        self.config = SimpleNamespace(
+            architectures=["BertForTokenClassification"],
+            id2label=dict(EXPECTED_ID2LABEL),
+        )
+        self.max_batch_size = 32
+        self.graph_digest = "c" * 64
+        self.client = SimpleNamespace(close=lambda: None)
+        self.calls: list[dict[str, np.ndarray]] = []
+
+    def ready(self):
+        return True
+
+    def close(self):
+        self.client.close()
+
+    def __call__(self, **kwargs):
+        self.calls.append({k: v.copy() for k, v in kwargs.items()})
+        batch, seq = kwargs["input_ids"].shape
+        logits = np.full((batch, seq, len(EXPECTED_ID2LABEL)), -10.0, dtype=np.float32)
+        logits[..., 0] = 10.0
+        return SimpleNamespace(logits=logits)
+
+
+def test_parse_dynamic_padding_defaults_to_false_and_validates():
+    assert parse_dynamic_padding(environ={}) is False
+    assert parse_dynamic_padding(environ={DYNAMIC_PADDING_ENV: ""}) is False
+    assert parse_dynamic_padding(environ={DYNAMIC_PADDING_ENV: "0"}) is False
+    assert parse_dynamic_padding(environ={DYNAMIC_PADDING_ENV: "1"}) is True
+    for bad in ("true", "false", "2", "yes", "on"):
+        with pytest.raises(ValueError, match=DYNAMIC_PADDING_ENV):
+            parse_dynamic_padding(environ={DYNAMIC_PADDING_ENV: bad})
+
+
+@pytest.mark.parametrize("env_value", [None, "0"])
+def test_default_behavior_is_fixed_386_padding(monkeypatch, env_value):
+    if env_value is None:
+        monkeypatch.delenv(DYNAMIC_PADDING_ENV, raising=False)
+    else:
+        monkeypatch.setenv(DYNAMIC_PADDING_ENV, env_value)
+    model, state = _dynamic_fixture_model(
+        dynamic_padding=False, dynamic_export=False, dynamic_dims=False
+    )
+    recognizer = TritonNERRecognizer(
+        tokenizer=FakeTokenizer([(0, 6)]),
+        model=model,
+        o_logit_bias=0.0,
+        span_postprocessing="none",
+    )
+    assert recognizer.runtime_info()["dynamic_padding"] is False
+    assert recognizer.analyze("Привет") == []
+    assert state["all_shapes"] == [(1, 386)]
+    assert state["last_inputs"]["inputs"][0]["parameters"]["binary_data_size"] == 386 * 8
+
+
+def test_dynamic_padding_short_text_sends_short_tensor(monkeypatch):
+    monkeypatch.setenv(DYNAMIC_PADDING_ENV, "1")
+    model, state = _dynamic_fixture_model(
+        dynamic_padding=True, dynamic_export=True, dynamic_dims=True
+    )
+    recognizer = TritonNERRecognizer(
+        tokenizer=FakeTokenizer([(0, 6)]),
+        model=model,
+        o_logit_bias=0.0,
+        span_postprocessing="none",
+    )
+    assert recognizer.runtime_info()["dynamic_padding"] is True
+    assert recognizer.analyze("Привет") == []
+    # 1 content token + [CLS] + [SEP] = 3 tokens (<< 386)
+    assert state["all_shapes"] == [(1, 3)]
+    assert state["last_inputs"]["inputs"][0]["parameters"]["binary_data_size"] == 3 * 8
+    assert state["last_arrays"]["attention_mask"].tolist() == [[1, 1, 1]]
+
+
+def test_dynamic_padding_pads_batch_to_batch_max_not_386():
+    model = _RecordingDynamicModel()
+    recognizer = TritonNERRecognizer(
+        tokenizer=FakeTokenizer([(0, 1)]),
+        model=model,
+        dynamic_padding=True,
+        o_logit_bias=0.0,
+        span_postprocessing="none",
+    )
+    recognizer._infer_window_batch(
+        [[10, 11], [20, 21, 22, 23, 24]],
+        [[(0, 1), (1, 2)], [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]],
+    )
+    assert len(model.calls) == 1
+    call = model.calls[0]
+    # Batch max is 5 content tokens + 2 special tokens = 7 (<< 386)
+    assert call["input_ids"].shape == (2, 7)
+    assert call["attention_mask"].tolist() == [
+        [1, 1, 1, 1, 0, 0, 0],
+        [1, 1, 1, 1, 1, 1, 1],
+    ]
+    assert call["token_type_ids"].tolist() == [[0] * 7, [0] * 7]
+
+
+def test_dynamic_padding_still_enforces_max_sequence_length():
+    model = _RecordingDynamicModel()
+    recognizer = TritonNERRecognizer(
+        tokenizer=FakeTokenizer([(0, 1)]),
+        model=model,
+        dynamic_padding=True,
+        o_logit_bias=0.0,
+        span_postprocessing="none",
+    )
+    too_long = list(range(MAX_CONTENT_TOKENS + 1))
+    offsets = [(i, i + 1) for i in range(MAX_CONTENT_TOKENS + 1)]
+    with pytest.raises(NERConfigurationError, match="content-token contract"):
+        recognizer._infer_window_batch([too_long], [offsets])
+
+    triton_model, _ = _dynamic_fixture_model(
+        dynamic_padding=True, dynamic_export=True, dynamic_dims=True
+    )
+    with pytest.raises(NERConfigurationError, match="1..386"):
+        triton_model(
+            **{name: np.zeros((1, 387), dtype=np.int64) for name in INPUT_NAMES}
+        )
+    with pytest.raises(NERConfigurationError, match="1..386"):
+        triton_model(
+            **{name: np.zeros((1, 0), dtype=np.int64) for name in INPUT_NAMES}
+        )
+
+
+def test_dynamic_padding_fails_closed_against_static_artifact_or_triton_config():
+    with pytest.raises(NERConfigurationError, match="dynamic sequence"):
+        _dynamic_fixture_model(
+            dynamic_padding=True, dynamic_export=False, dynamic_dims=True
+        )
+    with pytest.raises(NERConfigurationError, match="tensor contract"):
+        _dynamic_fixture_model(
+            dynamic_padding=True, dynamic_export=True, dynamic_dims=False
+        )
+
+
+def test_triton_entrypoint_dynamic_sequence_config_and_fail_closed(tmp_path, monkeypatch):
+    from presidio.triton_entrypoint import configure
+
+    _, metadata = fixture_metadata()
+    directory = tmp_path / "tiny2"
+    (directory / "1").mkdir(parents=True)
+    (directory / "1/model.onnx").write_bytes(b"synthetic-graph")
+    (directory / "export-manifest.json").write_text(json.dumps(metadata))
+
+    # Fail-closed if env enables dynamic padding for static export manifest
+    monkeypatch.setenv(DYNAMIC_PADDING_ENV, "1")
+    with pytest.raises(ValueError, match="dynamic sequence"):
+        configure(tmp_path)
+    assert not (directory / "config.pbtxt").exists()
+
+    # Succeeds and writes dims: [-1] when manifest declares dynamic_sequence=True
+    metadata["dynamic_sequence"] = True
+    (directory / "export-manifest.json").write_text(json.dumps(metadata))
+    configure(tmp_path)
+    config_text = (directory / "config.pbtxt").read_text()
+    assert config_text.count("dims: [-1]") == 3
+    assert "dims: [-1, 17]" in config_text
+
+    # And when env is 0, even dynamic-capable manifest stays on fixed 386
+    monkeypatch.setenv(DYNAMIC_PADDING_ENV, "0")
+    configure(tmp_path)
+    fixed_text = (directory / "config.pbtxt").read_text()
+    assert fixed_text.count("dims: [386]") == 3
+    assert "dims: [386, 17]" in fixed_text
+
+
+def test_validate_triton_config_distinguishes_fixed_and_dynamic_dims():
+    _, artifact = fixture_metadata()
+    expected = {
+        key: artifact[key]
+        for key in (
+            "source_model_sha256",
+            "tokenizer_sha256",
+            "label_contract_sha256",
+            "onnx_sha256",
+        )
+    }
+    expected.update(precision="fp32", model_profile="tiny2")
+    dynamic_config = {
+        "parameters": {key: {"string_value": value} for key, value in expected.items()},
+        "backend": "onnxruntime",
+        "max_batch_size": 32,
+        "input": [
+            {"name": name, "data_type": "TYPE_INT64", "dims": [-1]}
+            for name in INPUT_NAMES
+        ],
+        "output": [{"name": "logits", "data_type": "TYPE_FP32", "dims": [-1, 17]}],
+        "instance_group": [{"kind": "KIND_CPU"}],
+    }
+    assert validate_triton_config(dynamic_config, expected, dynamic_sequence=True) == 32
+    with pytest.raises(ValueError, match="tensor contract"):
+        validate_triton_config(dynamic_config, expected, dynamic_sequence=False)
+
+
+def test_analysis_signature_matches_for_unset_and_zero_and_differs_for_one(monkeypatch):
+    assert DYNAMIC_PADDING_ENV in analyzer_server.ANALYSIS_SIGNATURE_ENV_NAMES
+
+    monkeypatch.delenv(DYNAMIC_PADDING_ENV, raising=False)
+    sig_unset = analyzer_server._build_analysis_signature()
+
+    monkeypatch.setenv(DYNAMIC_PADDING_ENV, "0")
+    sig_zero = analyzer_server._build_analysis_signature()
+
+    monkeypatch.setenv(DYNAMIC_PADDING_ENV, "1")
+    sig_one = analyzer_server._build_analysis_signature()
+
+    assert sig_unset == sig_zero
+    assert sig_one != sig_zero

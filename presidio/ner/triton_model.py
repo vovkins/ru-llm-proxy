@@ -13,11 +13,11 @@ from .work_budget import check_work, remaining_seconds, work_scope
 try:
     from onnx_artifact import label_digest, load_export_manifest, validate_export_manifest
     from capacity import load_capacity_settings
-    from model_contract import validate_triton_config
+    from model_contract import SEQUENCE_LENGTH, parse_dynamic_padding, validate_triton_config
 except ImportError:
     from presidio.onnx_artifact import label_digest, load_export_manifest, validate_export_manifest
     from presidio.capacity import load_capacity_settings
-    from presidio.model_contract import validate_triton_config
+    from presidio.model_contract import SEQUENCE_LENGTH, parse_dynamic_padding, validate_triton_config
 
 HEADER_LIMIT = 65_536
 CONFIG_LIMIT = 262_144
@@ -44,12 +44,16 @@ def _json(data):
     return result
 
 class TritonModel:
-    def __init__(self, settings, manifest, config, client=None, *, export_manifest=None):
-        from .triton_recognizer import EXPECTED_ID2LABEL
+    def __init__(self, settings, manifest, config, client=None, *, export_manifest=None,
+                 dynamic_padding=None):
+        from .triton_recognizer import EXPECTED_ID2LABEL, NERConfigurationError
         self.settings = settings
         self.config = SimpleNamespace(**config)
+        self._dynamic_padding = parse_dynamic_padding(dynamic_padding)
         trusted = (load_export_manifest(source_manifest=manifest) if export_manifest is None
                    else validate_export_manifest(export_manifest, manifest))
+        if self._dynamic_padding and not trusted.get('dynamic_sequence', False):
+            raise NERConfigurationError('Dynamic padding requires an ONNX export with dynamic sequence axis')
         concurrency = load_capacity_settings().concurrency_limit
         self.client = client if client is not None else httpx.Client(
             timeout=settings.timeout, trust_env=False, follow_redirects=False,
@@ -195,7 +199,9 @@ class TritonModel:
     def _validate_contract(self, config):
         from .triton_recognizer import NERConfigurationError
         try:
-            maximum = validate_triton_config(config, self.expected)
+            maximum = validate_triton_config(
+                config, self.expected, dynamic_sequence=self._dynamic_padding
+            )
         except ValueError as error:
             raise NERConfigurationError(str(error)) from None
         if self.max_batch_size and maximum != self.max_batch_size:
@@ -220,9 +226,18 @@ class TritonModel:
         arrays = {name: np.ascontiguousarray(value, dtype='<i8')
                   for name, value in inputs.items()}
         shape = arrays['input_ids'].shape
+        valid_sequence = (
+            1 <= shape[1] <= SEQUENCE_LENGTH
+            if self._dynamic_padding
+            else shape[1] == SEQUENCE_LENGTH
+        )
         if (len(shape) != 2 or not 1 <= shape[0] <= self.max_batch_size or
-            shape[1] != 386 or any(item.shape != shape for item in arrays.values())):
-            raise NERConfigurationError('Triton input shape must be batch x386')
+            not valid_sequence or any(item.shape != shape for item in arrays.values())):
+            raise NERConfigurationError(
+                f'Triton input shape must be batch x1..{SEQUENCE_LENGTH}'
+                if self._dynamic_padding
+                else f'Triton input shape must be batch x{SEQUENCE_LENGTH}'
+            )
         header = {'inputs': [{'name': name, 'shape': list(value.shape), 'datatype': 'INT64',
                               'parameters': {'binary_data_size': value.nbytes}}
                              for name, value in arrays.items()],
@@ -238,7 +253,7 @@ class TritonModel:
             self._inflight += 1
         try:
             expected_shape = [shape[0], shape[1], 17]
-            expected_bytes = shape[0] * 386 * 17 * 4
+            expected_bytes = shape[0] * shape[1] * 17 * 4
             headers, body = self._request('POST', '/infer', limit=expected_bytes + HEADER_LIMIT,
                 binary_bytes=expected_bytes, content=body,
                 headers={'Content-Type': 'application/octet-stream',
