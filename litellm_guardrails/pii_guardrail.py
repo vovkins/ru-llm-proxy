@@ -706,6 +706,11 @@ PII_MAPPING_TTL_SECONDS = _get_int_env(
 )
 PII_GUARDRAIL_FAILURE_MODE = os.getenv("PII_GUARDRAIL_FAILURE_MODE", "fail_closed")
 PII_GUARDRAIL_MODE = os.getenv("PII_GUARDRAIL_MODE", "mask")
+PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS = os.getenv(
+    "PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS",
+    "false",
+)
+_PLACEHOLDER_TOKEN_RE = re.compile(r"<([A-Z][A-Z0-9_]*)_([1-9][0-9]*)>")
 PRE_EGRESS_POLICY_MODE = os.getenv("PRE_EGRESS_POLICY_MODE", "block")
 FINAL_PAYLOAD_LEAK_CHECK_MODE = os.getenv("FINAL_PAYLOAD_LEAK_CHECK_MODE", "block")
 REGULATED_TOPIC_POLICY_MODE = os.getenv("REGULATED_TOPIC_POLICY_MODE", "off")
@@ -915,6 +920,7 @@ class RuPIIGuardrail(CustomGuardrail):
         dictionary_substitutions_failure_mode: Optional[str] = None,
         dictionary_collision_resolution: str = "reject",
         mapping_ttl_seconds: Optional[int] = None,
+        deduplicate_placeholders: Optional[Union[str, bool]] = None,
         **kwargs,
     ):
         self._redis = None
@@ -925,6 +931,12 @@ class RuPIIGuardrail(CustomGuardrail):
             failure_mode or PII_GUARDRAIL_FAILURE_MODE
         )
         self.pii_mode = self._normalize_policy_mode(pii_mode or PII_GUARDRAIL_MODE)
+        self.deduplicate_placeholders = self._normalize_bool_setting(
+            deduplicate_placeholders
+            if deduplicate_placeholders is not None
+            else PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS,
+            default=False,
+        )
         self.pre_egress_policy_mode = self._normalize_pre_egress_policy_mode(
             pre_egress_policy_mode or PRE_EGRESS_POLICY_MODE
         )
@@ -3063,6 +3075,33 @@ class RuPIIGuardrail(CustomGuardrail):
                 raise ValueError("Analyzer returned an invalid entity")
         return entities
 
+    @staticmethod
+    def _build_value_to_placeholder_index(
+        mapping: dict[str, str],
+        *,
+        excluded_placeholders: Optional[set[str]] = None,
+    ) -> dict[tuple[str, str, str], str]:
+        """Index existing standard placeholders by (entity_type, provenance_kind, raw_value)."""
+        index: dict[tuple[str, str, str], str] = {}
+        excluded = excluded_placeholders or set()
+        json_numbers = getattr(mapping, "json_numbers", ())
+        json_strings = getattr(mapping, "json_strings", ())
+        for placeholder, raw_value in mapping.items():
+            if placeholder in excluded:
+                continue
+            match = _PLACEHOLDER_TOKEN_RE.fullmatch(placeholder)
+            if not match:
+                continue
+            entity_type = match.group(1)
+            if placeholder in json_numbers:
+                value_kind = "json_number"
+            elif placeholder in json_strings:
+                value_kind = "json_string"
+            else:
+                value_kind = "plain"
+            index.setdefault((entity_type, value_kind, raw_value), placeholder)
+        return index
+
     def _mask_text(
         self,
         text: str,
@@ -3070,13 +3109,16 @@ class RuPIIGuardrail(CustomGuardrail):
         entity_counts: Optional[dict[str, int]] = None,
         exclusion_spans: Optional[tuple[tuple[int, int], ...]] = None,
         reserved_placeholders=None,
+        value_to_placeholder: Optional[dict[tuple[str, str, str], str]] = None,
     ) -> tuple[str, dict[str, str]]:
-        """Mask text with unique placeholders and return placeholder mapping."""
+        """Mask text with unique (or deduplicated) placeholders and return placeholder mapping."""
         if not entities:
             return text, {}
 
         if entity_counts is None:
             entity_counts = {}
+        if value_to_placeholder is None and getattr(self, "deduplicate_placeholders", False):
+            value_to_placeholder = {}
         reserved_placeholders = set(reserved_placeholders or ()) | set(
             re.findall(r'<[A-Z][A-Z0-9_]*_[1-9][0-9]*>', text)
         )
@@ -3127,21 +3169,40 @@ class RuPIIGuardrail(CustomGuardrail):
             if start < last_end:
                 # Separate findings inside one numeric literal share one mask.
                 continue
-            placeholder = self._next_placeholder(entity_type, entity_counts)
-            while placeholder in reserved_placeholders:
+            raw_value = text[start:end]
+            if is_number:
+                value_kind = "json_number"
+                in_json_string = False
+                string_index = -1
+            else:
+                string_index = bisect_right(string_starts, start) - 1
+                in_json_string = string_index >= 0 and end <= strings[string_index][1]
+                value_kind = "json_string" if (in_json_string and '\\' in raw_value) else "plain"
+            dedup_key = (entity_type, value_kind, raw_value)
+            placeholder = (
+                value_to_placeholder.get(dedup_key)
+                if value_to_placeholder is not None
+                else None
+            )
+            if placeholder is None:
                 placeholder = self._next_placeholder(entity_type, entity_counts)
+                while placeholder in reserved_placeholders:
+                    placeholder = self._next_placeholder(entity_type, entity_counts)
+                if value_to_placeholder is not None:
+                    value_to_placeholder[dedup_key] = placeholder
             parts.append(text[last_end:start])
             parts.append(json.dumps(placeholder) if is_number else placeholder)
             if is_number:
-                mapping.add_number(placeholder, text[start:end])
+                if placeholder not in mapping:
+                    mapping.add_number(placeholder, raw_value)
             else:
-                index = bisect_right(string_starts, start) - 1
-                if index >= 0 and end <= strings[index][1] and '\\' in text[start:end]:
-                    mapping.add_string(placeholder, text[start:end])
-                else:
-                    mapping[placeholder] = text[start:end]
-                if (index >= 0 and end <= strings[index][1]
-                        and re.compile(r'[ \t\r\n]*:').match(text, strings[index][1] + 1)):
+                if placeholder not in mapping:
+                    if value_kind == "json_string":
+                        mapping.add_string(placeholder, raw_value)
+                    else:
+                        mapping[placeholder] = raw_value
+                if (in_json_string
+                        and re.compile(r'[ \t\r\n]*:').match(text, strings[string_index][1] + 1)):
                     mapping.json_keys.add(placeholder)
             last_end = end
 
@@ -4197,6 +4258,14 @@ class RuPIIGuardrail(CustomGuardrail):
             match.group() for text in provider_texts
             for match in re.finditer(r'<[A-Z][A-Z0-9_]*_[1-9][0-9]*>', text)
         }
+        value_to_placeholder = (
+            self._build_value_to_placeholder_index(
+                inherited_mapping,
+                excluded_placeholders=reserved_placeholders,
+            )
+            if self.deduplicate_placeholders
+            else None
+        )
         dictionary_preflight_done = False
         dictionary_request_plan = None
         blocked_entity_counts: dict[str, int] = {}
@@ -4341,8 +4410,13 @@ class RuPIIGuardrail(CustomGuardrail):
                     exclusion_spans=dictionary_result.replacement_spans,
                     reserved_placeholders=(reserved_placeholders
                                            | dictionary_mapping.keys() | full_mapping.keys()),
+                    value_to_placeholder=value_to_placeholder,
                 )
                 if mapping:
+                    mapping.json_keys.update(
+                        (pii_mapping.json_keys | full_mapping.json_keys)
+                        & mapping.keys()
+                    )
                     pii_mapping.update(mapping)
                     queue_update(target, field, content, masked_text)
                 elif provider_content != content:
