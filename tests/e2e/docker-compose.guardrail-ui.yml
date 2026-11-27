@@ -19,6 +19,9 @@ services:
     build:
       context: ../..
       dockerfile: litellm/Dockerfile
+    entrypoint: ["/app/.venv/bin/python", "/app/guardrail_spend_probe.py"]
+    ports:
+      - "${GUARDRAIL_SPEND_PROBE_PORT:-127.0.0.1:0}:8765"
     depends_on:
       db:
         condition: service_healthy
@@ -30,3 +33,4 @@ services:
       STORE_PROMPTS_IN_SPEND_LOGS: "${STORE_PROMPTS_IN_SPEND_LOGS:-false}"
     volumes:
       - ./litellm-config.guardrail-ui.yaml:/app/config.yaml:ro
+      - ./guardrail_spend_probe.py:/app/guardrail_spend_probe.py:ro

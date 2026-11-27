@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import http.client
 import json
@@ -48,13 +49,29 @@ def pg_row(compose, call_id):
     assert re.fullmatch(r"[a-f0-9-]{36}", call_id)
     sql = (
         'SELECT json_build_object(\'request_id\', request_id, \'status\', status, '
-        '\'metadata\', metadata)::text FROM "LiteLLM_SpendLogs" '
+        '\'metadata\', metadata, \'spend\', spend, '
+        '\'prompt_tokens\', prompt_tokens, \'completion_tokens\', completion_tokens, '
+        '\'total_tokens\', total_tokens, \'startTime\', "startTime", '
+        '\'endTime\', "endTime")::text FROM "LiteLLM_SpendLogs" '
         f"WHERE metadata->>'litellm_call_id' = '{call_id}'"
     )
     result = subprocess.check_output([*compose, "exec", "-T", "db", "psql", "-qtAX",
                                       "-U", "postgres", "-c", sql], text=True, timeout=15)
     lines = result.splitlines()
     assert len(lines) <= 1, f"duplicate spend rows for {call_id}"
+    return json.loads(lines[0]) if lines else None
+
+
+def pg_first_insert(compose, call_id):
+    assert re.fullmatch(r"[a-f0-9-]{36}", call_id)
+    sql = (
+        "SELECT spend_row::text FROM guardrail_spend_first_insert "
+        f"WHERE litellm_call_id = '{call_id}'"
+    )
+    result = subprocess.check_output([*compose, "exec", "-T", "db", "psql", "-qtAX",
+                                      "-U", "postgres", "-c", sql], text=True, timeout=15)
+    lines = result.splitlines()
+    assert len(lines) <= 1, f"duplicate first-insert witnesses for {call_id}"
     return json.loads(lines[0]) if lines else None
 
 
@@ -80,6 +97,28 @@ def mock_control(compose, path, payload=None):
         path, "-" if payload is None else json.dumps(payload),
     ], text=True, timeout=15)
     return json.loads(result)
+
+
+def probe_control(compose, path):
+    address = subprocess.check_output(
+        [*compose, "port", "litellm", "8765"], text=True, timeout=15,
+    ).strip().splitlines()[-1]
+    request = urllib.request.Request(
+        f"http://{address}{path}", data=None if path == "/state" else b"{}",
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
+def wait_probe_barrier(compose, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = probe_control(compose, "/state")
+        if state["barrier_entered"]:
+            return state
+        time.sleep(.05)
+    raise AssertionError("last post-call guardrail did not reach the spend probe barrier")
 
 
 def wait_mock_state(compose, key, *, closed=False, timeout=10):
@@ -112,25 +151,49 @@ def card_summary(cards):
 
 def wait_for_cards(base, compose, query, call_id, expected_count, label, *, ready=None):
     db = None
+    first = None
     api_rows = []
     db_cards = None
+    first_cards = None
     api_cards = None
     deadline = time.monotonic() + 45
     while True:
         db = pg_row(compose, call_id)
+        first = pg_first_insert(compose, call_id)
         api_rows = [row for row in get(base + "/spend/logs/ui?" + query)["data"]
                     if row.get("metadata", {}).get("litellm_call_id") == call_id]
         if db:
             db_cards = db["metadata"].get("guardrail_information") or []
+        if first:
+            first_cards = first["metadata"].get("guardrail_information") or []
         if len(api_rows) == 1:
             api_cards = api_rows[0]["metadata"].get("guardrail_information") or []
-        if (db and len(api_rows) == 1 and isinstance(db_cards, list) and isinstance(api_cards, list)
-                and len(db_cards) == expected_count and db_cards == api_cards
-                and (ready is None or ready(db_cards))):
+        native_complete = (
+            db and len(api_rows) == 1 and isinstance(db_cards, list) and isinstance(api_cards, list)
+            and len(db_cards) == expected_count and db_cards == api_cards
+            and (ready is None or ready(db_cards))
+        )
+        if native_complete:
+            assert first is not None, f"native row has no first-INSERT witness: {label} {call_id}"
+            stable_fields = (
+                "request_id", "status", "spend", "prompt_tokens",
+                "completion_tokens", "total_tokens",
+            )
+            changed = {
+                field: (first.get(field), db.get(field)) for field in stable_fields
+                if first.get(field) != db.get(field)
+            }
+            assert not changed, f"native spend fields changed after INSERT: {label} {changed}"
+            assert first.get("startTime") and first.get("endTime"), (label, call_id, "missing timestamps")
+            assert first_cards == db_cards, (
+                f"first INSERT differs from final row: {label} call={call_id} "
+                f"first={card_summary(first_cards)} final={card_summary(db_cards)}"
+            )
             return db, api_rows[0], db_cards
         if time.monotonic() > deadline:
             raise AssertionError(
                 f"missing or duplicate cards: {label} call={call_id} "
+                f"first_cards={card_summary(first_cards)} "
                 f"database_cards={card_summary(db_cards)} logs_count={len(api_rows)} "
                 f"logs_cards={card_summary(api_cards)}"
             )
@@ -276,9 +339,27 @@ def check_multiple_pre_guardrails(base, compose, query):
 
 def check_multiple_post_guardrails(base, compose, query):
     before = provider_requests(compose)
-    status, call_id, body = invoke(
-        base, "responses", True, ["test-mask", "test-post-secondary"], PERSON,
-    )
+    probe_control(compose, "/arm")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(
+            invoke, base, "responses", True, ["test-mask", "test-post-secondary"], PERSON,
+        )
+        try:
+            wait_probe_barrier(compose)
+            # Allow an incorrectly early native logging task to run while the
+            # final post-call decision is deliberately withheld.
+            time.sleep(.25)
+            events = probe_control(compose, "/state")["events"]
+            early_cards = [
+                card for event in events for card in event["guardrail_information"]
+            ]
+            assert not events, (
+                "spend was enqueued before the last post_call: "
+                + repr(card_summary(early_cards))
+            )
+        finally:
+            probe_control(compose, "/release")
+        status, call_id, body = pending.result()
     assert status == 200, status
     assert PERSON in body, "Responses SSE was not restored"
     assert "response.completed" in body, "Responses SSE did not complete"
@@ -307,7 +388,17 @@ def check_multiple_post_guardrails(base, compose, query):
     assert pre[0]["guardrail_status"] == "guardrail_intervened"
     assert all(card["guardrail_status"] == "success" for card in post)
     assert any(card["guardrail_action"] == "restored" for card in post)
-    print("PASS Responses SSE pre_call plus two distinct post_call cards", call_id, flush=True)
+    events = [
+        event for event in probe_control(compose, "/state")["events"]
+        if event["litellm_call_id"] == call_id
+    ]
+    assert len(events) == 1, f"expected one native enqueue, got {events}"
+    assert complete(events[0]["guardrail_information"]), card_summary(
+        events[0]["guardrail_information"]
+    )
+    for field in ("request_id", "spend", "prompt_tokens", "completion_tokens", "total_tokens"):
+        assert events[0][field] == db[field], (field, events[0][field], db[field])
+    print("PASS Responses SSE first INSERT follows both post_call cards", call_id, flush=True)
 
 
 def check_interrupted_stream(base, compose, query):
@@ -341,17 +432,23 @@ def check_interrupted_stream(base, compose, query):
     print("PASS Responses upstream interruption has one diagnostic row", call_id, flush=True)
 
 
-def check_client_cancel(base, compose, query):
+def check_client_cancel(base, compose, query, api):
     case_id = uuid.uuid4().hex[:16]
     parsed = urllib.parse.urlsplit(base)
     connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=15)
+    text = f"DISCONNECT_CASE_{case_id} SSE_CONTROLLED {PERSON}"
     payload = {
-        "model": "mock-chat", "guardrails": ["test-mask"], "stream": True,
-        "messages": [{"role": "user", "content": f"DISCONNECT_CASE_{case_id} SSE_CONTROLLED {PERSON}"}],
+        "model": "mock-chat" if api == "chat" else "mock-responses",
+        "guardrails": ["test-mask"], "stream": True,
     }
+    if api == "chat":
+        payload["messages"] = [{"role": "user", "content": text}]
+    else:
+        payload["input"] = text
+    path = "/v1/chat/completions" if api == "chat" else "/v1/responses"
     response = None
     try:
-        connection.request("POST", "/v1/chat/completions", body=json.dumps(payload), headers=HEADERS)
+        connection.request("POST", path, body=json.dumps(payload), headers=HEADERS)
         wait_mock_state(compose, f"provider:{case_id}")
         mock_control(compose, "/control/release", {"id": case_id, "phase": "provider"})
         mock_control(compose, "/control/release", {"id": case_id, "phase": "stream_first"})
@@ -361,9 +458,14 @@ def check_client_cancel(base, compose, query):
         assert call_id
         while True:
             line = response.readline()
-            assert line, "stream ended before the first text delta"
-            if line.startswith(b"data: ") and b"chat.completion.chunk" in line and b"content" in line:
+            assert line, f"{api} stream ended before the first text delta"
+            chat_delta = b"chat.completion.chunk" in line and b"content" in line
+            responses_delta = b"response.output_text.delta" in line and b"delta" in line
+            if line.startswith(b"data: ") and (chat_delta if api == "chat" else responses_delta):
                 break
+        # Disconnect at a defined provider boundary, not in the race between
+        # the first downstream yield and the upstream requesting its next hold.
+        wait_mock_state(compose, f"stream_text:{case_id}")
         try:
             connection.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -385,7 +487,7 @@ def check_client_cancel(base, compose, query):
                     and post[0].get("guardrail_status") == "guardrail_failed_to_respond")
 
         db, api_row, cards = wait_for_cards(
-            base, compose, query, call_id, 2, "client-cancelled Chat SSE", ready=diagnosed,
+            base, compose, query, call_id, 2, f"client-cancelled {api} SSE", ready=diagnosed,
         )
         assert_safe_log(db, api_row, cards, call_id)
         post = next(card for card in cards if card["guardrail_mode"] == "post_call")
@@ -394,7 +496,7 @@ def check_client_cancel(base, compose, query):
         while redis_mappings(compose) and time.monotonic() < deadline:
             time.sleep(.1)
         assert not redis_mappings(compose), "client cancellation left a Redis mapping"
-        print("PASS client cancellation updates native row and cleans Redis", call_id, flush=True)
+        print(f"PASS client-cancelled {api} SSE has one native row and cleans Redis", call_id, flush=True)
     finally:
         if response is not None:
             response.close()
@@ -464,12 +566,7 @@ def check_mapping_load_failure(base, compose, query):
             pass
 
 
-def check(base, compose):
-    start = (datetime.datetime.now(datetime.timezone.utc) -
-             datetime.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
-    end = (datetime.datetime.now(datetime.timezone.utc) +
-           datetime.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
-    query = urllib.parse.urlencode({"start_date": start, "end_date": end})
+def check_core(base, compose, query):
     for api in ("chat", "responses"):
         for stream in (False, True):
             for guardrail, text, expected_status, pre_action in (
@@ -505,18 +602,43 @@ def check(base, compose):
                     assert db_cards[1]["guardrail_status"] == "success"
                 print("PASS", api, "stream" if stream else "plain", pre_action, call_id, flush=True)
 
-    check_dictionary_card(base, compose, query)
-    check_forged_metadata(base, compose, query)
-    check_multiple_pre_guardrails(base, compose, query)
-    check_multiple_post_guardrails(base, compose, query)
-    check_interrupted_stream(base, compose, query)
-    check_client_cancel(base, compose, query)
-    check_mapping_load_failure(base, compose, query)
+
+def check(base, compose, scenario=None):
+    start = (datetime.datetime.now(datetime.timezone.utc) -
+             datetime.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    end = (datetime.datetime.now(datetime.timezone.utc) +
+           datetime.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    query = urllib.parse.urlencode({"start_date": start, "end_date": end})
+    if scenario in (None, "core"):
+        check_core(base, compose, query)
+    if scenario in (None, "dictionary"):
+        check_dictionary_card(base, compose, query)
+    if scenario in (None, "forged"):
+        check_forged_metadata(base, compose, query)
+    if scenario in (None, "multiple-pre"):
+        check_multiple_pre_guardrails(base, compose, query)
+    if scenario in (None, "multiple-post"):
+        check_multiple_post_guardrails(base, compose, query)
+    if scenario in (None, "interrupted"):
+        check_interrupted_stream(base, compose, query)
+    repetitions = int(os.getenv("GUARDRAIL_DISCONNECT_REPETITIONS", "8"))
+    assert repetitions > 0
+    for api in ("chat", "responses"):
+        selected = f"disconnect-{api}"
+        if scenario in (None, selected):
+            for _ in range(repetitions):
+                check_client_cancel(base, compose, query, api)
+    if scenario in (None, "mapping-failure"):
+        check_mapping_load_failure(base, compose, query)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--scenario", choices=(
+        "core", "dictionary", "forged", "multiple-pre", "multiple-post",
+        "interrupted", "disconnect-chat", "disconnect-responses", "mapping-failure",
+    ))
     parser.add_argument("base")
     parser.add_argument("compose", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    check(args.base, args.compose)
+    check(args.base, args.compose, args.scenario)

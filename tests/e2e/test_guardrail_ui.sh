@@ -13,6 +13,10 @@ run_suite() {
     "${compose[@]}" up --build -d --wait
     base="http://$("${compose[@]}" port litellm 4000)"
     curl --retry 60 --retry-delay 1 --retry-all-errors -fsS "$base/health/liveliness" >/dev/null
+    # LiteLLM creates its schema during startup; install the first-INSERT witness
+    # only in this disposable functional database, before any measured request.
+    "${compose[@]}" exec -T db psql -v ON_ERROR_STOP=1 -U postgres \
+        < "$root/tests/e2e/guardrail_spend_snapshot.sql"
     python3 "$root/tests/e2e/check_guardrail_spend.py" "$base" "${compose[@]}"
     node "$root/tests/e2e/check_guardrail_ui.cjs" "$base"
     if test "$STORE_PROMPTS_IN_SPEND_LOGS" = false; then
