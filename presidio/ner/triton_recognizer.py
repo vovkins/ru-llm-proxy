@@ -12,7 +12,7 @@ import time
 import numpy as np
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from presidio_analyzer import RecognizerResult
 
@@ -104,6 +104,15 @@ EXPECTED_ID2LABEL = {
     15: "B-CONTRACT_NUMBER",
     16: "I-CONTRACT_NUMBER",
 }
+
+
+@dataclass(frozen=True)
+class NERBatchItem:
+    """One text fragment submitted to TritonNERRecognizer.analyze_batch."""
+
+    text: str
+    protected_spans: tuple[tuple[int, int], ...] | None = None
+    boundary_context: BoundaryContext | None = None
 
 
 class NERConfigurationError(RuntimeError):
@@ -894,6 +903,74 @@ class TritonNERRecognizer:
         )
         return results
 
+    def analyze_batch(
+        self,
+        items: Sequence[NERBatchItem],
+        *,
+        score_threshold: float = 0.35,
+        entities: Optional[list[str]] = None,
+        telemetry_callback: Callable[[NERInferenceTelemetry], None] | None = None,
+        cancellation_event: threading.Event | None = None,
+    ) -> list[list[RecognizerResult]]:
+        """Analyze multiple independent text items with shared Triton window batches."""
+        started_at = time.perf_counter()
+        if not items:
+            return []
+        if not should_run_ner(entities, score_threshold):
+            self._emit_inference_telemetry(
+                telemetry_callback,
+                outcome="skipped",
+                started_at=started_at,
+                windows_processed=0,
+            )
+            return [[] for _ in items]
+
+        try:
+            with work_scope(cancellation=cancellation_event):
+                results, windows_processed, input_tokens = self._analyze_batch_required(
+                    items,
+                    score_threshold=score_threshold,
+                    entities=entities,
+                    cancellation_event=cancellation_event,
+                )
+        except NERInferenceCancelled:
+            raise
+        except NERBackendError as error:
+            self._emit_inference_telemetry(
+                telemetry_callback,
+                outcome=(
+                    "failure"
+                    if isinstance(error, NERProcessingError)
+                    else "unavailable"
+                ),
+                started_at=started_at,
+                windows_processed=error.windows_processed,
+                input_tokens=0,
+                failure_phase=error.phase,
+                failure_class=error.failure_class,
+            )
+            raise
+        except Exception:
+            self._emit_inference_telemetry(
+                telemetry_callback,
+                outcome="failure",
+                started_at=started_at,
+                windows_processed=0,
+                input_tokens=0,
+                failure_phase=self.failure_phase() or "readiness",
+                failure_class=self.failure_class() or "unexpected_failure",
+            )
+            raise
+
+        self._emit_inference_telemetry(
+            telemetry_callback,
+            outcome="success",
+            started_at=started_at,
+            windows_processed=windows_processed,
+            input_tokens=input_tokens,
+        )
+        return results
+
     @property
     def boundary_recheck_enabled(self) -> bool:
         return self._boundary_recheck == RECHECK_SHELL_PROMPT
@@ -983,8 +1060,229 @@ class TritonNERRecognizer:
             )
             raise error from exc
         requested_entities = _normalize_requested_entities(entities)
+        results, windows_processed = self._finalize_item_predictions(
+            normalized,
+            window_predictions=window_predictions,
+            window_input=getattr(window_analysis, "window_input", None),
+            windows_processed=windows_processed,
+            score_threshold=score_threshold,
+            requested_entities=requested_entities,
+            cancellation_event=cancellation_event,
+            protected_spans=protected_spans,
+            context=context,
+            document_edges=document_edges,
+        )
+        try:
+            self.require_ready()
+        except NERUnavailableError as error:
+            raise NERUnavailableError(
+                phase=error.phase,
+                failure_class=error.failure_class,
+                windows_processed=windows_processed,
+            ) from None
+        return results, windows_processed, input_tokens
+
+    def _analyze_batch_required(
+        self,
+        items: Sequence[NERBatchItem],
+        *,
+        score_threshold: float,
+        entities: Optional[list[str]],
+        cancellation_event: threading.Event | None,
+    ) -> tuple[list[list[RecognizerResult]], int, int]:
+        _raise_if_cancelled(cancellation_event)
+        if self._state == NER_STATE_FAILED:
+            self.require_ready()
+        if not self.is_ready():
+            self.load_model()
+
+        prepared_items: list[tuple[Any, BoundaryContext, tuple[bool, bool], list[int], list[tuple[int, int]], tuple[TokenWindow, ...], tuple[tuple[int, int], ...] | None]] = []
+        unique_windows: dict[tuple[int, ...], tuple[list[int], list[tuple[int, int]]]] = {}
+        unique_keys: list[tuple[int, ...]] = []
+        item_window_refs: list[list[tuple[TokenWindow, tuple[int, ...], list[tuple[int, int]]]]] = []
+        input_tokens = 0
+
+        for item in items:
+            _raise_if_cancelled(cancellation_event)
+            try:
+                normalized = normalize_for_ner(item.text)
+            except Exception as exc:
+                raise NERProcessingError(
+                    phase="normalization",
+                    failure_class="normalization_failed",
+                    windows_processed=0,
+                ) from exc
+            context = item.boundary_context or BoundaryContext(BoundaryValues(item.text))
+            document_edges = (
+                context.offset == 0,
+                context.offset + len(item.text) == len(context.values.text),
+            )
+            try:
+                input_ids, offsets, windows = self._prepare_window_input(normalized.text)
+            except NERInferenceCancelled:
+                raise
+            except NERBackendError as error:
+                self._mark_failed_if_service_wide(error)
+                raise
+            except Exception as exc:
+                error = NERProcessingError(
+                    phase="inference",
+                    failure_class="unexpected_failure",
+                    windows_processed=0,
+                )
+                self._mark_failed(
+                    phase=error.phase,
+                    failure_class=error.failure_class,
+                    clear_components=False,
+                )
+                raise error from exc
+            input_tokens += len(input_ids)
+            refs: list[tuple[TokenWindow, tuple[int, ...], list[tuple[int, int]]]] = []
+            for window in windows:
+                window_ids = input_ids[window.start_token : window.end_token]
+                window_offsets = offsets[window.start_token : window.end_token]
+                key = tuple(window_ids)
+                if key not in unique_windows:
+                    unique_windows[key] = (window_ids, window_offsets)
+                    unique_keys.append(key)
+                refs.append((window, key, window_offsets))
+            prepared_items.append(
+                (normalized, context, document_edges, input_ids, offsets, windows, item.protected_spans)
+            )
+            item_window_refs.append(refs)
+
+        # Group unique windows by token length so batched calls have minimal padding
+        # while remaining 100% mathematically identical to per-window inference.
+        ordered_keys = sorted(unique_keys, key=len)
+        unique_predictions: dict[tuple[int, ...], list[TokenPrediction]] = {}
+        windows_processed = 0
+        for batch_start in range(0, len(ordered_keys), self._inference_batch_size):
+            _raise_if_cancelled(cancellation_event)
+            batch_keys = ordered_keys[batch_start : batch_start + self._inference_batch_size]
+            try:
+                batch_predictions = self._infer_window_batch(
+                    [unique_windows[key][0] for key in batch_keys],
+                    [unique_windows[key][1] for key in batch_keys],
+                )
+            except NERBackendError as error:
+                error.windows_processed += windows_processed
+                self._mark_failed_if_service_wide(error)
+                raise
+            except NERInferenceCancelled:
+                raise
+            except Exception as exc:
+                error = NERProcessingError(
+                    phase="inference",
+                    failure_class="forward_pass_failed",
+                    windows_processed=windows_processed,
+                )
+                self._mark_failed_if_service_wide(error)
+                raise error from exc
+            if len(batch_predictions) != len(batch_keys):
+                error = NERUnavailableError(
+                    phase="inference",
+                    failure_class="triton_contract_invalid",
+                    windows_processed=windows_processed,
+                )
+                self._mark_failed_if_service_wide(error)
+                raise error
+            for key, token_predictions in zip(batch_keys, batch_predictions):
+                if len(token_predictions) != len(key):
+                    error = NERUnavailableError(
+                        phase="inference",
+                        failure_class="triton_contract_invalid",
+                        windows_processed=windows_processed,
+                    )
+                    self._mark_failed_if_service_wide(error)
+                    raise error
+                unique_predictions[key] = token_predictions
+                windows_processed += 1
+            _raise_if_cancelled(cancellation_event)
+
+        requested_entities = _normalize_requested_entities(entities)
+        all_results: list[list[RecognizerResult]] = []
+        for (normalized, context, document_edges, input_ids, offsets, windows, protected_spans), refs in zip(
+            prepared_items, item_window_refs
+        ):
+            _raise_if_cancelled(cancellation_event)
+            token_count = len(input_ids)
+            window_predictions: list[WindowEntityPrediction] = []
+            for window, key, window_offsets in refs:
+                template = unique_predictions[key]
+                token_predictions = [
+                    TokenPrediction(
+                        label=pred.label,
+                        start=start,
+                        end=end,
+                        score=pred.score,
+                    )
+                    for pred, (start, end) in zip(template, window_offsets)
+                ]
+                first_start = offsets[window.start_token][0]
+                last_end = offsets[window.end_token - 1][1]
+                try:
+                    decoded_entities = decode_bio_predictions(token_predictions)
+                except Exception as exc:
+                    raise NERProcessingError(
+                        phase="decoding",
+                        failure_class="bio_decoding_failed",
+                        windows_processed=windows_processed,
+                    ) from exc
+                for entity in decoded_entities:
+                    window_predictions.append(
+                        WindowEntityPrediction(
+                            entity=entity,
+                            window_index=window.index,
+                            touches_left_boundary=(
+                                (window.start_token > 0 or not document_edges[0])
+                                and entity.start <= first_start
+                            ),
+                            touches_right_boundary=(
+                                (window.end_token < token_count or not document_edges[1])
+                                and entity.end >= last_end
+                            ),
+                        )
+                    )
+            item_results, windows_processed = self._finalize_item_predictions(
+                normalized,
+                window_predictions=window_predictions,
+                window_input=(input_ids, offsets, windows),
+                windows_processed=windows_processed,
+                score_threshold=score_threshold,
+                requested_entities=requested_entities,
+                cancellation_event=cancellation_event,
+                protected_spans=protected_spans,
+                context=context,
+                document_edges=document_edges,
+            )
+            all_results.append(item_results)
+
+        try:
+            self.require_ready()
+        except NERUnavailableError as error:
+            raise NERUnavailableError(
+                phase=error.phase,
+                failure_class=error.failure_class,
+                windows_processed=windows_processed,
+            ) from None
+        return all_results, windows_processed, input_tokens
+
+    def _finalize_item_predictions(
+        self,
+        normalized: Any,
+        *,
+        window_predictions: list[WindowEntityPrediction],
+        window_input: Any,
+        windows_processed: int,
+        score_threshold: float,
+        requested_entities: set[str] | None,
+        cancellation_event: threading.Event | None,
+        protected_spans: tuple[tuple[int, int], ...] | None,
+        context: BoundaryContext,
+        document_edges: tuple[bool, bool],
+    ) -> tuple[list[RecognizerResult], int]:
         supporting_name_spans = (
-            tuple((context.start, context.end) for context in name_context_evidence(normalized.text))
+            tuple((ctx.start, ctx.end) for ctx in name_context_evidence(normalized.text))
             if requested_entities and requested_entities & {"PERSON", "ORGANIZATION"}
             else ()
         )
@@ -1004,7 +1302,6 @@ class TritonNERRecognizer:
             ) from exc
         if window_merge.cut:
             try:
-                window_input = getattr(window_analysis, "window_input", None)
                 recovery, extra_windows = self._recover_window_boundaries(
                     normalized.text, window_merge.cut, window_input=window_input,
                     cancellation_event=cancellation_event, document_edges=document_edges,
@@ -1160,15 +1457,7 @@ class TritonNERRecognizer:
                 )
             )
         results.sort(key=lambda r: (r.start, r.end, r.entity_type))
-        try:
-            self.require_ready()
-        except NERUnavailableError as error:
-            raise NERUnavailableError(
-                phase=error.phase,
-                failure_class=error.failure_class,
-                windows_processed=windows_processed,
-            ) from None
-        return results, windows_processed, input_tokens
+        return results, windows_processed
 
     def _boundary_result(self, entity, start, end, *, entity_type=None, additive=False):
         metadata = {

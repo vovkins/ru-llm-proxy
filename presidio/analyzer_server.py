@@ -48,6 +48,7 @@ from ner import (
     NERInferenceTelemetry,
     NERProcessingError,
 )
+from ner.triton_recognizer import NERBatchItem
 from ner.work_budget import (
     BUDGET_HEADER, CURRENT_BUDGET, check_work, parse_budget, remaining_seconds, work_scope,
 )
@@ -988,6 +989,7 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
             protected = None
             if recheck_enabled:
                 protected = sorted((r.start, r.end) for r in results)
+            scalar_jobs = []
             for scalar in argument_view.scalars:
                 check()
                 offsets = scalar.compact_offsets
@@ -1004,11 +1006,56 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                         for left, right in protected
                         if offsets[chunk.start] <= left < right <= offsets[chunk.end]
                     )
+                    scalar_jobs.append((offsets, value, chunk, boundaries, chunk_spans))
+
+            use_batch = (
+                hasattr(ner_recognizer, "analyze_batch")
+                and "analyze" not in getattr(ner_recognizer, "__dict__", {})
+            )
+            if use_batch and scalar_jobs:
+                check()
+                batch_items = [
+                    NERBatchItem(
+                        text=value[chunk.start:chunk.end],
+                        protected_spans=chunk_spans if recheck_enabled else None,
+                        boundary_context=BoundaryContext(
+                            boundaries, chunk.start, person_window, requested_entities=requested_entities,
+                        ),
+                    )
+                    for _offsets, value, chunk, boundaries, chunk_spans in scalar_jobs
+                ]
+                batch_results = ner_recognizer.analyze_batch(
+                    batch_items,
+                    score_threshold=request.score_threshold,
+                    entities=ner_entities,
+                    telemetry_callback=capture_ner_telemetry,
+                    cancellation_event=cancellation_event,
+                )
+                check()
+                for (offsets, value, chunk, _boundaries, _chunk_spans), ner_results in zip(
+                    scalar_jobs, batch_results
+                ):
+                    for raw_result in ner_results:
+                        if not _is_complete_chunk_result(raw_result, chunk, len(value)):
+                            continue
+                        result = _shift_recognizer_result(raw_result, chunk.start)
+                        if not 0 <= result.start < result.end <= len(value):
+                            raise NERProcessingError(
+                                phase="postprocessing",
+                                failure_class="span_postprocessing_failed",
+                            )
+                        result.start, result.end = offsets[result.start], offsets[result.end]
+                        results.append(result)
+            else:
+                for offsets, value, chunk, boundaries, chunk_spans in scalar_jobs:
                     for result in analyze_ner_chunk(
                         value[chunk.start:chunk.end], chunk, len(value), boundaries, chunk_spans,
                     ):
                         if not 0 <= result.start < result.end <= len(value):
-                            raise NERProcessingError(phase="postprocessing", failure_class="span_postprocessing_failed")
+                            raise NERProcessingError(
+                                phase="postprocessing",
+                                failure_class="span_postprocessing_failed",
+                            )
                         result.start, result.end = offsets[result.start], offsets[result.end]
                         results.append(result)
 
