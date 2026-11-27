@@ -53,9 +53,17 @@ except ImportError:
     )
 
 try:
-    from model_contract import DYNAMIC_PADDING_ENV, parse_dynamic_padding
+    from model_contract import (
+        DYNAMIC_PADDING_ENV,
+        bucket_sequence_length,
+        parse_dynamic_padding,
+    )
 except ImportError:
-    from presidio.model_contract import DYNAMIC_PADDING_ENV, parse_dynamic_padding
+    from presidio.model_contract import (
+        DYNAMIC_PADDING_ENV,
+        bucket_sequence_length,
+        parse_dynamic_padding,
+    )
 
 try:
     from model_profiles import (
@@ -2117,7 +2125,11 @@ class TritonNERRecognizer:
         maximum_length = max(len(item) for item in prepared_batches)
         if maximum_length > MAX_CONTENT_TOKENS + 2:
             raise NERConfigurationError('Triton window exceeds content-token contract')
-        if not self._dynamic_padding:
+        if self._dynamic_padding:
+            maximum_length = bucket_sequence_length(
+                maximum_length, MAX_CONTENT_TOKENS + 2
+            )
+        else:
             maximum_length = MAX_CONTENT_TOKENS + 2
         padded_ids = []
         padded_attention = []

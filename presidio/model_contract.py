@@ -36,6 +36,7 @@ SEQUENCE_LENGTH = 386
 MAX_BATCH_SIZE = 32
 ONNX_OPSET = 17
 DYNAMIC_PADDING_ENV = "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING"
+DYNAMIC_PADDING_BUCKETS = (32, 64, 128, 256, 386, 514, 768, 1026)
 INPUT_NAMES = ("input_ids", "attention_mask", "token_type_ids")
 EXPECTED_ID2LABEL = {
     0: "O", 1: "B-PERSON", 2: "I-PERSON",
@@ -62,6 +63,16 @@ def parse_dynamic_padding(value=None, environ=None) -> bool:
         if stripped == "1":
             return True
     raise ValueError(f"{DYNAMIC_PADDING_ENV} must be 0 or 1")
+
+
+def bucket_sequence_length(length: int, max_sequence_length: int = SEQUENCE_LENGTH) -> int:
+    """Round dynamic sequence length up to a small fixed bucket for Triton batching."""
+    if not 1 <= length <= max_sequence_length:
+        raise ValueError(f"Sequence length must be in 1..{max_sequence_length}")
+    for bucket in DYNAMIC_PADDING_BUCKETS:
+        if length <= bucket <= max_sequence_length:
+            return bucket
+    return max_sequence_length
 
 
 def validate_triton_config(config, expected, *, dynamic_sequence=False):

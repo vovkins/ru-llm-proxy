@@ -228,13 +228,13 @@ def test_dynamic_padding_short_text_sends_short_tensor(monkeypatch):
     )
     assert recognizer.runtime_info()["dynamic_padding"] is True
     assert recognizer.analyze("Привет") == []
-    # 1 content token + [CLS] + [SEP] = 3 tokens (<< 386)
-    assert state["all_shapes"] == [(1, 3)]
-    assert state["last_inputs"]["inputs"][0]["parameters"]["binary_data_size"] == 3 * 8
-    assert state["last_arrays"]["attention_mask"].tolist() == [[1, 1, 1]]
+    # 1 content token + [CLS] + [SEP] = 3 tokens -> quantized to smallest bucket 32 (<< 386)
+    assert state["all_shapes"] == [(1, 32)]
+    assert state["last_inputs"]["inputs"][0]["parameters"]["binary_data_size"] == 32 * 8
+    assert state["last_arrays"]["attention_mask"].tolist() == [[1, 1, 1] + [0] * 29]
 
 
-def test_dynamic_padding_pads_batch_to_batch_max_not_386():
+def test_dynamic_padding_pads_batch_to_bucketed_length_not_386():
     model = _RecordingDynamicModel()
     recognizer = TritonNERRecognizer(
         tokenizer=FakeTokenizer([(0, 1)]),
@@ -249,13 +249,61 @@ def test_dynamic_padding_pads_batch_to_batch_max_not_386():
     )
     assert len(model.calls) == 1
     call = model.calls[0]
-    # Batch max is 5 content tokens + 2 special tokens = 7 (<< 386)
-    assert call["input_ids"].shape == (2, 7)
+    # Batch max is 5 content tokens + 2 special tokens = 7 -> bucket 32 (<< 386)
+    assert call["input_ids"].shape == (2, 32)
     assert call["attention_mask"].tolist() == [
-        [1, 1, 1, 1, 0, 0, 0],
-        [1, 1, 1, 1, 1, 1, 1],
+        [1, 1, 1, 1] + [0] * 28,
+        [1] * 7 + [0] * 25,
     ]
-    assert call["token_type_ids"].tolist() == [[0] * 7, [0] * 7]
+    assert call["token_type_ids"].tolist() == [[0] * 32, [0] * 32]
+
+
+def test_dynamic_padding_bucketing_groups_nearby_lengths_for_triton_batching():
+    from presidio.model_contract import bucket_sequence_length
+
+    assert bucket_sequence_length(3, 386) == 32
+    assert bucket_sequence_length(32, 386) == 32
+    assert bucket_sequence_length(33, 386) == 64
+    assert bucket_sequence_length(47, 386) == 64
+    assert bucket_sequence_length(49, 386) == 64
+    assert bucket_sequence_length(51, 386) == 64
+    assert bucket_sequence_length(128, 386) == 128
+    assert bucket_sequence_length(129, 386) == 256
+    assert bucket_sequence_length(257, 386) == 386
+    assert bucket_sequence_length(386, 386) == 386
+    assert bucket_sequence_length(387, 514) == 514
+    assert bucket_sequence_length(513, 514) == 514
+    assert bucket_sequence_length(514, 514) == 514
+    assert bucket_sequence_length(600, 1026) == 768
+    assert bucket_sequence_length(900, 1026) == 1026
+    with pytest.raises(ValueError, match="1..386"):
+        bucket_sequence_length(0, 386)
+    with pytest.raises(ValueError, match="1..386"):
+        bucket_sequence_length(387, 386)
+
+
+def test_verify_triton_export_invalid_tensor_cases_and_compose_wiring():
+    from pathlib import Path
+    import yaml
+    from presidio.verify_triton_export import invalid_tensor_cases
+
+    fixed = invalid_tensor_cases(dynamic_sequence=False)
+    dynamic = invalid_tensor_cases(dynamic_sequence=True)
+    assert (1, 385, "INT64") in fixed and (1, 387, "INT64") in fixed
+    assert (1, 385, "INT64") not in dynamic and (1, 387, "INT64") not in dynamic
+    assert (1, 0, "INT64") in dynamic and (1, 32, "INT32") in dynamic
+
+    root = Path(__file__).resolve().parents[2]
+    compose = yaml.safe_load((root / "docker-compose.ner.yml").read_text())
+    analyzer_env = compose["services"]["presidio-analyzer"]["environment"]
+    triton_env = compose["services"]["ner-triton"]["environment"]
+    build_args = compose["services"]["presidio-analyzer"]["build"]["args"]
+    assert build_args["NER_DYNAMIC_SEQUENCE"] == "${NER_DYNAMIC_SEQUENCE:-0}"
+    assert "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-0}" in analyzer_env
+    assert triton_env["PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING"] == "${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-0}"
+    dockerfile = (root / "presidio/Dockerfile").read_text()
+    assert "ARG NER_DYNAMIC_SEQUENCE=0" in dockerfile
+    assert "--dynamic-sequence" in dockerfile
 
 
 def test_dynamic_padding_still_enforces_max_sequence_length():

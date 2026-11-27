@@ -74,6 +74,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # Export must precede the runtime which copies its trusted metadata.
 FROM triton-export-build AS triton-model-export
+ARG NER_DYNAMIC_SEQUENCE=0
 ENV HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 COPY presidio/requirements-onnx-export.txt ./
 RUN --mount=type=cache,target=/root/.cache/pip \
@@ -84,7 +85,12 @@ COPY presidio/model_contract.py presidio/onnx_artifact.py presidio/string_spans.
 COPY presidio/ner/ ./ner/
 COPY presidio/export_triton_model.py ./
 COPY presidio/verify_triton_export.py ./
-RUN python export_triton_model.py --out /export/models
+RUN set -eu; \
+    if [ "$NER_DYNAMIC_SEQUENCE" = "1" ]; then \
+        python export_triton_model.py --out /export/models --dynamic-sequence; \
+    else \
+        python export_triton_model.py --out /export/models; \
+    fi
 
 # Lightweight test target without the model weights.
 FROM analyzer-common-build AS analyzer-test

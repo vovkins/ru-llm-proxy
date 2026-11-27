@@ -7,11 +7,28 @@ from types import SimpleNamespace
 
 from export_triton_model import parity_cases, validate_components
 from model_artifact import MODEL_DIRECTORY, file_sha256, load_and_verify_embedded_manifest
-from model_contract import INPUT_NAMES
+from model_contract import INPUT_NAMES, parse_dynamic_padding
 from onnx_artifact import load_export_manifest
 
 
-def verify(model_directory, export_root, url):
+def invalid_tensor_cases(*, dynamic_sequence=False):
+    if dynamic_sequence:
+        return (
+            (0, 32, "INT64"),
+            (33, 32, "INT64"),
+            (1, 0, "INT64"),
+            (1, 32, "INT32"),
+        )
+    return (
+        (0, 386, "INT64"),
+        (33, 386, "INT64"),
+        (1, 385, "INT64"),
+        (1, 387, "INT64"),
+        (1, 386, "INT32"),
+    )
+
+
+def verify(model_directory, export_root, url, *, dynamic_sequence=None):
     import httpx
     import numpy as np
     import onnxruntime as ort
@@ -49,11 +66,14 @@ def verify(model_directory, export_root, url):
     options.intra_op_num_threads = options.inter_op_num_threads = 1
     session = ort.InferenceSession(str(graph), options, providers=["CPUExecutionProvider"])
     settings = SimpleNamespace(url=url.rstrip("/"), timeout=60, model_name="tiny2", model_version="1")
+    dynamic_padding = (
+        parse_dynamic_padding() if dynamic_sequence is None else bool(dynamic_sequence)
+    )
     rows = []
     with httpx.Client(trust_env=False, timeout=60) as client:
         remote = TritonModel(settings, source, model.config.to_dict(), client,
-                             export_manifest=metadata)
-        for inputs in parity_cases(tokenizer):
+                             export_manifest=metadata, dynamic_padding=dynamic_padding)
+        for inputs in parity_cases(tokenizer, dynamic_sequence=dynamic_padding):
             with torch.inference_mode():
                 reference = model(**inputs).logits.numpy()
             local = session.run(["logits"], {n: v.numpy() for n, v in inputs.items()})[0]
@@ -82,8 +102,7 @@ def verify(model_directory, export_root, url):
                 ort_triton_max_abs=float(np.max(np.abs(local-actual))),
                 argmax_differences=int(np.sum(reference.argmax(-1) != actual.argmax(-1)))))
         rejected = []
-        for batch, sequence, dtype in ((0,386,"INT64"),(33,386,"INT64"),
-                                       (1,385,"INT64"),(1,387,"INT64"),(1,386,"INT32")):
+        for batch, sequence, dtype in invalid_tensor_cases(dynamic_sequence=dynamic_padding):
             data = np.zeros((batch, sequence), dtype="<i8" if dtype == "INT64" else "<i4")
             header = dict(inputs=[dict(name=n, shape=list(data.shape), datatype=dtype,
                 parameters=dict(binary_data_size=data.nbytes)) for n in INPUT_NAMES],
@@ -108,5 +127,8 @@ if __name__ == "__main__":
     parser.add_argument("--model-directory", type=Path, default=MODEL_DIRECTORY)
     parser.add_argument("--export-root", type=Path, default=Path("/export/models"))
     parser.add_argument("--triton-url", required=True)
+    parser.add_argument("--dynamic-sequence", action="store_true", default=None,
+                        help="Verify dynamic sequence axis (defaults to PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING)")
     args = parser.parse_args()
-    verify(args.model_directory, args.export_root, args.triton_url)
+    verify(args.model_directory, args.export_root, args.triton_url,
+           dynamic_sequence=args.dynamic_sequence)
