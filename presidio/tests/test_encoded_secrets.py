@@ -112,6 +112,43 @@ def test_decode_budget_never_affects_later_declared_fields():
     assert [text[r.start:r.end] for r in results] == ["test"]
 
 
+def test_ordinary_words_and_code_identifiers_do_not_exhaust_undeclared_base64_budget():
+    code_words = [
+        "function", "response", "database", "middleware", "configuration",
+        "controller", "validation", "repository", "serializer", "connection",
+        "request_handler", "user_profile", "getElementById", "ContentType",
+        "processing", "monitoring", "deployment", "environment",
+    ]
+    prefix = " ".join(code_words * 20)  # 360 ordinary code tokens (>> MAX_CANDIDATES=64)
+    secret_b64 = base64.b64encode(b"password=Synthetic-Pass-2026!").decode()
+    text = f"{prefix}\nconst payload = '{secret_b64}';\n"
+
+    results = Base64DataRecognizer().analyze(text, ["BASE64_DATA"])
+    assert [text[r.start:r.end] for r in results] == [secret_b64]
+
+
+def test_undeclared_base64_content_budget_still_bounds_valid_utf8_candidates(monkeypatch):
+    import recognizers.base64_data as module
+
+    recognizer = Base64DataRecognizer()
+    inspected = 0
+    orig = recognizer._has_sensitive_content
+
+    def counting(inner):
+        nonlocal inspected
+        inspected += 1
+        return orig(inner)
+
+    monkeypatch.setattr(recognizer, "_has_sensitive_content", counting)
+    benign_b64 = base64.b64encode(b"ordinary").decode()  # valid printable UTF-8
+    secret_b64 = base64.b64encode(b"password=Synthetic-Pass-2026!").decode()
+    text = (f"{benign_b64} " * (MAX_CANDIDATES + 5)) + secret_b64
+
+    results = recognizer.analyze(text, ["BASE64_DATA"])
+    assert inspected == MAX_CANDIDATES
+    assert results == []
+
+
 def test_document_declarations_never_decode_or_inspect_contents(monkeypatch):
     import recognizers.base64_data as module
 
