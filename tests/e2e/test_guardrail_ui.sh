@@ -17,6 +17,8 @@ run_suite() {
     # only in this disposable functional database, before any measured request.
     "${compose[@]}" exec -T db psql -v ON_ERROR_STOP=1 -U postgres \
         < "$root/tests/e2e/guardrail_spend_snapshot.sql"
+    "${compose[@]}" exec -T db psql -v ON_ERROR_STOP=1 -U postgres \
+        < "$root/tests/e2e/guardrail_spend_serialization_fault.sql"
     python3 "$root/tests/e2e/check_guardrail_spend.py" "$base" "${compose[@]}"
     node "$root/tests/e2e/check_guardrail_ui.cjs" "$base"
     if test "$STORE_PROMPTS_IN_SPEND_LOGS" = false; then
@@ -55,7 +57,37 @@ run_disabled_suite() {
     "${compose[@]}" down -v --remove-orphans >/dev/null
 }
 
+run_serialization_suite() {
+    export STORE_PROMPTS_IN_SPEND_LOGS=false
+    export SPEND_LOG_WRITE_BATCH_MAX_ROWS=2
+    export SPEND_LOG_QUEUE_MAX_BYTES=64000000
+    "${compose[@]}" up --build -d --wait
+    base="http://$("${compose[@]}" port litellm 4000)"
+    curl --retry 180 --retry-delay 1 --retry-all-errors -fsS "$base/health/liveliness" >/dev/null
+    "${compose[@]}" exec -T db psql -v ON_ERROR_STOP=1 -U postgres \
+        < "$root/tests/e2e/guardrail_spend_snapshot.sql"
+    "${compose[@]}" exec -T db psql -v ON_ERROR_STOP=1 -U postgres \
+        < "$root/tests/e2e/guardrail_spend_serialization_fault.sql"
+    python3 "$root/tests/e2e/check_guardrail_spend.py" --scenario serialization-retry "$base" "${compose[@]}"
+    "${compose[@]}" down -v --remove-orphans >/dev/null
+}
+
+run_recovery_suite() {
+    export STORE_PROMPTS_IN_SPEND_LOGS=false
+    export SPEND_LOG_WRITE_BATCH_MAX_ROWS=2
+    export SPEND_LOG_QUEUE_MAX_BYTES=40000
+    "${compose[@]}" up --build -d --wait
+    base="http://$("${compose[@]}" port litellm 4000)"
+    curl --retry 180 --retry-delay 1 --retry-all-errors -fsS "$base/health/liveliness" >/dev/null
+    "${compose[@]}" exec -T db psql -v ON_ERROR_STOP=1 -U postgres \
+        < "$root/tests/e2e/guardrail_spend_snapshot.sql"
+    python3 "$root/tests/e2e/check_guardrail_spend.py" --scenario writer-recovery "$base" "${compose[@]}"
+    "${compose[@]}" down -v --remove-orphans >/dev/null
+}
+
 run_suite false
 run_suite true
 run_disabled_suite spend-disabled true false
 run_disabled_suite error-disabled false true
+run_serialization_suite
+run_recovery_suite

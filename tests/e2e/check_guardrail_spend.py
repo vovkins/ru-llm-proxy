@@ -28,7 +28,7 @@ def get(url):
         return json.load(response)
 
 
-def invoke(base, api, stream, guardrails, content, *, metadata=None):
+def invoke(base, api, stream, guardrails, content, *, metadata=None, api_key=None):
     path = "/v1/chat/completions" if api == "chat" else "/v1/responses"
     if isinstance(guardrails, str):
         guardrails = [guardrails]
@@ -37,12 +37,37 @@ def invoke(base, api, stream, guardrails, content, *, metadata=None):
     data.update({"messages": [{"role": "user", "content": content}]} if api == "chat" else {"input": content})
     if metadata is not None:
         data["metadata"] = metadata
-    request = urllib.request.Request(base + path, data=json.dumps(data).encode(), headers=HEADERS)
+    headers = HEADERS if api_key is None else {**HEADERS, "Authorization": f"Bearer {api_key}"}
+    request = urllib.request.Request(base + path, data=json.dumps(data).encode(), headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=40) as response:
             return response.status, response.headers["x-litellm-call-id"], response.read().decode()
     except urllib.error.HTTPError as error:
         return error.code, error.headers["x-litellm-call-id"], error.read().decode()
+
+
+def prometheus_value(base, name, labels=None):
+    request = urllib.request.Request(base + "/metrics", headers=HEADERS)
+    with urllib.request.urlopen(request, timeout=15) as response:
+        text = response.read().decode()
+    label_text = "" if not labels else "{" + ",".join(
+        f'{key}="{value}"' for key, value in sorted(labels.items())
+    ) + "}"
+    pattern = rf"^{re.escape(name + label_text)} ([0-9.eE+-]+)$"
+    match = re.search(pattern, text, re.MULTILINE)
+    assert match, f"missing Prometheus sample {name}{label_text}"
+    return float(match.group(1))
+
+
+def create_virtual_key(base):
+    request = urllib.request.Request(base + "/key/generate", data=b"{}", headers=HEADERS)
+    with urllib.request.urlopen(request, timeout=15) as response:
+        return json.load(response)["key"]
+
+
+def key_spend(base, api_key):
+    rows = get(base + "/key/info?" + urllib.parse.urlencode({"key": api_key}))
+    return float(rows["info"]["spend"])
 
 
 def pg_row(compose, call_id):
@@ -399,11 +424,12 @@ def check_multiple_post_guardrails(base, compose, query):
     assert pre[0]["guardrail_status"] == "guardrail_intervened"
     assert all(card["guardrail_status"] == "success" for card in post)
     assert any(card["guardrail_action"] == "restored" for card in post)
-    events = [
-        event for event in probe_control(compose, "/state")["events"]
-        if event["litellm_call_id"] == call_id
-    ]
-    assert len(events) == 1, f"expected one native enqueue, got {events}"
+    probe_events = probe_control(compose, "/state")["events"]
+    events = [event for event in probe_events if event["litellm_call_id"] == call_id]
+    assert len(events) == 1, (
+        f"expected one native enqueue for {call_id}, got {events}; "
+        f"recent={[(event['litellm_call_id'], event['request_id']) for event in probe_events[-5:]]}"
+    )
     assert complete(events[0]["guardrail_information"]), card_summary(
         events[0]["guardrail_information"]
     )
@@ -636,6 +662,279 @@ def check_writer_independence(base, compose, query):
         print(f"PASS {label} completes while its spend INSERT is blocked", call_id, flush=True)
 
 
+def pg_scalar(compose, sql):
+    return subprocess.check_output(
+        [*compose, "exec", "-T", "db", "psql", "-qtAX", "-U", "postgres", "-c", sql],
+        text=True, timeout=15,
+    ).strip()
+
+
+def insert_attempt_summary(attempt):
+    return {
+        "calls": [row["litellm_call_id"] for row in attempt["rows"]],
+        "outcome": attempt["outcome"],
+        "error_type": attempt.get("error_type"),
+        "prisma_code": attempt.get("prisma_code"),
+        "sqlstate": attempt.get("sqlstate"),
+        "deadlock": attempt.get("deadlock"),
+        "rejected_row": attempt.get("rejected_row"),
+        "transient": attempt.get("transient"),
+    }
+
+
+def check_serialization_retry(base, compose, query):
+    """A transient 40001 retries the failed statement, not committed siblings."""
+    assert os.getenv("SPEND_LOG_WRITE_BATCH_MAX_ROWS") == "2", (
+        "serialization-retry requires SPEND_LOG_WRITE_BATCH_MAX_ROWS=2"
+    )
+    probe_control(compose, "/trace-reset")
+    retries_before = prometheus_value(base, "ru_spend_log_serialization_retries_total")
+    api_key = create_virtual_key(base)
+    assert key_spend(base, api_key) == 0
+    before_provider = provider_requests(compose)
+    probe_control(compose, "/writer-arm")
+    pending_calls = []
+    try:
+        status, first_id, _ = invoke(base, "chat", False, "test-mask", PERSON, api_key=api_key)
+        assert status == 200
+        wait_probe_writer_blocked(compose)
+        for _ in range(3):
+            status, call_id, _ = invoke(base, "chat", False, "test-mask", PERSON, api_key=api_key)
+            assert status == 200
+            pending_calls.append(call_id)
+        pg_scalar(compose, "SELECT arm_guardrail_spend_serialization_fault("
+                  f"'{pending_calls[1]}', 1)")
+    finally:
+        probe_control(compose, "/writer-release")
+    call_ids = [first_id, *pending_calls]
+    deadline = time.monotonic() + 15
+    attempts = []
+    while time.monotonic() < deadline:
+        attempts = probe_control(compose, "/state")["insert_attempts"]
+        if any(attempt.get("sqlstate") == "40001" for attempt in attempts):
+            break
+        time.sleep(.1)
+    failures = [attempt for attempt in attempts if attempt["outcome"] == "failed"]
+    assert failures and failures[0].get("sqlstate") == "40001", (
+        "the native INSERT did not expose the injected SQLSTATE",
+        [insert_attempt_summary(attempt) for attempt in attempts],
+    )
+    failed_rows = failures[0]["rows"]
+    assert [row["litellm_call_id"] for row in failed_rows] == pending_calls[:2], (
+        "40001 was not injected into the intact two-row statement",
+        insert_attempt_summary(failures[0]),
+    )
+    # A healthy writer emits exactly A ✓, B 40001, B ✓, C ✓. Any bisected
+    # singleton or repeated A makes this assertion fail even if some rows land.
+    time.sleep(4)
+    attempts = probe_control(compose, "/state")["insert_attempts"]
+    expected = [
+        ([first_id], "succeeded"),
+        (pending_calls[:2], "failed"),
+        (pending_calls[:2], "succeeded"),
+        (pending_calls[2:], "succeeded"),
+    ]
+    actual = [
+        ([row["litellm_call_id"] for row in attempt["rows"]], attempt["outcome"])
+        for attempt in attempts
+    ]
+    assert actual == expected, (
+        "native 40001 handling did not retry only the failed statement",
+        [insert_attempt_summary(attempt) for attempt in attempts],
+    )
+    expected_spend = 0.0
+    for call_id in call_ids:
+        db, api_row, cards = wait_for_cards(
+            base, compose, query, call_id, 2, "single PostgreSQL 40001",
+        )
+        assert_safe_log(db, api_row, cards, call_id, "success")
+        assert db["prompt_tokens"] > 0 and db["completion_tokens"] > 0
+        assert db["spend"] > 0
+        expected_spend += db["spend"]
+    deadline = time.monotonic() + 15
+    actual_spend = key_spend(base, api_key)
+    while abs(actual_spend - expected_spend) > 1e-9 and time.monotonic() < deadline:
+        time.sleep(.25)
+        actual_spend = key_spend(base, api_key)
+    assert abs(actual_spend - expected_spend) <= 1e-9, (
+        "40001 retry double-charged or under-charged the dedicated key",
+        actual_spend, expected_spend,
+    )
+    assert provider_requests(compose) == before_provider + 4
+    assert prometheus_value(base, "ru_spend_log_serialization_retries_total") == retries_before + 1
+    print("PASS single PostgreSQL 40001 retries only the failed batch", call_ids, flush=True)
+
+
+def check_serialization_exhaustion(base, compose, query):
+    """Persistent 40001 has one bounded budget and loses only its own rows."""
+    probe_control(compose, "/trace-reset")
+    retries_before = prometheus_value(base, "ru_spend_log_serialization_retries_total")
+    exhausted_before = prometheus_value(base, "ru_spend_log_serialization_exhausted_total")
+    dropped_before = prometheus_value(
+        base, "ru_spend_log_rows_dropped_total", {"reason": "serialization_exhausted"},
+    )
+    probe_control(compose, "/writer-arm")
+    pending_calls = []
+    try:
+        status, first_id, _ = invoke(base, "chat", False, "test-mask", PERSON)
+        assert status == 200
+        wait_probe_writer_blocked(compose)
+        for _ in range(3):
+            status, call_id, _ = invoke(base, "chat", False, "test-mask", PERSON)
+            assert status == 200
+            pending_calls.append(call_id)
+        # One native attempt plus the adapter's three bounded retries.
+        pg_scalar(compose, "SELECT arm_guardrail_spend_serialization_fault("
+                  f"'{pending_calls[1]}', 4)")
+    finally:
+        probe_control(compose, "/writer-release")
+
+    deadline = time.monotonic() + 20
+    attempts = []
+    while time.monotonic() < deadline:
+        attempts = probe_control(compose, "/state")["insert_attempts"]
+        failed_batch_attempts = [
+            attempt for attempt in attempts
+            if [row["litellm_call_id"] for row in attempt["rows"]] == pending_calls[:2]
+            and attempt["outcome"] == "failed"
+        ]
+        if len(failed_batch_attempts) == 4:
+            break
+        time.sleep(.1)
+    time.sleep(4)
+    attempts = probe_control(compose, "/state")["insert_attempts"]
+    failed_attempts = [attempt for attempt in attempts if attempt["outcome"] == "failed"]
+    assert len(failed_attempts) == 4
+    failed_rows = failed_attempts[0]["rows"]
+    assert all(row["has_charge"] for row in failed_rows)
+    rescue_attempts = [
+        attempt for attempt in attempts
+        if [row["litellm_call_id"] for row in attempt["rows"]] == [None, None]
+    ]
+    assert len(rescue_attempts) == 1 and rescue_attempts[0]["outcome"] == "succeeded"
+    rescued_rows = rescue_attempts[0]["rows"]
+    assert [row["request_id"] for row in rescued_rows] == [row["request_id"] for row in failed_rows]
+    assert [row["accounting_delivery_id"] for row in rescued_rows] == [
+        row["accounting_delivery_id"] for row in failed_rows
+    ]
+    non_rescue_attempts = [attempt for attempt in attempts if attempt not in rescue_attempts]
+    expected = (
+        [([first_id], "succeeded")]
+        + [(pending_calls[:2], "failed")] * 4
+        + [(pending_calls[2:], "succeeded")]
+    )
+    actual = [
+        ([row["litellm_call_id"] for row in attempt["rows"]], attempt["outcome"])
+        for attempt in non_rescue_attempts
+    ]
+    assert actual == expected, (
+        "persistent 40001 escaped its per-statement budget or discarded a sibling",
+        [insert_attempt_summary(attempt) for attempt in attempts],
+    )
+    for call_id in (first_id, pending_calls[2]):
+        db, api_row, cards = wait_for_cards(
+            base, compose, query, call_id, 2, "sibling of persistent PostgreSQL 40001",
+        )
+        assert_safe_log(db, api_row, cards, call_id, "success")
+    for call_id in pending_calls[:2]:
+        assert pg_row(compose, call_id) is None
+        assert pg_first_insert(compose, call_id) is None
+        logs = get(base + "/spend/logs/ui?" + query)["data"]
+        assert not any(row.get("metadata", {}).get("litellm_call_id") == call_id for row in logs)
+    assert prometheus_value(base, "ru_spend_log_serialization_retries_total") == retries_before + 3
+    assert prometheus_value(base, "ru_spend_log_serialization_exhausted_total") == exhausted_before + 1
+    assert prometheus_value(
+        base, "ru_spend_log_rows_dropped_total", {"reason": "serialization_exhausted"},
+    ) == dropped_before + 2
+    print("PASS persistent PostgreSQL 40001 is bounded and reports two lost rows", flush=True)
+
+
+def check_writer_recovery(base, compose, query):
+    """A real outage honors the byte cap, then recovers without a proxy restart."""
+    queue_limit = int(os.getenv("SPEND_LOG_QUEUE_MAX_BYTES", "0"))
+    assert 0 < queue_limit <= 100000, (
+        "writer-recovery requires a small explicit SPEND_LOG_QUEUE_MAX_BYTES larger than one row"
+    )
+    probe_control(compose, "/trace-reset")
+    dropped_before = prometheus_value(
+        base, "ru_spend_log_rows_dropped_total", {"reason": "queue_overflow"},
+    )
+    charges_dropped_before = prometheus_value(
+        base, "ru_spend_log_charges_dropped_total", {"reason": "queue_overflow"},
+    )
+    probe_control(compose, "/writer-arm")
+    old_calls = []
+    try:
+        status, _, _ = invoke(base, "chat", False, "test-mask", PERSON)
+        assert status == 200
+        wait_probe_writer_blocked(compose)
+        subprocess.check_output([*compose, "stop", "db"], text=True, timeout=30)
+        # The master-key path and mock provider remain available while all new
+        # spend rows accumulate behind the deliberately blocked native writer.
+        for _ in range(12):
+            status, call_id, body = invoke(base, "chat", False, "test-mask", PERSON)
+            assert status == 200, (status, body)
+            old_calls.append(call_id)
+        queued_bytes = prometheus_value(base, "ru_spend_log_queue_bytes")
+        dropped = prometheus_value(
+            base, "ru_spend_log_rows_dropped_total", {"reason": "queue_overflow"},
+        )
+        assert 0 < queued_bytes <= queue_limit, (queued_bytes, queue_limit)
+        assert dropped > dropped_before, "queue overflow did not report actual discarded rows"
+        charges_dropped = prometheus_value(
+            base, "ru_spend_log_charges_dropped_total", {"reason": "queue_overflow"},
+        )
+        assert charges_dropped > charges_dropped_before, "discarded accounting charges were not visible"
+    finally:
+        probe_control(compose, "/writer-release")
+
+    try:
+        deadline = time.monotonic() + 20
+        transient_failures = []
+        while time.monotonic() < deadline:
+            attempts = probe_control(compose, "/state")["insert_attempts"]
+            transient_failures = [
+                attempt for attempt in attempts
+                if attempt["outcome"] == "failed" and attempt.get("transient")
+            ]
+            if transient_failures:
+                break
+            time.sleep(.1)
+        assert transient_failures, "database outage never reached the native transient-retry path"
+        # Let the native retry budget expire and park/requeue its rows before
+        # bringing the same disposable PostgreSQL container back.
+        time.sleep(8)
+    finally:
+        subprocess.check_output([*compose, "start", "db"], text=True, timeout=30)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            ready = subprocess.run(
+                [*compose, "exec", "-T", "db", "pg_isready", "-U", "postgres"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+            if ready.returncode == 0:
+                break
+            time.sleep(.25)
+        else:
+            raise AssertionError("PostgreSQL did not become ready")
+
+    # Responses requests explicitly wake the native queue monitor; do not make
+    # recovery depend on its post-outage exponential backoff timer.
+    status, fresh_id, body = invoke(base, "responses", False, "test-mask", PERSON)
+    assert status == 200, (status, body)
+    # The newest pre-outage row survives the oldest-first byte-cap eviction;
+    # the fresh row proves that the same writer process resumed normal work.
+    for call_id, label in ((old_calls[-1], "buffered outage row"),
+                           (fresh_id, "first post-recovery row")):
+        db, api_row, cards = wait_for_cards(base, compose, query, call_id, 2, label)
+        assert_safe_log(db, api_row, cards, call_id, "success")
+    deadline = time.monotonic() + 15
+    while prometheus_value(base, "ru_spend_log_queue_bytes") != 0 and time.monotonic() < deadline:
+        time.sleep(.25)
+    assert prometheus_value(base, "ru_spend_log_queue_bytes") == 0
+    print("PASS database outage has bounded queue loss and automatic writer recovery", flush=True)
+
+
 def assert_no_spend_row(base, compose, query, call_id, label):
     # Several native writer intervals must pass; an immediate zero proves nothing.
     time.sleep(5)
@@ -715,6 +1014,11 @@ def check(base, compose, scenario=None):
     query = urllib.parse.urlencode({"start_date": start, "end_date": end})
     if scenario in (None, "writer-independence"):
         check_writer_independence(base, compose, query)
+    if scenario == "serialization-retry":
+        check_serialization_retry(base, compose, query)
+        check_serialization_exhaustion(base, compose, query)
+    if scenario == "writer-recovery":
+        check_writer_recovery(base, compose, query)
     if scenario in (None, "core"):
         check_core(base, compose, query)
     if scenario in (None, "dictionary"):
@@ -747,7 +1051,7 @@ if __name__ == "__main__":
     parser.add_argument("--scenario", choices=(
         "core", "dictionary", "forged", "multiple-pre", "multiple-post",
         "interrupted", "disconnect-chat", "disconnect-responses", "mapping-failure",
-        "writer-independence", "spend-disabled", "error-disabled",
+        "writer-independence", "serialization-retry", "writer-recovery", "spend-disabled", "error-disabled",
     ))
     parser.add_argument("base")
     parser.add_argument("compose", nargs=argparse.REMAINDER)

@@ -4,11 +4,15 @@ model_list:
       model: openai/mock-chat
       api_base: http://mock-upstream:8080/v1
       api_key: os.environ/OPENAI_API_KEY
+      input_cost_per_token: 0.000001
+      output_cost_per_token: 0.000002
   - model_name: mock-responses
     litellm_params:
       model: openai/mock-responses
       api_base: http://mock-upstream:8080/v1
       api_key: os.environ/OPENAI_API_KEY
+      input_cost_per_token: 0.000001
+      output_cost_per_token: 0.000002
 guardrails:
   - guardrail_name: test-mask
     litellm_params:
@@ -44,3 +48,9 @@ general_settings:
   store_prompts_in_spend_logs: os.environ/STORE_PROMPTS_IN_SPEND_LOGS
   disable_spend_logs: os.environ/DISABLE_SPEND_LOGS
   disable_error_logs: os.environ/DISABLE_ERROR_LOGS
+
+litellm_settings:
+  callbacks:
+    - prometheus
+    - litellm_guardrails.upstream_stream_adapter
+  require_auth_for_metrics_endpoint: false

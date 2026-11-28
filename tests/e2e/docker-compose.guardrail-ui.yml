@@ -33,6 +33,8 @@ services:
       STORE_PROMPTS_IN_SPEND_LOGS: "${STORE_PROMPTS_IN_SPEND_LOGS:-false}"
       DISABLE_SPEND_LOGS: "${DISABLE_SPEND_LOGS:-false}"
       DISABLE_ERROR_LOGS: "${DISABLE_ERROR_LOGS:-false}"
+      SPEND_LOG_WRITE_BATCH_MAX_ROWS: "${SPEND_LOG_WRITE_BATCH_MAX_ROWS:-100}"
+      SPEND_LOG_QUEUE_MAX_BYTES: "${SPEND_LOG_QUEUE_MAX_BYTES:-64000000}"
     volumes:
       - ./litellm-config.guardrail-ui.yaml:/app/config.yaml:ro
       - ./guardrail_spend_probe.py:/app/guardrail_spend_probe.py:ro

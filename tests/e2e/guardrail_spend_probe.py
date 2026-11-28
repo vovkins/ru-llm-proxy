@@ -33,6 +33,7 @@ _STATE: dict[str, Any] = {
     "events": [],
     "writes": [],
     "hook_entries": [],
+    "insert_attempts": [],
 }
 
 
@@ -59,6 +60,8 @@ def _event(row: dict) -> dict:
         "total_tokens": row.get("total_tokens"),
         "startTime": str(row.get("startTime") or ""),
         "endTime": str(row.get("endTime") or ""),
+        "accounting_delivery_id": row.get("accounting_delivery_id"),
+        "has_charge": "accounting_payload" in row,
         "guardrail_information": copy.deepcopy(cards) if isinstance(cards, list) else [],
     }
 
@@ -86,11 +89,13 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
         global _PENDING_WRITE
-        if self.path not in {"/arm", "/release", "/reset", "/writer-arm", "/writer-release"}:
+        if self.path not in {"/arm", "/release", "/reset", "/trace-reset", "/writer-arm", "/writer-release"}:
             _json_response(self, 404, {"error": "not_found"})
             return
         with _LOCK:
-            if self.path == "/writer-arm":
+            if self.path == "/trace-reset":
+                _STATE["insert_attempts"] = []
+            elif self.path == "/writer-arm":
                 _WRITER_RELEASE.clear()
                 _STATE["writer_armed"] = True
                 _STATE["writer_blocked"] = False
@@ -184,10 +189,18 @@ def _patch_writer() -> None:
 
     if getattr(SpendLogsRepository, "_spend_probe_installed", False):
         return
-    original_insert = SpendLogsRepository.insert_with_deliveries
+    # Trace native attempts inside the bounded retry adapter when installed.
+    original_insert = getattr(
+        SpendLogsRepository, "_ru_spend_retry_original", SpendLogsRepository.insert_with_deliveries,
+    )
 
     async def observed_insert(repository, rows, *, write_spend_logs=True):
+        from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+        from litellm.proxy.utils import _is_transient_spend_log_write_error
+
+        attempt = {"rows": [_event(row) for row in rows], "outcome": "started"}
         with _LOCK:
+            _append_bounded("insert_attempts", attempt)
             should_block = bool(rows) and write_spend_logs and _STATE["writer_armed"]
             if should_block:
                 _STATE["writer_armed"] = False
@@ -196,30 +209,47 @@ def _patch_writer() -> None:
                     call_id for row in rows
                     if isinstance((call_id := _metadata(row).get("litellm_call_id")), str)
                 })
-        if not should_block:
-            return await original_insert(repository, rows, write_spend_logs=write_spend_logs)
         try:
-            # Delay the real INSERT without blocking LiteLLM's event loop or any
-            # other Prisma operation. The control API exposes IDs, never content.
-            released = await asyncio.to_thread(_WRITER_RELEASE.wait, 30)
-            if not released:
-                with _LOCK:
-                    _STATE["writer_timed_out"] = True
-                raise RuntimeError("spend writer probe barrier timed out")
-            return await original_insert(repository, rows, write_spend_logs=write_spend_logs)
+            if should_block:
+                # Delay the real INSERT without blocking LiteLLM's event loop or any
+                # other Prisma operation. The control API exposes IDs, never content.
+                released = await asyncio.to_thread(_WRITER_RELEASE.wait, 30)
+                if not released:
+                    with _LOCK:
+                        _STATE["writer_timed_out"] = True
+                    raise RuntimeError("spend writer probe barrier timed out")
+            result = await original_insert(repository, rows, write_spend_logs=write_spend_logs)
+        except Exception as error:
+            # Error messages can contain row values. Expose only structured,
+            # content-free diagnostics through this test-only control port.
+            with _LOCK:
+                attempt.update({
+                    "outcome": "failed",
+                    "error_type": type(error).__name__,
+                    "prisma_code": getattr(error, "code", None),
+                    "sqlstate": PrismaDBExceptionHandler.postgres_sqlstate(error),
+                    "deadlock": PrismaDBExceptionHandler.is_deadlock_error(error),
+                    "rejected_row": PrismaDBExceptionHandler.is_rejected_row_error(error),
+                    "transient": _is_transient_spend_log_write_error(error),
+                })
+            raise
+        else:
+            with _LOCK:
+                attempt["outcome"] = "succeeded"
+            return result
         finally:
             with _LOCK:
                 _STATE["writer_blocked"] = False
 
-    SpendLogsRepository.insert_with_deliveries = observed_insert
+    if hasattr(SpendLogsRepository, "_ru_spend_retry_original"):
+        SpendLogsRepository._ru_spend_retry_original = observed_insert
+    else:
+        SpendLogsRepository.insert_with_deliveries = observed_insert
     SpendLogsRepository._spend_probe_installed = True
 
 
-def install() -> None:
+def _patch_enqueue() -> None:
     from litellm.proxy import utils as proxy_utils
-    from litellm.proxy.guardrails import guardrail_registry
-
-    _patch_writer()
 
     original_enqueue = proxy_utils.enqueue_spend_logs
 
@@ -231,6 +261,13 @@ def install() -> None:
         return await original_enqueue(prisma_client, logs, *args, **kwargs)
 
     proxy_utils.enqueue_spend_logs = observed_enqueue
+
+
+def install() -> None:
+    from litellm.proxy.guardrails import guardrail_registry
+
+    _patch_writer()
+    _patch_enqueue()
     original_loader = guardrail_registry.get_instance_fn
 
     def observed_loader(value, *args, **kwargs):
@@ -249,5 +286,16 @@ def install() -> None:
 
 
 if __name__ == "__main__":
+    from litellm_guardrails import spend_writer
+
+    native_writer_install = spend_writer.install_spend_writer_retry
+
+    def install_writer_then_observe_queue() -> None:
+        native_writer_install()
+        # The server entrypoint runs after this probe's initial install. Keep
+        # the observation wrapper outermost when the native adapter is added.
+        _patch_enqueue()
+
+    spend_writer.install_spend_writer_retry = install_writer_then_observe_queue
     install()
     runpy.run_module("litellm_guardrails.server", run_name="__main__")
