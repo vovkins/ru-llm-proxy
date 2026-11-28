@@ -38,8 +38,7 @@ def test_boundary_echo_usage_avoids_local_tokenization(monkeypatch, usage_layout
     assert events[-1] == ("", "[DONE]")
     assert payload["messages"][0]["content"] == text
     if usage_layout == "finish":
-        # A direct stream_chunk_builder test accepts this layout, but the
-        # OpenAI streaming wrapper loses its usage before aggregation.
+        # LiteLLM 1.111 retains finish-chunk usage during aggregation.
         events[-3][1]["usage"] = events[-2][1].pop("usage")
     chunks = []
     for _, event in events:
@@ -78,7 +77,7 @@ def test_boundary_echo_usage_avoids_local_tokenization(monkeypatch, usage_layout
     response = litellm.stream_chunk_builder(chunks, messages=messages)
     assert response.choices[0].message.content == expected
     assert response.choices[0].finish_reason == "stop"
-    falls_back = usage_layout != "separate"
+    falls_back = usage_layout == "missing"
     assert bool(counted) == falls_back
     assert response.usage.prompt_tokens == (123 if falls_back else 1)
     assert response.usage.completion_tokens == (123 if falls_back else 1)

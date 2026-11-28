@@ -1,5 +1,5 @@
-// Provider-specific presentation for LiteLLM 1.98.0's EvaluationCard.
-// The installer supplies the chunk's React JSX runtime and GenericGuardrailResponse.
+// Provider-specific presentation for the supported LiteLLM guardrail cards.
+// The installer supplies the chunk's React JSX runtime and raw-response component.
 function ruGuardrailCard(entry, jsx, RawResponse) {
   const publicRules = new Set([
     "env_secret_assignment", "kubeconfig_payload", "nginx_config_payload",

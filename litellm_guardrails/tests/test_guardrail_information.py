@@ -512,7 +512,7 @@ def test_pinned_spend_log_redaction_keeps_guardrail_card_fields():
          "entity_counts": {}},
         time.time(), time.perf_counter(),
     )
-    with patch.object(spend_tracking_utils, "_should_store_prompts_and_responses_in_spend_logs", return_value=False):
+    with patch.object(spend_tracking_utils, "stores_full_prompts_in_spend_logs", return_value=False):
         (stored,) = spend_tracking_utils._sanitize_guardrail_information_for_spend_logs(entries(data))
     assert stored["guardrail_status"] == "guardrail_intervened"
     assert stored["guardrail_action"] == "pre_egress_policy_blocked"
@@ -540,7 +540,7 @@ async def test_overlapping_block_and_mask_keep_separate_counts_after_redaction()
                 await g.async_pre_call_hook(MagicMock(), MagicMock(), data)
         else:
             await g.async_pre_call_hook(MagicMock(), MagicMock(), data)
-        with patch.object(spend_tracking_utils, "_should_store_prompts_and_responses_in_spend_logs", return_value=False):
+        with patch.object(spend_tracking_utils, "stores_full_prompts_in_spend_logs", return_value=False):
             entry, = spend_tracking_utils._sanitize_guardrail_information_for_spend_logs(entries(data))
         assert "Bravo" not in json.dumps(entry)
         return entry
@@ -697,7 +697,7 @@ def test_dictionary_id_is_absent_under_both_spend_redaction_modes(store_prompts)
     )
     data = {"litellm_metadata": {}}
     g._write_guardrail_information(data, "pre_call", decision, time.time(), time.perf_counter())
-    with patch.object(spend_tracking_utils, "_should_store_prompts_and_responses_in_spend_logs",
+    with patch.object(spend_tracking_utils, "stores_full_prompts_in_spend_logs",
                       return_value=store_prompts):
         (stored,) = spend_tracking_utils._sanitize_guardrail_information_for_spend_logs(entries(data))
     assert "PRIVATE_VALUE" not in json.dumps(stored)
@@ -720,7 +720,7 @@ async def test_spend_reconciliation_uses_existing_call_id_and_redacted_cards():
     db = AsyncMock()
     db.execute_raw.return_value = 1
     with patch.dict(sys.modules, {"litellm.proxy.proxy_server": MagicMock(prisma_client=MagicMock(db=db))}), patch.object(
-        spend_tracking_utils, "_should_store_prompts_and_responses_in_spend_logs",
+        spend_tracking_utils, "stores_full_prompts_in_spend_logs",
         return_value=False,
     ):
         guardrail_reporting.reconcile_spend_information(data)
@@ -764,7 +764,7 @@ async def test_reconciliation_coalesces_later_post_cards_in_one_task():
         prisma_client=MagicMock(db=db),
     )
     with patch.dict(sys.modules, {"litellm.proxy.proxy_server": proxy}), patch.object(
-        spend_tracking_utils, "_should_store_prompts_and_responses_in_spend_logs",
+        spend_tracking_utils, "stores_full_prompts_in_spend_logs",
         return_value=False,
     ):
         guardrail_reporting.reconcile_spend_information(data)

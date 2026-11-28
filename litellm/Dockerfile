@@ -1,6 +1,7 @@
 # Специализированный образ для корпоративного прокси, переподписывающего TLS.
-FROM docker.litellm.ai/berriai/litellm:v1.98.0@sha256:20b5044b619055374061a6d5b7b08754cad75aeabbf82ddf4f69cc0cf80ddaf4
+FROM docker.litellm.ai/berriai/litellm:v1.111.0@sha256:ce00096d012719d58c52cecfa373f7c6256dd1b0ff08f6fa607e10e9628f1f46
 
+USER root
 COPY certs/ /tmp/proxy-certs/
 COPY litellm/dashboard/ /tmp/ru-dashboard/
 RUN /app/.venv/bin/python /tmp/ru-dashboard/install.py && rm -rf /tmp/ru-dashboard
@@ -27,3 +28,5 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
     CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
     NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+
+USER 65532:65532

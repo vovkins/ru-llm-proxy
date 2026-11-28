@@ -5,10 +5,10 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-LITELLM_VERSION = "1.98.0"
+LITELLM_VERSION = "1.111.0"
 LITELLM_IMAGE = (
     f"docker.litellm.ai/berriai/litellm:v{LITELLM_VERSION}@"
-    "sha256:20b5044b619055374061a6d5b7b08754cad75aeabbf82ddf4f69cc0cf80ddaf4"
+    "sha256:ce00096d012719d58c52cecfa373f7c6256dd1b0ff08f6fa607e10e9628f1f46"
 )
 
 EXPECTED_ENV = {
@@ -70,6 +70,13 @@ def test_litellm_runtime_image_is_versioned_and_digest_pinned():
     base_images = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
 
     assert base_images == [f"FROM {LITELLM_IMAGE}"]
+
+
+def test_litellm_runtime_build_restores_nonroot_user():
+    dockerfile = (ROOT / "litellm" / "Dockerfile").read_text()
+
+    assert "\nUSER root\n" in dockerfile
+    assert dockerfile.rstrip().endswith("USER 65532:65532")
 
 
 def test_guardrail_test_runner_matches_litellm_runtime_version():

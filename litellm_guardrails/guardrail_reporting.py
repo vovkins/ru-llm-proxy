@@ -250,21 +250,28 @@ def write_information(guardrail, data, mode, decision: Decision, started_wall, s
                     existing = _metadata_cards(internal)
                     if existing is cards:
                         continue
-                    positions = {
-                        (entry.get("guardrail_name"), entry.get("guardrail_mode")): index
-                        for index, entry in enumerate(existing)
+                    authoritative = {
+                        (entry.get("guardrail_name"), entry.get("guardrail_mode")): entry
+                        for entry in cards
                     }
+                    merged = []
+                    seen = set()
+                    for entry in existing:
+                        identity = (entry.get("guardrail_name"), entry.get("guardrail_mode"))
+                        if identity in seen:
+                            continue
+                        seen.add(identity)
+                        # The request bucket is authoritative. LiteLLM 1.111.0
+                        # may already have appended the server card to an early
+                        # snapshot that also retained a caller-supplied lookalike;
+                        # keep one server decision, never both entries.
+                        merged.append(authoritative.get(identity, entry))
                     for entry in cards:
                         identity = (entry.get("guardrail_name"), entry.get("guardrail_mode"))
-                        if identity in positions:
-                            # The request bucket is authoritative. In particular,
-                            # replace a caller-supplied card retained in an early
-                            # LiteLLM metadata snapshot instead of treating it as
-                            # a legitimate duplicate of the server decision.
-                            existing[positions[identity]] = entry
-                        else:
-                            positions[identity] = len(existing)
-                            existing.append(entry)
+                        if identity not in seen:
+                            seen.add(identity)
+                            merged.append(entry)
+                    existing[:] = merged
                 details_obj = getattr(logging_obj, "model_call_details", None)
                 if isinstance(details_obj, dict):
                     details_obj["litellm_params"] = params
