@@ -42,3 +42,5 @@ general_settings:
   cancel_on_disconnect: true
   master_key: os.environ/LITELLM_MASTER_KEY
   store_prompts_in_spend_logs: os.environ/STORE_PROMPTS_IN_SPEND_LOGS
+  disable_spend_logs: os.environ/DISABLE_SPEND_LOGS
+  disable_error_logs: os.environ/DISABLE_ERROR_LOGS

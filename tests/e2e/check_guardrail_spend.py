@@ -566,6 +566,40 @@ def check_mapping_load_failure(base, compose, query):
             pass
 
 
+def assert_no_spend_row(base, compose, query, call_id, label):
+    # Several native writer intervals must pass; an immediate zero proves nothing.
+    time.sleep(5)
+    db = pg_row(compose, call_id)
+    first = pg_first_insert(compose, call_id)
+    api_rows = [row for row in get(base + "/spend/logs/ui?" + query)["data"]
+                if row.get("metadata", {}).get("litellm_call_id") == call_id]
+    assert first is None and db is None and not api_rows, (
+        f"disabled spend logging received a row: {label} call={call_id} "
+        f"first={first} database={db} logs={api_rows}"
+    )
+
+
+def check_disabled_spend_logs(base, compose, query):
+    before = provider_requests(compose)
+    success_status, success_id, _ = invoke(base, "chat", False, "test-mask", PERSON)
+    refusal_status, refusal_id, _ = invoke(base, "chat", False, "test-block", PERSON)
+    assert success_status == 200 and refusal_status == 422
+    assert provider_requests(compose) == before + 1
+    assert_no_spend_row(base, compose, query, success_id, "disable_spend_logs success")
+    assert_no_spend_row(base, compose, query, refusal_id, "disable_spend_logs refusal")
+    print("PASS disable_spend_logs has no native or bypass rows", flush=True)
+
+
+def check_disabled_error_logs(base, compose, query):
+    success_status, success_id, _ = invoke(base, "chat", False, "test-mask", PERSON)
+    assert success_status == 200
+    wait_for_cards(base, compose, query, success_id, 2, "success with disable_error_logs")
+    refusal_status, refusal_id, _ = invoke(base, "chat", False, "test-block", PERSON)
+    assert refusal_status == 422
+    assert_no_spend_row(base, compose, query, refusal_id, "disable_error_logs refusal")
+    print("PASS disable_error_logs keeps success and has no error or bypass rows", flush=True)
+
+
 def check_core(base, compose, query):
     for api in ("chat", "responses"):
         for stream in (False, True):
@@ -630,6 +664,10 @@ def check(base, compose, scenario=None):
                 check_client_cancel(base, compose, query, api)
     if scenario in (None, "mapping-failure"):
         check_mapping_load_failure(base, compose, query)
+    if scenario == "spend-disabled":
+        check_disabled_spend_logs(base, compose, query)
+    if scenario == "error-disabled":
+        check_disabled_error_logs(base, compose, query)
 
 
 if __name__ == "__main__":
@@ -637,6 +675,7 @@ if __name__ == "__main__":
     parser.add_argument("--scenario", choices=(
         "core", "dictionary", "forged", "multiple-pre", "multiple-post",
         "interrupted", "disconnect-chat", "disconnect-responses", "mapping-failure",
+        "spend-disabled", "error-disabled",
     ))
     parser.add_argument("base")
     parser.add_argument("compose", nargs=argparse.REMAINDER)

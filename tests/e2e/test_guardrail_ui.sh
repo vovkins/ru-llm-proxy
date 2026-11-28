@@ -12,7 +12,7 @@ run_suite() {
     export STORE_PROMPTS_IN_SPEND_LOGS="$1"
     "${compose[@]}" up --build -d --wait
     base="http://$("${compose[@]}" port litellm 4000)"
-    curl --retry 60 --retry-delay 1 --retry-all-errors -fsS "$base/health/liveliness" >/dev/null
+    curl --retry 180 --retry-delay 1 --retry-all-errors -fsS "$base/health/liveliness" >/dev/null
     # LiteLLM creates its schema during startup; install the first-INSERT witness
     # only in this disposable functional database, before any measured request.
     "${compose[@]}" exec -T db psql -v ON_ERROR_STOP=1 -U postgres \
@@ -41,5 +41,21 @@ run_suite() {
     "${compose[@]}" down -v --remove-orphans >/dev/null
 }
 
+run_disabled_suite() {
+    scenario="$1"
+    export STORE_PROMPTS_IN_SPEND_LOGS=false
+    export DISABLE_SPEND_LOGS="$2"
+    export DISABLE_ERROR_LOGS="$3"
+    "${compose[@]}" up --build -d --wait
+    base="http://$("${compose[@]}" port litellm 4000)"
+    curl --retry 180 --retry-delay 1 --retry-all-errors -fsS "$base/health/liveliness" >/dev/null
+    "${compose[@]}" exec -T db psql -v ON_ERROR_STOP=1 -U postgres \
+        < "$root/tests/e2e/guardrail_spend_snapshot.sql"
+    python3 "$root/tests/e2e/check_guardrail_spend.py" --scenario "$scenario" "$base" "${compose[@]}"
+    "${compose[@]}" down -v --remove-orphans >/dev/null
+}
+
 run_suite false
 run_suite true
+run_disabled_suite spend-disabled true false
+run_disabled_suite error-disabled false true

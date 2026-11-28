@@ -4133,14 +4133,12 @@ class RuPIIGuardrail(CustomGuardrail):
         decision: reporting.Decision = {}
         decision_token = _STANDARD_LOGGING_DECISION.set(decision)
         report_data = data
-        refused = False
         try:
             result = await self._run_pre_call(user_api_key_dict, cache, data, call_type, started_at)
             if isinstance(result, dict):
                 report_data = result
             return result
         except Exception as error:
-            refused = True
             if "policy_result" not in decision:
                 self._set_logging_decision("guardrail_error", failure_operation="preprocessing",
                                            error_type=type(error).__name__)
@@ -4148,8 +4146,6 @@ class RuPIIGuardrail(CustomGuardrail):
         finally:
             _STANDARD_LOGGING_DECISION.reset(decision_token)
             self._write_guardrail_information(report_data, "pre_call", decision, started_wall, started_at)
-            if refused:
-                reporting.reconcile_spend_information(report_data, error=True)
 
     async def _run_pre_call(self, user_api_key_dict, cache, data, call_type, started_at):
         self._clear_inbound_pii_metadata(data)
@@ -4909,11 +4905,9 @@ class RuPIIGuardrail(CustomGuardrail):
         started_perf, started_wall = time.perf_counter(), time.time()
         decision: reporting.Decision = {}
         token = _STANDARD_LOGGING_DECISION.set(decision)
-        failed = False
         try:
             await self._post_call_success_with_logging(data, user_api_key_dict, response)
         except BaseException as error:
-            failed = True
             if decision.get("status") != reporting.FAILED:
                 self._set_logging_decision(
                     "post_call_failure", error_type=type(error).__name__, failure_operation="response_restoration",
@@ -4922,8 +4916,6 @@ class RuPIIGuardrail(CustomGuardrail):
         finally:
             try:
                 self._write_guardrail_information(data, "post_call", decision, started_wall, started_perf)
-                if failed:
-                    reporting.reconcile_spend_information(data, error=True)
             finally:
                 _STANDARD_LOGGING_DECISION.reset(token)
 
@@ -5107,8 +5099,6 @@ class RuPIIGuardrail(CustomGuardrail):
                 self._write_guardrail_information(
                     request_data, "post_call", decision, started_wall, started_perf,
                 )
-                if "input" in request_data:
-                    reporting.reconcile_spend_information(request_data)
 
     async def _stream_response_with_logging(
         self,

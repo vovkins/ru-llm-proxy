@@ -1,7 +1,5 @@
 """Per-execution decisions and their content-free LiteLLM spend-log projection."""
-import asyncio
 from contextvars import ContextVar
-import json
 import logging
 import re
 import time
@@ -225,7 +223,7 @@ def write_information(guardrail, data, mode, decision: Decision, started_wall, s
                 tracing_detail={
                     "guardrail_action": result,
                     "violation_categories": sorted(set(decision.get("rules", ())) | masked.keys() | detected.keys()),
-                    # 1.98.0 copies tracing_detail into the spend entry before independently
+                    # LiteLLM copies tracing_detail into the spend entry before independently
                     # redacting guardrail_response. Never copy the request/exception here.
                     "ru_guardrail_report": {
                         "version": 1, "analysis": decision.get("analysis", "not_started"),
@@ -283,125 +281,3 @@ def write_information(guardrail, data, mode, decision: Decision, started_wall, s
                         payload["guardrail_information"] = list(cards)
     except Exception as error:
         logging.getLogger(__name__).warning("pii_guardrail_information_failed: %s", type(error).__name__)
-
-
-# LiteLLM 1.98.0 can publish an early-refusal or post-call-failure spend row
-# before copying the guardrail's metadata. Responses SSE can publish its success
-# row when the provider's terminal event arrives, before the restoration iterator
-# closes. Reconcile ONLY those paths against their existing native spend row;
-# no new spend entry or second callback is emitted.
-_RECONCILE_SPEND_SQL = """
-UPDATE "LiteLLM_SpendLogs" AS spend
-SET metadata = jsonb_set(
-    COALESCE(spend.metadata, '{}'::jsonb), '{guardrail_information}',
-    (CASE WHEN jsonb_typeof(spend.metadata->'guardrail_information') = 'array'
-          THEN spend.metadata->'guardrail_information' ELSE '[]'::jsonb END) ||
-    COALESCE((
-        SELECT jsonb_agg(incoming)
-        FROM jsonb_array_elements($1::jsonb) AS incoming
-        WHERE NOT EXISTS (
-            SELECT 1
-            FROM jsonb_array_elements(
-                CASE WHEN jsonb_typeof(spend.metadata->'guardrail_information') = 'array'
-                     THEN spend.metadata->'guardrail_information' ELSE '[]'::jsonb END
-            ) AS present
-            WHERE present->>'guardrail_name' = incoming->>'guardrail_name'
-              AND present->>'guardrail_mode' = incoming->>'guardrail_mode'
-        )
-    ), '[]'::jsonb), true
-)
-WHERE spend.request_id IN ($2::text, $3::text)
-  AND spend.metadata->>'litellm_call_id' = $3::text
-"""
-
-
-_RECONCILIATION_STATE = "_ru_guardrail_spend_reconciliation_state"
-
-
-def _reconciliation_state(logging_obj):
-    """Keep scheduling state on LiteLLM's per-request object, never in request JSON."""
-    attributes = getattr(logging_obj, "__dict__", None)
-    if not isinstance(attributes, dict):
-        return None
-    state = attributes.get(_RECONCILIATION_STATE)
-    if not isinstance(state, dict):
-        state = {"cards": {}, "synced": set(), "task": None}
-        attributes[_RECONCILIATION_STATE] = state
-    return state
-
-
-def _schedule_spend_reconciliation(data, *, error=False):
-    """Coalesce best-effort repairs of LiteLLM's existing asynchronous row."""
-    logging_obj = data.get("litellm_logging_obj")
-    call_id = getattr(logging_obj, "litellm_call_id", None)
-    cards = _request_cards(data)
-    if not isinstance(call_id, str) or not cards:
-        return
-    state = _reconciliation_state(logging_obj)
-    if state is None:
-        return
-    for card in cards:
-        name = card.get("guardrail_name")
-        mode = card.get("guardrail_mode")
-        if isinstance(name, str) and isinstance(mode, str):
-            state["cards"][name, mode] = card
-    if not set(state["cards"]).difference(state["synced"]):
-        return
-
-    from litellm.proxy import proxy_server
-    from litellm.proxy.spend_tracking import spend_tracking_utils
-
-    if getattr(proxy_server, "disable_spend_logs", False) is True:
-        return
-    settings = getattr(proxy_server, "general_settings", {})
-    if error and isinstance(settings, dict) and settings.get("disable_error_logs") is True:
-        return
-    task = state.get("task")
-    if task is not None and not task.done():
-        return
-
-    async def update_native_row():
-        try:
-            if proxy_server.prisma_client is None:
-                return
-            for attempt in range(40):
-                current = list(state["cards"].items())
-                safe_cards = spend_tracking_utils._sanitize_guardrail_information_for_spend_logs(
-                    [card for _, card in current]
-                )
-                payload = json.dumps(safe_cards)
-                details = getattr(logging_obj, "model_call_details", None)
-                cached = details.get("standard_logging_object") if isinstance(details, dict) else None
-                row_id = cached.get("id") if isinstance(cached, dict) else call_id
-                if not isinstance(row_id, str):
-                    row_id = call_id
-                count = await proxy_server.prisma_client.db.execute_raw(
-                    _RECONCILE_SPEND_SQL, payload, row_id, call_id,
-                )
-                if count:
-                    state["synced"].update(identity for identity, _ in current)
-                    if not set(state["cards"]).difference(state["synced"]):
-                        return
-                    # Another post-call guardrail finished during the SQL await.
-                    # Merge its card into the same native row without a second task.
-                    continue
-                await asyncio.sleep(min(.1 + .1 * attempt, 1.))
-            logging.getLogger(__name__).warning("pii_guardrail_spend_reconciliation_timed_out")
-        except Exception as update_error:
-            logging.getLogger(__name__).warning(
-                "pii_guardrail_spend_reconciliation_failed: %s", type(update_error).__name__,
-            )
-        finally:
-            state["task"] = None
-
-    state["task"] = asyncio.create_task(update_native_row())
-
-
-def reconcile_spend_information(data, *, error=False):
-    """Never let logging or database diagnostics change the proxy response."""
-    try:
-        _schedule_spend_reconciliation(data, error=error)
-    except Exception as schedule_error:
-        logging.getLogger(__name__).warning(
-            "pii_guardrail_spend_reconciliation_failed: %s", type(schedule_error).__name__,
-        )

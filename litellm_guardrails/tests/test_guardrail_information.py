@@ -3,7 +3,6 @@
 import asyncio
 import copy
 import json
-import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -294,7 +293,7 @@ async def test_post_call_mapping_load_failure_is_not_success():
 
 
 @pytest.mark.asyncio
-async def test_nonstream_post_failure_reconciles_the_native_error_row():
+async def test_nonstream_post_failure_preserves_the_native_diagnostic_card():
     g = guardrail(failure_mode="fail_closed")
     g.guardrail_name = "ru-pii-mask-post"
     g._load_mapping = AsyncMock(side_effect=ConnectionError("private"))
@@ -302,10 +301,13 @@ async def test_nonstream_post_failure_reconciles_the_native_error_row():
     response = litellm.ModelResponse(
         choices=[{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
     )
-    with patch.object(guardrail_reporting, "reconcile_spend_information") as reconcile:
-        with pytest.raises(pii_guardrail.ProxyException):
-            await g.async_post_call_success_hook(data, MagicMock(), response)
-    reconcile.assert_called_once_with(data, error=True)
+    with pytest.raises(pii_guardrail.ProxyException):
+        await g.async_post_call_success_hook(data, MagicMock(), response)
+    (entry,) = entries(data)
+    assert entry["guardrail_action"] == "fail_closed"
+    assert entry["guardrail_status"] == "guardrail_failed_to_respond"
+    assert entry["ru_guardrail_report"]["failure_operation"] == "mapping_load"
+    assert not hasattr(guardrail_reporting, "reconcile_spend_information")
 
 
 @pytest.mark.asyncio
@@ -704,120 +706,6 @@ def test_dictionary_id_is_absent_under_both_spend_redaction_modes(store_prompts)
     assert stored["ru_guardrail_report"]["dictionary_substitution_count"] == 2
     if not store_prompts:
         assert stored["guardrail_response"] == spend_tracking_utils.REDACTED_BY_LITELM_STRING
-
-
-@pytest.mark.asyncio
-async def test_spend_reconciliation_uses_existing_call_id_and_redacted_cards():
-    g = guardrail()
-    data = {"litellm_metadata": {}}
-    g._write_guardrail_information(
-        data, "pre_call", {"policy_result": "clean", "status": "success"},
-        time.time(), time.perf_counter(),
-    )
-    logging_obj = MagicMock(litellm_call_id="test-call-id")
-    logging_obj.model_call_details = {"standard_logging_object": {"id": "provider-response-id"}}
-    data["litellm_logging_obj"] = logging_obj
-    db = AsyncMock()
-    db.execute_raw.return_value = 1
-    with patch.dict(sys.modules, {"litellm.proxy.proxy_server": MagicMock(prisma_client=MagicMock(db=db))}), patch.object(
-        spend_tracking_utils, "stores_full_prompts_in_spend_logs",
-        return_value=False,
-    ):
-        guardrail_reporting.reconcile_spend_information(data)
-        guardrail_reporting.reconcile_spend_information(data)
-        await asyncio.sleep(.01)
-    db.execute_raw.assert_awaited_once()
-    sql, payload, provider_id, call_id = db.execute_raw.await_args.args
-    assert 'UPDATE "LiteLLM_SpendLogs"' in sql
-    assert provider_id == "provider-response-id"
-    assert call_id == "test-call-id"
-    assert json.loads(payload)[0]["guardrail_response"] == "REDACTED_BY_LITELM"
-
-
-@pytest.mark.asyncio
-async def test_reconciliation_coalesces_later_post_cards_in_one_task():
-    g = guardrail()
-    data = {
-        "litellm_metadata": {},
-        # A caller-controlled lookalike must not disable internal scheduling.
-        "_ru_guardrail_spend_reconciliation_started": True,
-    }
-    g._write_guardrail_information(
-        data, "pre_call", {"policy_result": "masked", "status": "success"},
-        time.time(), time.perf_counter(),
-    )
-    logging_obj = MagicMock(litellm_call_id="test-call-id", model_call_details={})
-    data["litellm_logging_obj"] = logging_obj
-    db = AsyncMock()
-    first_update = asyncio.Event()
-    release_first = asyncio.Event()
-
-    async def execute_raw(*_args):
-        if db.execute_raw.await_count == 1:
-            first_update.set()
-            await release_first.wait()
-        return 1
-
-    db.execute_raw.side_effect = execute_raw
-    proxy = MagicMock(
-        disable_spend_logs=False, general_settings={},
-        prisma_client=MagicMock(db=db),
-    )
-    with patch.dict(sys.modules, {"litellm.proxy.proxy_server": proxy}), patch.object(
-        spend_tracking_utils, "stores_full_prompts_in_spend_logs",
-        return_value=False,
-    ):
-        guardrail_reporting.reconcile_spend_information(data)
-        await asyncio.wait_for(first_update.wait(), timeout=1)
-        post = guardrail()
-        post.guardrail_name = "second-post"
-        post._write_guardrail_information(
-            data, "post_call", {"policy_result": "restored", "status": "success"},
-            time.time(), time.perf_counter(),
-        )
-        guardrail_reporting.reconcile_spend_information(data)
-        release_first.set()
-        for _ in range(100):
-            if db.execute_raw.await_count == 2:
-                break
-            await asyncio.sleep(.01)
-    assert db.execute_raw.await_count == 2
-    payload = json.loads(db.execute_raw.await_args_list[1].args[1])
-    assert {(card["guardrail_name"], card["guardrail_mode"]) for card in payload} == {
-        ("ru-pii-mask-pre", "pre_call"), ("second-post", "post_call"),
-    }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("spend_disabled,error_disabled,error", [
-    (True, False, False),
-    (False, True, True),
-])
-async def test_disabled_native_rows_do_not_start_reconciliation(
-    spend_disabled, error_disabled, error,
-):
-    g = guardrail()
-    data = {"litellm_metadata": {}}
-    g._write_guardrail_information(
-        data, "pre_call", {"policy_result": "clean", "status": "success"},
-        time.time(), time.perf_counter(),
-    )
-    data["litellm_logging_obj"] = MagicMock(
-        litellm_call_id="test-call-id", model_call_details={},
-    )
-    db = AsyncMock()
-    proxy = MagicMock(
-        disable_spend_logs=spend_disabled,
-        general_settings={"disable_error_logs": error_disabled},
-        prisma_client=MagicMock(db=db),
-    )
-    with patch.dict(sys.modules, {"litellm.proxy.proxy_server": proxy}), patch.object(
-        guardrail_reporting.asyncio, "create_task", wraps=asyncio.create_task,
-    ) as create_task:
-        guardrail_reporting.reconcile_spend_information(data, error=error)
-        await asyncio.sleep(0)
-    create_task.assert_not_called()
-    db.execute_raw.assert_not_awaited()
 
 
 @pytest.mark.asyncio

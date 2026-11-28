@@ -31,6 +31,8 @@ services:
       UI_PASSWORD: smoke-test-only
       STORE_MODEL_IN_DB: "True"
       STORE_PROMPTS_IN_SPEND_LOGS: "${STORE_PROMPTS_IN_SPEND_LOGS:-false}"
+      DISABLE_SPEND_LOGS: "${DISABLE_SPEND_LOGS:-false}"
+      DISABLE_ERROR_LOGS: "${DISABLE_ERROR_LOGS:-false}"
     volumes:
       - ./litellm-config.guardrail-ui.yaml:/app/config.yaml:ro
       - ./guardrail_spend_probe.py:/app/guardrail_spend_probe.py:ro
