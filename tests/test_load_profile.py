@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests" / "load"))
 
 import load_support  # noqa: E402
+import guardrail_spend_compare  # noqa: E402
 import cache_contract_probe  # noqa: E402
 import manage_keys  # noqa: E402
 import resilience_checks  # noqa: E402
@@ -816,6 +817,143 @@ def test_cpu_interval_measures_throttling_without_equating_it_to_host_load():
         assert sample_metrics.cpu_interval(before, after, seconds) == {"available": False}
     changed = sample_metrics.cpu_interval(before, dict(after, quota_cores=1), 2)
     assert changed["quota_changed"] and changed["quota_cores"] is None
+
+
+def test_guardrail_spend_specs_are_deterministic_and_select_expected_guardrail():
+    first = guardrail_spend_compare.build_specs(
+        "steady", count=4, duration=6, units=20, serial_start=10_000,
+    )
+    second = guardrail_spend_compare.build_specs(
+        "steady", count=4, duration=6, units=20, serial_start=10_000,
+    )
+
+    assert first == second
+    assert [spec.api for spec in first] == ["chat", "responses", "chat", "responses"]
+    assert [spec.stream for spec in first] == [False, False, True, True]
+    assert [spec.offset for spec in first] == [0, 2, 4, 6]
+    assert all(spec.payload["guardrails"] == ["load-mask"] for spec in first)
+
+    refusal = guardrail_spend_compare.build_specs(
+        "early-refusals", count=1, duration=0, units=20,
+    )[0]
+    assert refusal.payload["guardrails"] == ["load-block"]
+    assert refusal.expected_status == 422
+    assert refusal.expected_error == "pii_blocked"
+
+
+def test_guardrail_spend_sql_accounting_counts_zero_row_card_updates():
+    statements = [
+        {
+            "queryid": "1", "calls": 7, "rows": 2, "total_exec_time_ms": "12.5",
+            "query": 'UPDATE "public"."LiteLLM_SpendLogs" SET metadata = jsonb_set('
+                     'metadata, $1, $2) WHERE request_id IN ($3, $4) '
+                     'AND EXISTS (SELECT 1 FROM jsonb_array_elements($5) AS incoming)',
+        },
+        {
+            "queryid": "2", "calls": 2, "rows": 20, "total_exec_time_ms": "8",
+            "query": 'INSERT INTO "public"."LiteLLM_SpendLogs" (request_id) SELECT $1',
+        },
+        {
+            "queryid": "3", "calls": 4, "rows": 4, "total_exec_time_ms": "2",
+            "query": 'SELECT token FROM "LiteLLM_VerificationToken" WHERE token = $1',
+        },
+        {
+            "queryid": "4", "calls": 9, "rows": 9, "total_exec_time_ms": "3",
+            "query": 'SELECT count(*) FROM "LiteLLM_SpendLogs"',
+        },
+        {
+            "queryid": "5", "calls": 1, "rows": 1, "total_exec_time_ms": "0.1",
+            "query": "SELECT pg_stat_statements_reset()",
+        },
+    ]
+
+    result = guardrail_spend_compare.aggregate_statements(statements, request_count=10)
+
+    assert result["sql_calls_total"] == 13
+    assert result["sql_calls_per_request"] == 1.3
+    assert result["native_spend_insert_calls"] == 2
+    assert result["native_spend_insert_rows"] == 20
+    assert result["card_update_calls"] == 7
+    assert result["card_update_rows"] == 2
+    assert result["card_update_zero_row_attempts"] == 5
+    assert result["observer_spend_count_calls_excluded"] == 9
+    assert result["observer_reset_calls_excluded"] == 1
+
+
+def test_guardrail_spend_summary_treats_expected_refusal_as_completed_work():
+    specs = guardrail_spend_compare.build_specs(
+        "early-refusals", count=2, duration=1, units=20,
+    )
+    rows = [
+        {
+            "profile": "early-refusals", "index": 0, "api": "chat", "stream": False,
+            "outcome": "expected_refusal", "http_status": 422, "total_ms": 10,
+            "completed_offset_seconds": .1, "start_delay_ms": .2,
+        },
+        {
+            "profile": "early-refusals", "index": 1, "api": "chat", "stream": False,
+            "outcome": "expected_refusal", "http_status": 422, "total_ms": 20,
+            "completed_offset_seconds": 1.1, "start_delay_ms": .3,
+        },
+    ]
+
+    summary = guardrail_spend_compare.summarize_workload(specs, rows, epoch=100)
+
+    assert summary["failure_count"] == 0
+    assert summary["expected_outcome_count"] == 2
+    assert summary["client_latency_ms"] == {"p50": 10, "p95": 20, "p99": 20}
+    assert summary["nonstream_latency_ms"] == {"p50": 10, "p95": 20, "p99": 20}
+    assert summary["sse_completion_ms"] is None
+    assert summary["operation_counts"] == {"chat:nonstream": 2}
+    assert summary["schedule_violation_count"] == 0
+    late_rows = [dict(rows[0]), dict(rows[1], start_delay_ms=501)]
+    assert guardrail_spend_compare.summarize_workload(
+        specs, late_rows, epoch=100,
+    )["schedule_violation_count"] == 1
+
+
+def test_guardrail_spend_rejects_malformed_or_incomplete_success_responses():
+    malformed_chat = (
+        'data: {"choices":[{"delta":{"content":"ok"}}]}\n'
+        'data: {not-json}\n'
+        'data: [DONE]\n'
+    )
+    output, terminal, protocol_error = guardrail_spend_compare.decode_success_body(
+        malformed_chat, "chat", True,
+    )
+    assert output == "ok"
+    assert terminal is True
+    assert protocol_error is True
+
+    incomplete = json.dumps({
+        "status": "incomplete",
+        "output": [{"content": [{"text": "synthetic-marker"}]}],
+    })
+    output, terminal, protocol_error = guardrail_spend_compare.decode_success_body(
+        incomplete, "responses", False,
+    )
+    assert output == "synthetic-marker"
+    assert terminal is False
+    assert protocol_error is False
+
+
+def test_guardrail_spend_early_refusal_requires_the_public_pii_reason():
+    spec = guardrail_spend_compare.build_specs(
+        "early-refusals", count=1, duration=0, units=20,
+    )[0]
+    blocked = json.dumps({"error": {
+        "message": "litellm.UnprocessableEntityError: "
+                   + guardrail_spend_compare.PII_BLOCKED_MESSAGE,
+        "code": "422",
+    }})
+    other = json.dumps({"error": {"message": "request validation failed", "code": "422"}})
+
+    blocked_code = guardrail_spend_compare.response_error_code(blocked)
+    other_code = guardrail_spend_compare.response_error_code(other)
+    assert blocked_code == "pii_blocked"
+    assert guardrail_spend_compare.refusal_matches(spec, 422, blocked_code)
+    assert other_code == "422"
+    assert not guardrail_spend_compare.refusal_matches(spec, 422, other_code)
 
 
 def test_cpu_sampler_never_reports_missing_cgroups_as_zero_cpu(monkeypatch):
