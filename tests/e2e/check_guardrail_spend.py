@@ -121,6 +121,17 @@ def wait_probe_barrier(compose, timeout=20):
     raise AssertionError("last post-call guardrail did not reach the spend probe barrier")
 
 
+def wait_probe_writer_blocked(compose, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = probe_control(compose, "/state")
+        if state["writer_blocked"]:
+            return state
+        assert not state["writer_timed_out"], "spend writer probe timed out"
+        time.sleep(.05)
+    raise AssertionError("native spend writer did not reach the INSERT barrier")
+
+
 def wait_mock_state(compose, key, *, closed=False, timeout=10):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -566,6 +577,65 @@ def check_mapping_load_failure(base, compose, query):
             pass
 
 
+def check_writer_independence(base, compose, query):
+    success_cards = Counter({("test-mask", "pre_call"): 1, ("test-post", "post_call"): 1})
+    cases = (
+        ("plain Chat", "chat", False, "test-mask", PERSON, 200, success_cards, "success"),
+        ("early Chat refusal", "chat", False, "test-block", PERSON, 422,
+         Counter({("test-block", "pre_call"): 1}), "failure"),
+        ("completed Responses SSE", "responses", True, "test-mask", PERSON, 200,
+         success_cards, "success"),
+    )
+    for label, api, stream, guardrail, content, expected_status, expected_cards, spend_status in cases:
+        before = provider_requests(compose)
+        probe_control(compose, "/writer-arm")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(invoke, base, api, stream, guardrail, content)
+            try:
+                state = wait_probe_writer_blocked(compose)
+                try:
+                    status, call_id, body = pending.result(timeout=5)
+                except TimeoutError as error:
+                    raise AssertionError(f"{label} waited for the blocked spend INSERT") from error
+                assert status == expected_status, (label, status, body)
+                assert call_id in state["writer_call_ids"], (
+                    f"blocked batch does not contain the completed client call: {label} {call_id}"
+                )
+                if expected_status == 200:
+                    assert PERSON in body, (label, "response was not restored")
+                    assert provider_requests(compose) == before + 1
+                else:
+                    assert provider_requests(compose) == before
+                if api == "responses" and stream:
+                    assert "response.completed" in body, "Responses SSE did not complete before INSERT release"
+
+                # The target row is still only in the writer, while unrelated DB
+                # reads and the Prisma-backed Logs API remain available.
+                assert pg_row(compose, call_id) is None, (label, "row inserted before release")
+                assert pg_first_insert(compose, call_id) is None, (label, "INSERT witnessed before release")
+                answer = subprocess.check_output(
+                    [*compose, "exec", "-T", "db", "psql", "-qtAX", "-U", "postgres", "-c", "SELECT 1"],
+                    text=True, timeout=15,
+                )
+                assert answer.strip() == "1"
+                logs = get(base + "/spend/logs/ui?" + query)["data"]
+                assert not any(row.get("metadata", {}).get("litellm_call_id") == call_id for row in logs)
+            finally:
+                probe_control(compose, "/writer-release")
+
+        db, api_row, cards = wait_for_cards(
+            base, compose, query, call_id, sum(expected_cards.values()), f"writer-delayed {label}",
+        )
+        assert_safe_log(db, api_row, cards, call_id, spend_status)
+        identities = Counter(
+            (card.get("guardrail_name"), card.get("guardrail_mode"))
+            for card in cards if isinstance(card, dict)
+        )
+        assert identities == expected_cards, (label, card_summary(cards))
+        assert not probe_control(compose, "/state")["writer_timed_out"]
+        print(f"PASS {label} completes while its spend INSERT is blocked", call_id, flush=True)
+
+
 def assert_no_spend_row(base, compose, query, call_id, label):
     # Several native writer intervals must pass; an immediate zero proves nothing.
     time.sleep(5)
@@ -643,6 +713,8 @@ def check(base, compose, scenario=None):
     end = (datetime.datetime.now(datetime.timezone.utc) +
            datetime.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
     query = urllib.parse.urlencode({"start_date": start, "end_date": end})
+    if scenario in (None, "writer-independence"):
+        check_writer_independence(base, compose, query)
     if scenario in (None, "core"):
         check_core(base, compose, query)
     if scenario in (None, "dictionary"):
@@ -675,7 +747,7 @@ if __name__ == "__main__":
     parser.add_argument("--scenario", choices=(
         "core", "dictionary", "forged", "multiple-pre", "multiple-post",
         "interrupted", "disconnect-chat", "disconnect-responses", "mapping-failure",
-        "spend-disabled", "error-disabled",
+        "writer-independence", "spend-disabled", "error-disabled",
     ))
     parser.add_argument("base")
     parser.add_argument("compose", nargs=argparse.REMAINDER)

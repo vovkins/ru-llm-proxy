@@ -20,11 +20,16 @@ PORT = 8765
 MAX_EVENTS = 512
 _LOCK = threading.Lock()
 _RELEASE = threading.Event()
+_WRITER_RELEASE = threading.Event()
 _PENDING_WRITE: tuple | None = None
 _STATE: dict[str, Any] = {
     "armed": False,
     "barrier_entered": False,
     "barrier_timed_out": False,
+    "writer_armed": False,
+    "writer_blocked": False,
+    "writer_timed_out": False,
+    "writer_call_ids": [],
     "events": [],
     "writes": [],
     "hook_entries": [],
@@ -81,23 +86,33 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
         global _PENDING_WRITE
-        if self.path not in {"/arm", "/release", "/reset"}:
+        if self.path not in {"/arm", "/release", "/reset", "/writer-arm", "/writer-release"}:
             _json_response(self, 404, {"error": "not_found"})
             return
         with _LOCK:
-            if self.path in {"/arm", "/reset"}:
-                _PENDING_WRITE = None
-                _STATE["events"] = []
-                _STATE["barrier_entered"] = False
-                _STATE["barrier_timed_out"] = False
-                _RELEASE.clear()
-            if self.path == "/arm":
-                _STATE["armed"] = True
-            elif self.path == "/reset":
-                _STATE["armed"] = False
+            if self.path == "/writer-arm":
+                _WRITER_RELEASE.clear()
+                _STATE["writer_armed"] = True
+                _STATE["writer_blocked"] = False
+                _STATE["writer_timed_out"] = False
+                _STATE["writer_call_ids"] = []
+            elif self.path == "/writer-release":
+                _STATE["writer_armed"] = False
+                _WRITER_RELEASE.set()
             else:
-                _STATE["armed"] = False
-                _RELEASE.set()
+                if self.path in {"/arm", "/reset"}:
+                    _PENDING_WRITE = None
+                    _STATE["events"] = []
+                    _STATE["barrier_entered"] = False
+                    _STATE["barrier_timed_out"] = False
+                    _RELEASE.clear()
+                if self.path == "/arm":
+                    _STATE["armed"] = True
+                elif self.path == "/reset":
+                    _STATE["armed"] = False
+                else:
+                    _STATE["armed"] = False
+                    _RELEASE.set()
         _json_response(self, 200, {"ok": True})
 
 
@@ -164,9 +179,47 @@ def _patch_guardrail_class(guardrail_class) -> None:
     guardrail_class._spend_probe_installed = True
 
 
+def _patch_writer() -> None:
+    from litellm.repositories.table_repositories import SpendLogsRepository
+
+    if getattr(SpendLogsRepository, "_spend_probe_installed", False):
+        return
+    original_insert = SpendLogsRepository.insert_with_deliveries
+
+    async def observed_insert(repository, rows, *, write_spend_logs=True):
+        with _LOCK:
+            should_block = bool(rows) and write_spend_logs and _STATE["writer_armed"]
+            if should_block:
+                _STATE["writer_armed"] = False
+                _STATE["writer_blocked"] = True
+                _STATE["writer_call_ids"] = sorted({
+                    call_id for row in rows
+                    if isinstance((call_id := _metadata(row).get("litellm_call_id")), str)
+                })
+        if not should_block:
+            return await original_insert(repository, rows, write_spend_logs=write_spend_logs)
+        try:
+            # Delay the real INSERT without blocking LiteLLM's event loop or any
+            # other Prisma operation. The control API exposes IDs, never content.
+            released = await asyncio.to_thread(_WRITER_RELEASE.wait, 30)
+            if not released:
+                with _LOCK:
+                    _STATE["writer_timed_out"] = True
+                raise RuntimeError("spend writer probe barrier timed out")
+            return await original_insert(repository, rows, write_spend_logs=write_spend_logs)
+        finally:
+            with _LOCK:
+                _STATE["writer_blocked"] = False
+
+    SpendLogsRepository.insert_with_deliveries = observed_insert
+    SpendLogsRepository._spend_probe_installed = True
+
+
 def install() -> None:
     from litellm.proxy import utils as proxy_utils
     from litellm.proxy.guardrails import guardrail_registry
+
+    _patch_writer()
 
     original_enqueue = proxy_utils.enqueue_spend_logs
 
