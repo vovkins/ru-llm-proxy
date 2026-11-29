@@ -109,11 +109,11 @@ def set_decision(policy_result, *, decision=None, status=None, rules=None, rule_
         decision["dictionary_substitution_count"] = dictionary_substitution_count
 
 
-def stream_failure(decision, result, operation, error=None):
+def stream_failure(decision, result, operation, error=None, *, error_type=None):
     """Cleanup and exception translation must preserve the first diagnosed failure."""
-    if decision is not None and decision.get("status") != FAILED:
+    if decision is not None and decision.get("status") not in {FAILED, "guardrail_intervened"}:
         set_decision(result, decision=decision, status=FAILED, failure_operation=operation,
-                     error_type=type(error).__name__ if error is not None else None)
+                     error_type=error_type if error is None else type(error).__name__)
 
 
 _INFORMATION_KEY = "standard_logging_guardrail_information"
@@ -160,8 +160,8 @@ def _created_cards(logging_obj):
     return created
 
 
-def clear_inbound_information(data):
-    """Discard caller-supplied cards, retaining earlier executions in this request."""
+def clear_inbound_information(data, guardrail=None):
+    """Clear RU cards selectively; LiteLLM already stripped caller input at ingress."""
     created = _created_cards(data.get("litellm_logging_obj"))
     trusted_ids = {id(card) for card in created or ()}
     for field in ("metadata", "litellm_metadata"):
@@ -169,7 +169,11 @@ def clear_inbound_information(data):
         if not isinstance(bucket, dict) or _INFORMATION_KEY not in bucket:
             continue
         cards = _metadata_cards(bucket)
-        cards[:] = [card for card in cards if id(card) in trusted_ids]
+        cards[:] = [
+            card for card in cards
+            if id(card) in trusted_ids
+            or (card.get("guardrail_name"), card.get("guardrail_mode")) != (guardrail, "pre_call")
+        ]
         if not cards:
             bucket.pop(_INFORMATION_KEY, None)
 
@@ -241,6 +245,7 @@ def write_information(guardrail, data, mode, decision: Decision, started_wall, s
         if logging_obj is not None:
             params = getattr(logging_obj, "litellm_params", None)
             if isinstance(params, dict):
+                trusted_ids = {id(card) for card in created or ()}
                 for field in ("metadata", "litellm_metadata"):
                     internal = params.setdefault(field, {})
                     if not isinstance(internal, dict):
@@ -256,6 +261,14 @@ def write_information(guardrail, data, mode, decision: Decision, started_wall, s
                     seen = set()
                     for entry in existing:
                         identity = (entry.get("guardrail_name"), entry.get("guardrail_mode"))
+                        replacement = authoritative.get(identity)
+                        if replacement is None:
+                            # A snapshot can retain caller input even after the
+                            # request bucket was cleaned. Keep unmatched entries
+                            # only when this logging object created them.
+                            if id(entry) not in trusted_ids:
+                                continue
+                            replacement = entry
                         if identity in seen:
                             continue
                         seen.add(identity)
@@ -263,7 +276,7 @@ def write_information(guardrail, data, mode, decision: Decision, started_wall, s
                         # may already have appended the server card to an early
                         # snapshot that also retained a caller-supplied lookalike;
                         # keep one server decision, never both entries.
-                        merged.append(authoritative.get(identity, entry))
+                        merged.append(replacement)
                     for entry in cards:
                         identity = (entry.get("guardrail_name"), entry.get("guardrail_mode"))
                         if identity not in seen:

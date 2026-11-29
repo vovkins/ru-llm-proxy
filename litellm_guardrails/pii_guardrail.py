@@ -1519,7 +1519,7 @@ class RuPIIGuardrail(CustomGuardrail):
             error_code="guardrail_dependency_unavailable", error_type=type(error).__name__,
         )
         if self._responses_state_context(data):
-            self._raise_responses_state_error(unavailable_state())
+            self._raise_responses_state_error(unavailable_state(), decision=decision)
         if self.failure_mode == "fail_closed":
             self._log_gateway_audit(
                 request_id=request_id,
@@ -3606,10 +3606,12 @@ class RuPIIGuardrail(CustomGuardrail):
             raise unavailable_state() from None
 
     @staticmethod
-    def _raise_responses_state_error(error: ResponsesStateError) -> None:
-        decision = reporting.current.get()
+    def _raise_responses_state_error(error: ResponsesStateError, decision=None) -> None:
+        if decision is None:
+            decision = reporting.current.get()
         if decision is not None and decision.get("status") != reporting.FAILED:
-            reporting.set_decision(error.code, error_code=error.code, failure_operation="responses_state",
+            reporting.set_decision(error.code, decision=decision, error_code=error.code,
+                                  failure_operation="responses_state",
                                   status="guardrail_intervened" if error.status < 500 else reporting.FAILED)
         _safe_log(logging.WARNING, "pii_history_error", code=error.code)
         raise HTTPException(status_code=error.status, detail={
@@ -3671,6 +3673,7 @@ class RuPIIGuardrail(CustomGuardrail):
 
     async def _publish_responses_state(
         self, data: dict, auth: UserAPIKeyAuth, response: Any, mapping: dict[str, str],
+        decision=None,
     ) -> None:
         context = self._responses_state_context(data)
         if not context or context.get("published"):
@@ -3688,7 +3691,7 @@ class RuPIIGuardrail(CustomGuardrail):
             )
             context["published"] = True
         except ResponsesStateError as error:
-            self._raise_responses_state_error(error)
+            self._raise_responses_state_error(error, decision=decision)
 
     def _get_request_id(self, data: dict) -> str:
         """Generate a server-side mapping ID for request-scoped PII."""
@@ -3722,9 +3725,9 @@ class RuPIIGuardrail(CustomGuardrail):
         )
 
     @staticmethod
-    def _clear_inbound_pii_metadata(data: dict) -> None:
+    def _clear_inbound_pii_metadata(data: dict, guardrail_name) -> None:
         """Remove caller-supplied guardrail-internal metadata from a new request."""
-        reporting.clear_inbound_information(data)
+        reporting.clear_inbound_information(data, guardrail_name)
         transport_metadata = data.get("litellm_metadata")
         if isinstance(transport_metadata, dict):
             transport_metadata.pop(TRANSPORT_ID, None)
@@ -4148,7 +4151,7 @@ class RuPIIGuardrail(CustomGuardrail):
             self._write_guardrail_information(report_data, "pre_call", decision, started_wall, started_at)
 
     async def _run_pre_call(self, user_api_key_dict, cache, data, call_type, started_at):
-        self._clear_inbound_pii_metadata(data)
+        self._clear_inbound_pii_metadata(data, self.guardrail_name)
         request_id = self._get_request_id(data)
         bind_guardrail_audit_id(request_id)
         request_targets = self._iter_request_text_targets(data)
@@ -4255,7 +4258,7 @@ class RuPIIGuardrail(CustomGuardrail):
     async def _abort_preprocessing(self, data: dict, originals: list, request_id: str) -> None:
         for target, field, original in originals:
             target[field] = original
-        self._clear_inbound_pii_metadata(data)
+        self._clear_inbound_pii_metadata(data, self.guardrail_name)
         try:
             await self._delete_mapping(request_id)
         except Exception as error:
@@ -4908,7 +4911,7 @@ class RuPIIGuardrail(CustomGuardrail):
         try:
             await self._post_call_success_with_logging(data, user_api_key_dict, response)
         except BaseException as error:
-            if decision.get("status") != reporting.FAILED:
+            if decision.get("status") not in {reporting.FAILED, "guardrail_intervened"}:
                 self._set_logging_decision(
                     "post_call_failure", error_type=type(error).__name__, failure_operation="response_restoration",
                 )
@@ -5135,7 +5138,7 @@ class RuPIIGuardrail(CustomGuardrail):
                         restorer = StreamingResponseRestorer(mapping)
                     else:
                         if self._responses_state_context(request_data):
-                            self._raise_responses_state_error(unavailable_state())
+                            self._raise_responses_state_error(unavailable_state(), decision=decision)
                         cleanup_mapping = False
                         PII_POST_CALLS.labels(result="no_mapping").inc()
                         self._set_logging_decision("no_mapping", decision=decision)
@@ -5149,6 +5152,15 @@ class RuPIIGuardrail(CustomGuardrail):
             # no PII. Otherwise malformed JSON could become an empty tool call.
             anthropic = AnthropicStreamRestorer(mapping)
             def process_event(event):
+                kind = self._get_container_field(event, "type")
+                if kind == "error" or (kind in {"response.failed", "response.incomplete"}
+                                       and (restorer is None or not mapping)):
+                    payload = self._get_container_field(event, "error")
+                    error_type = (self._get_container_field(payload, "type")
+                                  if payload is not None else self._get_container_field(event, "code"))
+                    error_type = error_type if isinstance(error_type, str) else None
+                    reporting.stream_failure(decision, "upstream_failure", "upstream_protocol",
+                                             error_type=error_type or "upstream_error")
                 event = normalizer.prepare(event)
                 if anthropic.accepts(event, expected=messages_route):
                     return anthropic.process(event)
@@ -5174,10 +5186,10 @@ class RuPIIGuardrail(CustomGuardrail):
                             self._raise_responses_state_error(ResponsesStateError(
                                 "pii_history_processing_failed", 503,
                                 "Response completion could not be confirmed.",
-                            ))
+                            ), decision=decision)
                         await self._publish_responses_state(
                             request_data, user_api_key_dict,
-                            completed, mapping,
+                            completed, mapping, decision=decision,
                         )
                     yield restored_item
             assert_request_stream_valid(request_data)

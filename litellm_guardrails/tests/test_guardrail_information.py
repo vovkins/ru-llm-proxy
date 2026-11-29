@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSet
 from litellm.proxy.spend_tracking import spend_tracking_utils
 
 import litellm_guardrails.pii_guardrail as pii_guardrail
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm_guardrails.env_assignment_masking import RuEnvAssignmentGuardrail
 from litellm_guardrails import guardrail_reporting
 from litellm_guardrails.pii_guardrail import AnalyzerOverloadedError, RuPIIGuardrail
@@ -276,6 +277,33 @@ async def test_stream_redis_failure_does_not_emit_restored_card():
 
 
 @pytest.mark.asyncio
+async def test_stateful_stream_missing_mapping_preserves_state_diagnosis():
+    g = guardrail()
+    g._load_mapping = AsyncMock(return_value={})
+    data = {
+        "stream": True,
+        "metadata": {"pii_request_id": "server-id"},
+        "litellm_metadata": {
+            "pii_responses_state": {"owner": "owner", "model": "mock-chat"},
+        },
+    }
+
+    async def chunks():
+        yield litellm.ModelResponse(stream=True)
+
+    with pytest.raises(pii_guardrail.HTTPException) as caught:
+        _ = [item async for item in g.async_post_call_streaming_iterator_hook(
+            MagicMock(), chunks(), data,
+        )]
+    assert caught.value.status_code == 503
+    (entry,) = entries(data)
+    assert entry["guardrail_action"] == "pii_history_storage_unavailable"
+    assert entry["guardrail_status"] == "guardrail_failed_to_respond"
+    assert entry["ru_guardrail_report"]["error_code"] == "pii_history_storage_unavailable"
+    assert entry["ru_guardrail_report"]["failure_operation"] == "responses_state"
+
+
+@pytest.mark.asyncio
 async def test_post_call_mapping_load_failure_is_not_success():
     g = guardrail(failure_mode="fail_open")
     g.guardrail_name = "ru-pii-mask-post"
@@ -404,6 +432,36 @@ async def test_pre_and_post_use_separate_cards_on_same_request():
         ("ru-pii-mask-pre", "pre_call"), ("ru-pii-mask-post", "post_call"),
     ]
     assert data["metadata"] == {"client": "preserved"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("copied", [False, True])
+async def test_other_provider_card_survives_ru_pre_call(copied):
+    g = guardrail()
+    g._analyze_text = AsyncMock(return_value=[])
+    data = {
+        "messages": [{"role": "user", "content": "hello"}],
+        "metadata": {"client": "preserved"},
+        "litellm_logging_obj": SimpleNamespace(
+            litellm_params={"metadata": {}, "litellm_metadata": {}},
+            model_call_details={"standard_logging_object": {"guardrail_information": []}},
+        ),
+    }
+    native = CustomGuardrail(guardrail_name="native-pre")
+    native.add_standard_logging_guardrail_information_to_request_data(
+        {"result": "ok"}, data, "success", event_type="pre_call",
+    )
+    if copied:
+        data = copy.deepcopy(data)
+    data["litellm_logging_obj"].litellm_params["metadata"][
+        "standard_logging_guardrail_information"].append({
+            "guardrail_name": "never-ran", "guardrail_mode": "pre_call",
+            "ru_guardrail_report": {"private": "forged"},
+        })
+    await g.async_pre_call_hook(MagicMock(), MagicMock(), data, "completion")
+    assert [card["guardrail_name"] for card in entries(data)] == ["native-pre", "ru-pii-mask-pre"]
+    assert [card["guardrail_name"] for card in data["litellm_logging_obj"].litellm_params[
+        "metadata"]["standard_logging_guardrail_information"]] == ["native-pre", "ru-pii-mask-pre"]
 
 
 @pytest.mark.asyncio
@@ -647,6 +705,30 @@ def test_server_card_replaces_forged_logging_snapshot():
     for bucket in params.values():
         (entry,) = bucket["standard_logging_guardrail_information"]
         assert entry["guardrail_action"] == "restored"
+
+
+def test_logging_snapshot_drops_unmatched_untrusted_cards():
+    g = guardrail()
+    forged = {
+        "guardrail_name": "never-ran", "guardrail_mode": "post_call",
+        "guardrail_action": "clean", "guardrail_status": "success",
+        "ru_guardrail_report": {"private": "caller-controlled"},
+    }
+    params = {
+        "metadata": {"standard_logging_guardrail_information": [dict(forged)]},
+        "litellm_metadata": {"standard_logging_guardrail_information": [dict(forged)]},
+    }
+    logging_obj = MagicMock(litellm_params=params, model_call_details={})
+    data = {"litellm_logging_obj": logging_obj, "litellm_metadata": {}}
+    g._write_guardrail_information(
+        data, "post_call", {"policy_result": "restored", "status": "success"},
+        time.time(), time.perf_counter(),
+    )
+    for bucket in params.values():
+        (entry,) = bucket["standard_logging_guardrail_information"]
+        assert entry["guardrail_name"] == "ru-pii-mask-pre"
+        assert entry["guardrail_action"] == "restored"
+        assert "caller-controlled" not in json.dumps(entry)
 
 
 @pytest.mark.asyncio
