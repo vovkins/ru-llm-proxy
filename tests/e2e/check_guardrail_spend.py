@@ -765,6 +765,113 @@ def check_serialization_retry(base, compose, query):
     print("PASS single PostgreSQL 40001 retries only the failed batch", call_ids, flush=True)
 
 
+def check_responses_sse_serialization_retry(base, compose, query):
+    """A real 40001 must not lose post-call cards from a completed Responses SSE."""
+    probe_control(compose, "/trace-reset")
+    retries_before = prometheus_value(base, "ru_spend_log_serialization_retries_total")
+    api_key = create_virtual_key(base)
+    assert key_spend(base, api_key) == 0
+    before_provider = provider_requests(compose)
+    expected_cards = Counter({
+        ("test-mask", "pre_call"): 1,
+        ("test-post", "post_call"): 1,
+        ("test-post-secondary", "post_call"): 1,
+    })
+    probe_control(compose, "/writer-arm")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(
+            invoke, base, "responses", True, ["test-mask", "test-post-secondary"], PERSON,
+            api_key=api_key,
+        )
+        try:
+            state = wait_probe_writer_blocked(compose)
+            try:
+                status, call_id, body = pending.result(timeout=5)
+            except TimeoutError as error:
+                raise AssertionError("Responses SSE waited for the blocked spend INSERT") from error
+            assert status == 200, status
+            assert state["writer_call_ids"] == [call_id], state["writer_call_ids"]
+            events = [json.loads(line[5:].strip()) for line in body.splitlines()
+                      if line.startswith("data:") and line[5:].strip() != "[DONE]"]
+            terminal = [event for event in events if event["type"] in {
+                "response.completed", "response.incomplete", "response.failed", "error",
+            }]
+            assert len(terminal) == 1 and terminal[0]["type"] == "response.completed", (
+                call_id, [event["type"] for event in terminal],
+            )
+            response = terminal[0]["response"]
+            assert response["status"] == "completed"
+            output_text = "".join(
+                part["text"] for item in response["output"] if item["type"] == "message"
+                for part in item["content"] if part["type"] == "output_text"
+            )
+            deltas = "".join(event["delta"] for event in events
+                             if event["type"] == "response.output_text.delta")
+            assert PERSON in output_text and deltas == output_text, "Responses SSE was not restored"
+            assert pg_row(compose, call_id) is None
+            assert pg_first_insert(compose, call_id) is None
+            pg_scalar(compose, f"SELECT arm_guardrail_spend_serialization_fault('{call_id}', 1)")
+        finally:
+            probe_control(compose, "/writer-release")
+
+    db, api_row, cards = wait_for_cards(base, compose, query, call_id, 3, "Responses SSE with 40001")
+    assert_safe_log(db, api_row, cards, call_id, "success")
+    assert Counter((card["guardrail_name"], card["guardrail_mode"]) for card in cards) == expected_cards
+    pre, = [card for card in cards if card["guardrail_mode"] == "pre_call"]
+    post = [card for card in cards if card["guardrail_mode"] == "post_call"]
+    assert (pre["guardrail_action"], pre["guardrail_status"]) == ("masked", "guardrail_intervened")
+    assert all(card["guardrail_status"] == "success" for card in post)
+    assert any(card["guardrail_action"] == "restored" for card in post)
+    assert db["request_id"] and db["spend"] > 0
+    usage = response["usage"]
+    assert (db["prompt_tokens"], db["completion_tokens"], db["total_tokens"]) == (
+        usage["input_tokens"], usage["output_tokens"], usage["total_tokens"],
+    )
+
+    # Ledger application has a separate scheduled flush (10 s plus jitter).
+    # The spend row can already be visible while the key still reports zero.
+    deadline = time.monotonic() + 35
+    actual_spend = key_spend(base, api_key)
+    while abs(actual_spend - db["spend"]) > 1e-9 and time.monotonic() < deadline:
+        time.sleep(.25)
+        actual_spend = key_spend(base, api_key)
+    assert provider_requests(compose) == before_provider + 1
+    assert prometheus_value(base, "ru_spend_log_serialization_retries_total") == retries_before + 1
+
+    state = probe_control(compose, "/state")
+    assert not state["writer_timed_out"]
+    enqueued = [event for event in state["events"] if event["litellm_call_id"] == call_id]
+    assert len(enqueued) == 1, (call_id, len(enqueued))
+    attempts = [attempt for attempt in state["insert_attempts"]
+                if any(row["litellm_call_id"] == call_id for row in attempt["rows"])]
+    assert [(attempt["outcome"], attempt.get("sqlstate")) for attempt in attempts] == [
+        ("failed", "40001"), ("succeeded", None),
+    ], [insert_attempt_summary(attempt) for attempt in attempts]
+    failed, succeeded = attempts
+    assert len(failed["rows"]) == 1 and failed["rows"] == succeeded["rows"]
+    row = succeeded["rows"][0]
+    assert row["has_charge"] and row["accounting_delivery_id"]
+    for field in ("request_id", "status", "spend", "prompt_tokens", "completion_tokens", "total_tokens"):
+        assert enqueued[0][field] == row[field] == db[field], (call_id, field)
+    assert enqueued[0]["guardrail_information"] == row["guardrail_information"] == cards
+    deliveries = json.loads(pg_scalar(compose, f"""
+        SELECT COALESCE(json_agg(json_build_object(
+            'id', delivery_id, 'state', state, 'spend', accounting_payload->'spend'
+        )), '[]'::json)
+        FROM "LiteLLM_SpendLogDelivery"
+        WHERE request_id = (
+            SELECT request_id FROM "LiteLLM_SpendLogs"
+            WHERE metadata->>'litellm_call_id' = '{call_id}'
+        )
+    """))
+    assert deliveries == [{
+        "id": row["accounting_delivery_id"], "state": "applied", "spend": db["spend"],
+    }], (call_id, deliveries)
+    assert abs(actual_spend - db["spend"]) <= 1e-9, (actual_spend, db["spend"])
+    print("PASS Responses SSE completes before INSERT and retries one complete spend row after 40001",
+          call_id, flush=True)
+
+
 def check_serialization_exhaustion(base, compose, query):
     """Persistent 40001 has one bounded budget and loses only its own rows."""
     probe_control(compose, "/trace-reset")
@@ -1017,6 +1124,8 @@ def check(base, compose, scenario=None):
     if scenario == "serialization-retry":
         check_serialization_retry(base, compose, query)
         check_serialization_exhaustion(base, compose, query)
+    if scenario == "serialization-responses-sse":
+        check_responses_sse_serialization_retry(base, compose, query)
     if scenario == "writer-recovery":
         check_writer_recovery(base, compose, query)
     if scenario in (None, "core"):
@@ -1051,7 +1160,8 @@ if __name__ == "__main__":
     parser.add_argument("--scenario", choices=(
         "core", "dictionary", "forged", "multiple-pre", "multiple-post",
         "interrupted", "disconnect-chat", "disconnect-responses", "mapping-failure",
-        "writer-independence", "serialization-retry", "writer-recovery", "spend-disabled", "error-disabled",
+        "writer-independence", "serialization-retry", "serialization-responses-sse",
+        "writer-recovery", "spend-disabled", "error-disabled",
     ))
     parser.add_argument("base")
     parser.add_argument("compose", nargs=argparse.REMAINDER)

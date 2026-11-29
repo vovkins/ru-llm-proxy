@@ -68,6 +68,7 @@ run_serialization_suite() {
         < "$root/tests/e2e/guardrail_spend_snapshot.sql"
     "${compose[@]}" exec -T db psql -v ON_ERROR_STOP=1 -U postgres \
         < "$root/tests/e2e/guardrail_spend_serialization_fault.sql"
+    python3 "$root/tests/e2e/check_guardrail_spend.py" --scenario serialization-responses-sse "$base" "${compose[@]}"
     python3 "$root/tests/e2e/check_guardrail_spend.py" --scenario serialization-retry "$base" "${compose[@]}"
     "${compose[@]}" down -v --remove-orphans >/dev/null
 }
