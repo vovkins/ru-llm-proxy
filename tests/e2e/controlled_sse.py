@@ -7,6 +7,7 @@ import uuid
 
 PLACEHOLDER = "<PHONE_NUMBER_1>"
 OPAQUE = "opaque_<PHONE_NUMBER_1>_unchanged"
+CHAT_ROLE_PREAMBLE = "SSE_CHAT_ROLE_PREAMBLE"
 TEXT = f"safe {PLACEHOLDER} tail"
 ARGUMENTS = '{"phone":"<PHONE_NUMBER_1>","note":"quote\\\" slash\\u002f"}'
 PHASES_TEXT = ("stream_first", "stream_text", "stream_placeholder",
@@ -96,6 +97,8 @@ def write_stream(handler, payload, contains):
         return True
 
     try:
+        if not events.responses and contains(payload, CHAT_ROLE_PREAMBLE):
+            emit(events.chat({"role": "assistant"}))
         if not held("stream_first"):
             return
         if events.responses:
