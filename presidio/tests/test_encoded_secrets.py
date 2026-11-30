@@ -149,6 +149,34 @@ def test_undeclared_base64_content_budget_still_bounds_valid_utf8_candidates(mon
     assert results == []
 
 
+@pytest.mark.parametrize("probe_available", [True, False])
+def test_decode_probe_limit_preserves_later_declared_value(monkeypatch, probe_available):
+    import recognizers.base64_data as module
+
+    original_decode = module.decode_candidate
+    probes = 0
+
+    def counted_decode(value):
+        nonlocal probes
+        probes += 1
+        return original_decode(value)
+
+    monkeypatch.setattr(module, "decode_candidate", counted_decode)
+    value = base64.b64encode(b'password="Synthetic-Review-2026!"').decode()
+    declared = "dGVzdA=="
+    # These identifiers reach the decoder but never reach content inspection.
+    prefix = "function " * (module.MAX_DECODE_PROBES - int(probe_available))
+    text = prefix + f'{value}\npassword_base64: "{declared}"'
+
+    results = Base64DataRecognizer(policy="content").analyze(text, None)
+
+    expected = {("PASSWORD", declared)}
+    if probe_available:
+        expected.add(("BASE64_DATA", value))
+    assert {(r.entity_type, text[r.start:r.end]) for r in results} == expected
+    assert probes == module.MAX_DECODE_PROBES
+
+
 def test_document_declarations_never_decode_or_inspect_contents(monkeypatch):
     import recognizers.base64_data as module
 

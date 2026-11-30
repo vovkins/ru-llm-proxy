@@ -3,6 +3,7 @@
 The DKB corpus, its JSON projection and selective entity filters are compared
 between the content and logistic policies. The transformer forward is stubbed.
 """
+import base64
 import json
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from presidio import analyzer_server
 from recognizers import ALL_RECOGNIZERS
 from recognizers.base64_data import Base64DataRecognizer
+from text_chunking import plan_text_chunks
 
 CORPUS = Path(__file__).resolve().parents[2] / "tests/fixtures/dkb"
 TYPED = {"PASSWORD", "SECRET_KEY", "LOGIN", "AUTH_TOKEN"}
@@ -82,6 +84,27 @@ def results():
         return out
     finally:
         monkeypatch.undo()
+
+
+def test_content_finds_undeclared_base64_at_end_of_multichunk_code(monkeypatch):
+    block = (
+        "def normalize_response_payload(request_context, previous_state):\n"
+        "    runtime_configuration = resolve_service_configuration(request_context)\n"
+        "    return format_response_payload(runtime_configuration, previous_state)\n\n"
+    )
+    clean = block * (256_000 // len(block))
+    value = base64.b64encode(b'password="Synthetic-Review-2026!"').decode()
+    source = clean + f'payload = "{value}"\n'
+    chunks = plan_text_chunks(source)
+    start = len(clean) + len('payload = "')
+    assert len(chunks) > 1
+    assert chunks[-1].start < start < start + len(value) < chunks[-1].end
+
+    api = client(monkeypatch, "content")
+    assert analyze(api, clean, ["BASE64_DATA"]) == []
+    assert analyze(api, source, ["BASE64_DATA"]) == [
+        ("BASE64_DATA", start, start + len(value)),
+    ]
 
 
 @pytest.mark.parametrize("name", [name for name, _ in corpus()])
