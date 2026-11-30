@@ -175,3 +175,73 @@ def test_disabled_or_unhandled_expansion_keeps_order_and_duplicates(mode, kind):
     spans = [(3, 4, kind, .9), (0, 1, kind, .8), (3, 4, kind, .9)]
     assert expand_value_spans("abcdef", spans, mode) == spans
     assert postprocess_spans("abcdef", spans, mode) == spans
+
+
+@pytest.mark.parametrize(
+    "source,fragment,label,expected",
+    [
+        (
+            '{"workdir":"/Users/dev/.local/share/jobs/cases/61967/87180033dc8e40ce866830b6271c144a"}',
+            "40ce866830b6271c144a",
+            "SECRET_KEY",
+            "87180033dc8e40ce866830b6271c144a",
+        ),
+        (
+            "cd /Users/dev/Documents/projects/development/__P4P_23625d837eade307c6c5fb11_1__-B || exit",
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "__P4P_23625d837eade307c6c5fb11_1__-B",
+        ),
+        (
+            "sources/automation/src/main/java/ru/__P4P_23625d837eade307c6c5fb11_2__/WebViewActions.kt",
+            "23625d837eade",
+            "AUTH_TOKEN",
+            "__P4P_23625d837eade307c6c5fb11_2__",
+        ),
+        (
+            "/tmp/secrets/sk_live_abc123def456/config.json",
+            "abc123def456",
+            "SECRET_KEY",
+            "sk_live_abc123def456",
+        ),
+    ],
+)
+def test_filesystem_path_bounds_secret_and_auth_expansion_to_segment(source, fragment, label, expected):
+    spans = _spans(source, [(fragment, label)])
+    result = postprocess_spans(source, spans, "secrets-contracts")
+    assert _values(source, result) == [(expected, label)]
+
+
+@pytest.mark.parametrize(
+    "source,fragment,label,expected",
+    [
+        (
+            "api_key=YdEUNMqr/vy6XxHpAUkrS7KNcAgvpYoRYedpssyN",
+            "vy6XxHpAUkrS7K",
+            "SECRET_KEY",
+            "YdEUNMqr/vy6XxHpAUkrS7KNcAgvpYoRYedpssyN",
+        ),
+        (
+            '{"aws_secret":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}',
+            "K7MDENG",
+            "SECRET_KEY",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        ),
+        (
+            '{"token":"aBcDeF12/gHiJkL34/mNoPqR56/sTuVwX78"}',
+            "gHiJkL34",
+            "AUTH_TOKEN",
+            "aBcDeF12/gHiJkL34/mNoPqR56/sTuVwX78",
+        ),
+        (
+            '{"username":"/Users/u_fensarjin_879/project/file.txt"}',
+            "u_fensarjin_879",
+            "LOGIN",
+            "/Users/u_fensarjin_879/project/file.txt",
+        ),
+    ],
+)
+def test_base64_secrets_and_login_paths_keep_full_value_expansion(source, fragment, label, expected):
+    spans = _spans(source, [(fragment, label)])
+    result = postprocess_spans(source, spans, "secrets-contracts")
+    assert _values(source, result) == [(expected, label)]

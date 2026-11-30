@@ -21,10 +21,53 @@ from model_profiles import (
 
 Span = tuple[int, int, str, float]
 CREDENTIAL_TYPES = frozenset({"LOGIN", "PASSWORD", "SECRET_KEY", "AUTH_TOKEN"})
+_PATH_BOUNDED_CREDENTIAL_TYPES = frozenset({"SECRET_KEY", "AUTH_TOKEN"})
 CONTRACT_TYPES = frozenset({"CONTRACT_NUMBER"})
 _SCALAR = re.compile(r"[^\s\"'`,;()\[\]{}<>]+")
 _ASSIGNMENT = re.compile(r"[^\W\d][\w.-]*=(?!=)")
 _URI = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`<>]+")
+_PATH_PREFIX_RE = re.compile(r"^(?:/|\./|\.\./|~/)")
+_SIMPLE_PATH_SEG_RE = re.compile(r"^(?:\.?[a-z0-9][a-z0-9._-]*|[A-Z][a-z0-9._-]*|\.\.)$")
+_FILE_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
+
+
+def _filesystem_path_segment(
+    text: str, left: int, right: int, start: int, end: int,
+) -> tuple[int, int] | None:
+    """Bound SECRET_KEY/AUTH_TOKEN expansion to one segment of a multi-segment filesystem path."""
+    if start < left or end > right or "/" in text[start:end]:
+        return None
+    value = text[left:right]
+    if "/" not in value or "://" in value or "+" in value or "=" in value:
+        return None
+    if any(ch.isspace() for ch in value):
+        return None
+    slash_count = value.count("/")
+    has_path_prefix = bool(_PATH_PREFIX_RE.match(value))
+    if not (has_path_prefix and slash_count >= 2) and slash_count < 3:
+        return None
+    rel_left = value.rfind("/", 0, start - left)
+    seg_left = left if rel_left == -1 else left + rel_left + 1
+    rel_right = value.find("/", end - left)
+    seg_right = right if rel_right == -1 else left + rel_right
+    if seg_left == left and seg_right == right:
+        return None
+    other_segments = []
+    pos = left
+    for part in value.split("/"):
+        part_end = pos + len(part)
+        if part and not (pos == seg_left and part_end == seg_right):
+            other_segments.append(part)
+        pos = part_end + 1
+    if len(other_segments) < 2:
+        return None
+    ordinary = sum(
+        1 for seg in other_segments
+        if _SIMPLE_PATH_SEG_RE.match(seg) or _FILE_EXT_RE.search(seg)
+    )
+    if ordinary < 2 or ordinary < len(other_segments) * 0.6:
+        return None
+    return seg_left, seg_right
 
 
 @dataclass(frozen=True)
@@ -113,6 +156,12 @@ class _ValueBoundaries:
         literal = self.strings.at(start)
         if literal is not None:
             if literal.content_start <= start < end <= literal.content_end:
+                if label in _PATH_BOUNDED_CREDENTIAL_TYPES:
+                    segment = _filesystem_path_segment(
+                        self.text, literal.content_start, literal.content_end, start, end,
+                    )
+                    if segment is not None:
+                        return bounded(*segment)
                 return bounded(literal.content_start, literal.content_end)
             return unknown
         scalar = self._containing(self.scalars, self.scalar_starts, start, end)
@@ -145,6 +194,10 @@ class _ValueBoundaries:
                     break
             self.scalar_cache[scalar] = left, right
         left, right = self.scalar_cache[scalar]
+        if label in _PATH_BOUNDED_CREDENTIAL_TYPES and left <= start:
+            segment = _filesystem_path_segment(self.text, left, right, start, end)
+            if segment is not None:
+                return bounded(*segment)
         return bounded(left, right) if left <= start else bounded(start, right, confirm_left=False)
 
 

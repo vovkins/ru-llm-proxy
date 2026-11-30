@@ -71,6 +71,34 @@ class TestRuPhone:
         phone_results = [r for r in results if r.entity_type == "PHONE_NUMBER"]
         assert len(phone_results) == 0
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "/Users/dev/cases/82749/8ab84543819444eeb63810e89c00db71/contract/CONTRACT.md",
+            "hash=b6c2ec66c50b80848058283",
+            "TOKEN='78308188747c912a2396cb1'",
+            "KEY='228a9096253957e7a009cdc6f7'",
+        ],
+    )
+    def test_no_false_positive_inside_hex_or_alnum_token(self, analyzer, text):
+        results = analyzer.analyze(text, language="ru", score_threshold=0.35)
+        phone_results = [r for r in results if r.entity_type == "PHONE_NUMBER"]
+        assert len(phone_results) == 0
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "phone=89031234567",
+            "tel+79031234567",
+            "тел89031234567",
+            "user_9031234567",
+        ],
+    )
+    def test_phone_still_detected_after_delimiters_plus_or_cyrillic(self, analyzer, text):
+        results = analyzer.analyze(text, language="ru", score_threshold=0.35)
+        phone_results = [r for r in results if r.entity_type == "PHONE_NUMBER"]
+        assert len(phone_results) >= 1
+
 
 # === Email ===
 

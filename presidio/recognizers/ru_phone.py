@@ -18,16 +18,17 @@ class RuPhoneRecognizer(PatternRecognizer):
     """
 
     PATTERNS = [
-        # +7 (XXX) XXX-XX-XX or variations
+        # +7 (XXX) XXX-XX-XX or variations; disallow ASCII letters adjacent to bare digits
+        # (e.g. hex hashes like 8ab84543819444eeb63810e89c00db71) while keeping Cyrillic prefixes and +7.
         Pattern(
             name="ru_phone_with_country_code",
-            regex=r"(?<!\d)(?:\+?7|8)[\s\-\.]?\(?\d{3}\)?[\s\-\.]?\d{3}[\s\-\.]?\d{2}[\s\-\.]?\d{2}(?!\d)",
+            regex=r"(?:(?<!\d)\+7|(?<![0-9A-Za-z])[78])[\s\-\.]?\(?\d{3}\)?[\s\-\.]?\d{3}[\s\-\.]?\d{2}[\s\-\.]?\d{2}(?![0-9A-Za-z])",
             score=0.85,
         ),
         # 10-digit number starting with 9 (mobile without prefix)
         Pattern(
             name="ru_phone_mobile_10digit",
-            regex=r"(?<!\d)9\d{9}(?!\d)",
+            regex=r"(?<![0-9A-Za-z])9\d{9}(?![0-9A-Za-z])",
             score=0.5,
         ),
     ]
