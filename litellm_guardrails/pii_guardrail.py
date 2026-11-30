@@ -315,8 +315,19 @@ _SHELL_EMPTY_DEFAULT_TEST_RE = re.compile(
     r'(?:[ \t]*\|\|[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]+(?:[0-9]+|"[A-Za-z0-9_ ]+"))?'
     r"[ \t]*\r?\Z"
 )
+# Recognize narrow zsh path-history modifiers on standard $PWD (e.g. ${PWD:t}, ${PWD:h:t}),
+# which otherwise overlap with YAML flow-mapping syntax `{PWD: <value>}`.
+_SHELL_PWD_MODIFIER_RE = re.compile(r"\$\{PWD(?::[threaAP]){1,4}\}")
 _SHELL_REFERENCE_LINE_LIMIT = 4096
 _ENV_SECRET_REFERENCE_SKIP_LIMIT = 256
+
+
+def _is_shell_pwd_modifier_reference(text: str, brace: int) -> bool:
+    if brace <= 0 or text[brace - 1] != "$":
+        return False
+    if brace >= 2 and text[brace - 2] == "\\":
+        return False
+    return _SHELL_PWD_MODIFIER_RE.match(text, brace - 1) is not None
 
 
 def _is_empty_default_test_reference(text: str, brace: int) -> bool:
@@ -403,7 +414,11 @@ def _env_secret_assignment_present(text: str) -> bool:
     for count, match in enumerate(_ENV_SECRET_YAML_MAPPING_RE.finditer(text), 1):
         if count >= _ENV_SECRET_REFERENCE_SKIP_LIMIT:
             return True
-        if not _is_empty_default_test_reference(text, match.start("brace")):
+        brace = match.start("brace")
+        if not (
+            _is_empty_default_test_reference(text, brace)
+            or _is_shell_pwd_modifier_reference(text, brace)
+        ):
             return True
         shell_reference_seen = True
     if _YAML_CONTAINER_HINT_RE.search(text) is None:
