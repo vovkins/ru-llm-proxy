@@ -17,6 +17,7 @@ from result_merging import DETECTION_SOURCE_METADATA_KEY, SOURCE_STRUCTURAL
 MAX_CANDIDATE_CHARS = 16384
 MAX_DECODED_BYTES = 65536
 MAX_CANDIDATES = 64
+MAX_DECODE_PROBES = 8192
 POLICY_ENV = "PRESIDIO_ANALYZER_BASE64_POLICY"
 
 
@@ -98,6 +99,7 @@ class Base64DataRecognizer(EntityRecognizer):
         declared = [(r.start, r.end) for r in declared_results]
 
         attempts = 0
+        decode_probes = 0
         decoded_bytes = 0
         for match in _CANDIDATE.finditer(text) if "BASE64_DATA" in requested else ():
             if any(start <= match.start() and match.end() <= end for start, end in declared):
@@ -105,21 +107,32 @@ class Base64DataRecognizer(EntityRecognizer):
             value = match.group()
             if len(value) > MAX_CANDIDATE_CHARS:
                 continue
-            if attempts >= MAX_CANDIDATES or decoded_bytes >= MAX_DECODED_BYTES:
+            if (
+                attempts >= MAX_CANDIDATES
+                or decoded_bytes >= MAX_DECODED_BYTES
+                or decode_probes >= MAX_DECODE_PROBES
+            ):
                 break
-            attempts += 1
+            if (
+                len(value) % 4 == 1
+                or ("=" in value and len(value) % 4)
+                or (("+" in value or "/" in value) and ("-" in value or "_" in value))
+            ):
+                continue
+            decode_probes += 1
             decoded = decode_candidate(value)
             if decoded is None:
                 continue
-            decoded_bytes += len(decoded)
-            if decoded_bytes > MAX_DECODED_BYTES:
-                break
             try:
                 inner = decoded.decode("utf-8")
             except UnicodeDecodeError:
                 continue
             if any(ord(character) < 32 and character not in "\r\n\t" for character in inner):
                 continue
+            attempts += 1
+            decoded_bytes += len(decoded)
+            if decoded_bytes > MAX_DECODED_BYTES:
+                break
             if self._has_sensitive_content(inner):
                 results.append(self._result(match.start(), match.end(), "base64.sensitive-content"))
         return EntityRecognizer.remove_duplicates(results)
