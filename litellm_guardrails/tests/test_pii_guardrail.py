@@ -204,6 +204,9 @@ SHELL_EMPTY_DEFAULT_CHECKS = [
     'test -n "${JIRA_TOKEN:-}" || unavailable "JIRA_TOKEN is not set"',
     '  test -n "${CONFLUENCE_TOKEN:-}" || unavailable "CONFLUENCE_TOKEN is not set"',
     '\ttest -z "${API_KEY:-}" || exit 1\r\n',
+    'python3 "$p" --job "${PWD:t}" summary',
+    'echo "${PWD:h:t}" "${PWD:r}" "${PWD:a}"',
+    '{"command":"python3 \\"$p\\" --job \\"${PWD:t}\\" summary","timeout":1000}',
     BASH_WITH_UNRELATED_YAML,
 ]
 
@@ -269,6 +272,17 @@ SHELL_LITERAL_SECRET_PAYLOADS = [
     'test -n "${JIRA_TOKEN:-}"\nPASSWORD: jira-literal-secret',
     'test -n "${JIRA_TOKEN:-}"\n{"PASSWORD": "${OTHER_TOKEN:-}"}',
     'test -n "${JIRA_TOKEN:-}"\ntest -n "${OTHER_TOKEN:-jira-literal-secret}"',
+    'echo "{PWD:t}"',
+    r'echo "\${PWD:t}"',
+    'echo "${PWD:mysecret}"',
+    'echo "${API_KEY:t}"',
+    'PWD="${PWD:t}"',
+    'PASSWORD: "${PWD:t}"',
+    '{"PWD": "${PWD:t}"}',
+    '{"PASSWORD": "${PWD:t}"}',
+    'environment: {PWD: t}',
+    'python3 "$p" --job "${PWD:t}"\nPASSWORD=jira-literal-secret',
+    'PASSWORD:\n  ${PWD:t}',
     *YAML_MULTILINE_SECRET_PAYLOADS,
 ]
 
