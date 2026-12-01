@@ -4543,10 +4543,18 @@ class RuPIIGuardrail(CustomGuardrail):
                     dictionary_rule_counts=dictionary_rule_counts,
                 )
                 PII_PRE_CALLS.labels(result="error").inc()
+                pii_fail_closed = bool(
+                    pii_mapping and self.failure_mode == "fail_closed"
+                )
+                dictionary_applied = bool(dictionary_mapping or dictionary_rule_counts)
+                dict_fail_closed = bool(
+                    dictionary_applied
+                    and self.dictionary_substitutions_failure_mode == "fail_closed"
+                )
                 mapping_failure_mode = (
-                    self.dictionary_substitutions_failure_mode
-                    if dictionary_mapping
-                    else self.failure_mode
+                    "fail_closed"
+                    if (pii_fail_closed or dict_fail_closed)
+                    else "fail_open"
                 )
                 self._log_gateway_audit(
                     request_id=request_id,
@@ -4572,7 +4580,11 @@ class RuPIIGuardrail(CustomGuardrail):
                         synthetic_allowlist_findings
                     ),
                 )
-                if dictionary_mapping:
+                if pii_fail_closed:
+                    return self._handle_failure("mapping save", e, data, request_id=request_id)
+                if dict_fail_closed:
+                    return self._handle_dictionary_failure("mapping save", e, data, request_id=request_id)
+                if dictionary_applied and not pii_mapping:
                     return self._handle_dictionary_failure("mapping save", e, data, request_id=request_id)
                 return self._handle_failure("mapping save", e, data, request_id=request_id)
 
