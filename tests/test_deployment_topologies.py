@@ -929,3 +929,54 @@ def test_topology_captures_before_cleanup_without_masking_original_failure(topol
     assert gate.result["status"] == "failed"
     if collection_fails:
         assert gate.result["diagnostics"] == {"status": "failed", "error_type": "OSError"}
+
+
+def test_placeholder_dedup_flag_compose_wiring_and_defaults():
+    import yaml
+
+    base = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
+    litellm_env = dict(
+        item.split("=", 1) for item in base["services"]["litellm"]["environment"]
+    )
+    assert (
+        litellm_env["PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS"]
+        == "${PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS:-false}"
+    )
+
+    class ComposeLoader(yaml.SafeLoader):
+        pass
+
+    ComposeLoader.add_constructor("!reset", lambda loader, node: None)
+    production = yaml.load(
+        (ROOT / "docker-compose.production.yml").read_text(), Loader=ComposeLoader
+    )
+    assert "PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS" not in production["services"]["litellm"].get("environment", {})
+    assert "PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS" not in (ROOT / "docker-compose.production.compute.yml").read_text()
+    assert "PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS" not in (ROOT / ".env.compute.example").read_text()
+    assert "PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS" not in (ROOT / "Makefile").read_text()
+    assert "PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS" not in (ROOT / "scripts/setup_env.sh").read_text()
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="Compose CLI not installed")
+@pytest.mark.parametrize("topology", ["functional", "production"])
+@pytest.mark.parametrize("flag_value,expected", [(None, "false"), ("false", "false"), ("true", "true")])
+def test_resolved_compose_passes_placeholder_dedup_flag_to_litellm(
+    tmp_path, monkeypatch, topology, flag_value, expected
+):
+    env_file = tmp_path / ".env"
+    lines = [
+        line
+        for line in (ROOT / ".env.example").read_text().splitlines()
+        if not line.startswith("PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS=")
+    ]
+    if flag_value is not None:
+        lines.append(f"PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS={flag_value}")
+    env_file.write_text("\n".join(lines) + "\n")
+    monkeypatch.delenv("PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS", raising=False)
+    monkeypatch.setenv("TOPOLOGY", topology)
+    monkeypatch.setenv("ENV_FILE", str(env_file))
+    model = deployment.Context(stack="litellm-presidio").model
+    assert (
+        model["services"]["litellm"]["environment"]["PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS"]
+        == expected
+    )
