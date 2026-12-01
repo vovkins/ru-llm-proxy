@@ -703,3 +703,4 @@ class BoundaryContext:
     offset: int = 0
     person_window: PersonWindowBudget | None = None
     requested_entities: frozenset[str] | None = None
+    field_name: str | None = None

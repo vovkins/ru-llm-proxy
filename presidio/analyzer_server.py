@@ -898,7 +898,9 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                 dict.fromkeys([*request.entities, "PERSON", "ORGANIZATION"])
             )
 
-        def analyze_ner_chunk(chunk_text, chunk, source_length, boundaries, protected):
+        def analyze_ner_chunk(
+            chunk_text, chunk, source_length, boundaries, protected, *, field_name=None,
+        ):
             check()
             ner_kwargs = dict(
                 score_threshold=request.score_threshold,
@@ -906,7 +908,9 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                 telemetry_callback=capture_ner_telemetry,
                 cancellation_event=cancellation_event,
                 boundary_context=BoundaryContext(
-                    boundaries, chunk.start, person_window, requested_entities=requested_entities,
+                    boundaries, chunk.start, person_window,
+                    requested_entities=requested_entities,
+                    field_name=field_name,
                 ),
             )
             if recheck_enabled:
@@ -997,6 +1001,7 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                 if not value or not value.strip():
                     continue
                 boundaries = BoundaryValues(value, confirmed_value=True)
+                scalar_field_name = scalar.key if not scalar.is_key else None
                 for chunk in plan_text_chunks(value):
                     chunk_spans = () if protected is None else tuple(
                         (bisect_left(offsets, left) - chunk.start,
@@ -1006,6 +1011,7 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                     )
                     for result in analyze_ner_chunk(
                         value[chunk.start:chunk.end], chunk, len(value), boundaries, chunk_spans,
+                        field_name=scalar_field_name,
                     ):
                         if not 0 <= result.start < result.end <= len(value):
                             raise NERProcessingError(phase="postprocessing", failure_class="span_postprocessing_failed")

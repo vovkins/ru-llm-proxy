@@ -27,24 +27,99 @@ _SCALAR = re.compile(r"[^\s\"'`,;()\[\]{}<>]+")
 _ASSIGNMENT = re.compile(r"[^\W\d][\w.-]*=(?!=)")
 _URI = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`<>]+")
 _PATH_PREFIX_RE = re.compile(r"^(?:/|\./|\.\./|~/)")
-_SIMPLE_PATH_SEG_RE = re.compile(r"^(?:\.?[a-z0-9][a-z0-9._-]*|[A-Z][a-z0-9._-]*|\.\.)$")
-_FILE_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
+_CONFIRMED_PATH_FIELD_NAMES = frozenset({
+    "workdir",
+    "working_dir",
+    "working_directory",
+    "cwd",
+    "path",
+    "file_path",
+    "filepath",
+    "target_path",
+    "source_path",
+    "dest_path",
+    "destination_path",
+    "old_path",
+    "new_path",
+    "dir_path",
+    "directory_path",
+    "directory",
+    "root_dir",
+    "base_dir",
+})
+_JSON_KEY_PREFIX_RE = re.compile(r'"([^"\\]{1,64})"\s*:\s*$')
+_CD_PREFIX_RE = re.compile(
+    r"""(?:^|[\n;|&(`"'])\s*(?:builtin\s+)?cd(?:\s+(?:-[LPe@]+|--))*\s+["']?$"""
+)
+_PATH_ASSIGNMENT_PREFIX_RE = re.compile(r"(?:^|[\s;|&(`'\"])([A-Za-z_][A-Za-z0-9_.-]{0,63})=$")
+_UNPADDED_BASE64_ONLY_RE = re.compile(r"^[A-Za-z0-9/]+$")
+
+
+def _is_confirmed_path_field_name(name: str | None) -> bool:
+    return bool(name and name.strip().lower() in _CONFIRMED_PATH_FIELD_NAMES)
+
+
+def _has_confirmed_path_role(
+    text: str,
+    left: int,
+    right: int,
+    *,
+    context_start: int,
+    is_json_string: bool,
+    field_name: str | None,
+) -> bool:
+    """Return True only when the specific value at [left, right) has a confirmed path role."""
+    if field_name is not None and left == 0 and right == len(text):
+        if _is_confirmed_path_field_name(field_name):
+            return True
+    prefix_window = text[max(0, context_start - 128) : context_start]
+    if is_json_string:
+        key_match = _JSON_KEY_PREFIX_RE.search(prefix_window)
+        if key_match and _is_confirmed_path_field_name(key_match.group(1)):
+            return True
+    if _CD_PREFIX_RE.search(prefix_window):
+        return True
+    assign_match = _PATH_ASSIGNMENT_PREFIX_RE.search(prefix_window)
+    if assign_match and _is_confirmed_path_field_name(assign_match.group(1)):
+        return True
+    return False
 
 
 def _filesystem_path_segment(
-    text: str, left: int, right: int, start: int, end: int,
+    text: str,
+    left: int,
+    right: int,
+    start: int,
+    end: int,
+    *,
+    context_start: int,
+    is_json_string: bool,
+    field_name: str | None,
 ) -> tuple[int, int] | None:
-    """Bound SECRET_KEY/AUTH_TOKEN expansion to one segment of a multi-segment filesystem path."""
+    """Bound SECRET_KEY/AUTH_TOKEN expansion to one segment of a structurally confirmed path."""
     if start < left or end > right or "/" in text[start:end]:
+        return None
+    if not _has_confirmed_path_role(
+        text,
+        left,
+        right,
+        context_start=context_start,
+        is_json_string=is_json_string,
+        field_name=field_name,
+    ):
         return None
     value = text[left:right]
     if "/" not in value or "://" in value or "+" in value or "=" in value:
         return None
-    if any(ch.isspace() for ch in value):
+    if any(ch in "\r\n\t" for ch in value):
         return None
-    slash_count = value.count("/")
-    has_path_prefix = bool(_PATH_PREFIX_RE.match(value))
-    if not (has_path_prefix and slash_count >= 2) and slash_count < 3:
+    # Guard against conflict with canonical unpadded Base64 (e.g. alpha/bravo/charly/delta).
+    if (
+        not _PATH_PREFIX_RE.match(value)
+        and len(value) >= 16
+        and len(value) % 4 == 0
+        and _UNPADDED_BASE64_ONLY_RE.match(value)
+    ):
         return None
     rel_left = value.rfind("/", 0, start - left)
     seg_left = left if rel_left == -1 else left + rel_left + 1
@@ -52,20 +127,7 @@ def _filesystem_path_segment(
     seg_right = right if rel_right == -1 else left + rel_right
     if seg_left == left and seg_right == right:
         return None
-    other_segments = []
-    pos = left
-    for part in value.split("/"):
-        part_end = pos + len(part)
-        if part and not (pos == seg_left and part_end == seg_right):
-            other_segments.append(part)
-        pos = part_end + 1
-    if len(other_segments) < 2:
-        return None
-    ordinary = sum(
-        1 for seg in other_segments
-        if _SIMPLE_PATH_SEG_RE.match(seg) or _FILE_EXT_RE.search(seg)
-    )
-    if ordinary < 2 or ordinary < len(other_segments) * 0.6:
+    if seg_left >= seg_right:
         return None
     return seg_left, seg_right
 
@@ -109,8 +171,9 @@ def _uri_values(text):
 
 
 class _ValueBoundaries:
-    def __init__(self, text, *, contracts):
+    def __init__(self, text, *, contracts, field_name: str | None = None):
         self.text = text
+        self.field_name = field_name
         self.strings = StringSpans(text)
         self.scalars = [match.span() for match in _SCALAR.finditer(text)]
         self.scalar_starts = [start for start, _ in self.scalars]
@@ -158,10 +221,35 @@ class _ValueBoundaries:
             if literal.content_start <= start < end <= literal.content_end:
                 if label in _PATH_BOUNDED_CREDENTIAL_TYPES:
                     segment = _filesystem_path_segment(
-                        self.text, literal.content_start, literal.content_end, start, end,
+                        self.text,
+                        literal.content_start,
+                        literal.content_end,
+                        start,
+                        end,
+                        context_start=literal.start,
+                        is_json_string=(self.text[literal.start:literal.content_start] == '"'),
+                        field_name=self.field_name,
                     )
                     if segment is not None:
                         return bounded(*segment)
+                    inner_scalar = self._containing(self.scalars, self.scalar_starts, start, end)
+                    if (
+                        inner_scalar is not None
+                        and literal.content_start <= inner_scalar[0]
+                        and inner_scalar[1] <= literal.content_end
+                    ):
+                        segment = _filesystem_path_segment(
+                            self.text,
+                            inner_scalar[0],
+                            inner_scalar[1],
+                            start,
+                            end,
+                            context_start=inner_scalar[0],
+                            is_json_string=False,
+                            field_name=None,
+                        )
+                        if segment is not None:
+                            return bounded(*segment)
                 return bounded(literal.content_start, literal.content_end)
             return unknown
         scalar = self._containing(self.scalars, self.scalar_starts, start, end)
@@ -195,19 +283,33 @@ class _ValueBoundaries:
             self.scalar_cache[scalar] = left, right
         left, right = self.scalar_cache[scalar]
         if label in _PATH_BOUNDED_CREDENTIAL_TYPES and left <= start:
-            segment = _filesystem_path_segment(self.text, left, right, start, end)
+            segment = _filesystem_path_segment(
+                self.text,
+                left,
+                right,
+                start,
+                end,
+                context_start=left,
+                is_json_string=False,
+                field_name=self.field_name,
+            )
             if segment is not None:
                 return bounded(*segment)
         return bounded(left, right) if left <= start else bounded(start, right, confirm_left=False)
 
 
-def expand_value_spans(text: str, spans: list[Span], mode: str) -> list[Span]:
+def expand_value_spans(
+    text: str, spans: list[Span], mode: str, *, field_name: str | None = None,
+) -> list[Span]:
     """Preserve input order and duplicates for source-evidence associations."""
-    return [value.span for value in expand_value_spans_with_evidence(text, spans, mode)]
+    return [
+        value.span
+        for value in expand_value_spans_with_evidence(text, spans, mode, field_name=field_name)
+    ]
 
 
 def expand_value_spans_with_evidence(
-    text: str, spans: list[Span], mode: str,
+    text: str, spans: list[Span], mode: str, *, field_name: str | None = None,
 ) -> list[ValueSpanExpansion]:
     """Use the existing grammar to distinguish bounded values from no-ops."""
     if mode not in SPAN_POSTPROCESSING_MODES:
@@ -215,15 +317,21 @@ def expand_value_spans_with_evidence(
     labels = CREDENTIAL_TYPES | (CONTRACT_TYPES if mode == SPAN_POSTPROCESSING_SECRETS_CONTRACTS else frozenset())
     if mode == SPAN_POSTPROCESSING_NONE or not any(label in labels for _, _, label, _ in spans):
         return [ValueSpanExpansion(span) for span in spans]
-    boundaries = _ValueBoundaries(text, contracts=any(label in CONTRACT_TYPES for _, _, label, _ in spans))
+    boundaries = _ValueBoundaries(
+        text,
+        contracts=any(label in CONTRACT_TYPES for _, _, label, _ in spans),
+        field_name=field_name,
+    )
     repaired = []
     for span in spans:
         repaired.append(boundaries.expand(span) if span[2] in labels else ValueSpanExpansion(span))
     return repaired
 
 
-def postprocess_spans(text: str, spans: list[Span], mode: str) -> list[Span]:
-    repaired = expand_value_spans(text, spans, mode)
+def postprocess_spans(
+    text: str, spans: list[Span], mode: str, *, field_name: str | None = None,
+) -> list[Span]:
+    repaired = expand_value_spans(text, spans, mode, field_name=field_name)
     labels = CREDENTIAL_TYPES | (CONTRACT_TYPES if mode == SPAN_POSTPROCESSING_SECRETS_CONTRACTS else frozenset())
     if mode == SPAN_POSTPROCESSING_NONE or not any(label in labels for _, _, label, _ in spans):
         return repaired

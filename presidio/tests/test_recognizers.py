@@ -78,26 +78,49 @@ class TestRuPhone:
             "hash=b6c2ec66c50b80848058283",
             "TOKEN='78308188747c912a2396cb1'",
             "KEY='228a9096253957e7a009cdc6f7'",
+            "SHA='DEADBEEF89031234567CAFE'",
+            "HEX='A9031234567F'",
+            "sha256=b6c2ec66c50b9031234567",
+            "id89031234567abc",
+            "٢89031234567٢",
+            "٢9031234567٢",
+            "1890312345672",
+            "40702810900000000000",
         ],
     )
-    def test_no_false_positive_inside_hex_or_alnum_token(self, analyzer, text):
+    def test_no_false_positive_inside_hex_alnum_or_long_digit_runs(self, analyzer, text):
         results = analyzer.analyze(text, language="ru", score_threshold=0.35)
         phone_results = [r for r in results if r.entity_type == "PHONE_NUMBER"]
-        assert len(phone_results) == 0
+        assert phone_results == []
 
     @pytest.mark.parametrize(
-        "text",
+        "text,expected_span",
         [
-            "phone=89031234567",
-            "tel+79031234567",
-            "тел89031234567",
-            "user_9031234567",
+            ("phone=89031234567", "89031234567"),
+            ("tel89031234567", "89031234567"),
+            ("TEL9031234567", "9031234567"),
+            ("tel+79031234567", "+79031234567"),
+            ("+7 (903) 123-45-67ext42", "+7 (903) 123-45-67"),
+            ("89031234567ext42", "89031234567"),
+            ("9031234567ext5", "9031234567"),
+            ("тел89031234567", "89031234567"),
+            ("моб9031234567", "9031234567"),
+            ("user_9031234567", "9031234567"),
+            ("phone_89031234567_main", "89031234567"),
+            ("hash=78308188747c912a2396cb1 phone=+7 (903) 123-45-67", "+7 (903) 123-45-67"),
+            ("8ab84543819444eeb63810e89c00db71 89031234567", "89031234567"),
+            ("b6c2ec66c50b80848058283 и 9031234567", "9031234567"),
         ],
     )
-    def test_phone_still_detected_after_delimiters_plus_or_cyrillic(self, analyzer, text):
+    def test_phone_exact_span_for_prefixes_ext_cyrillic_underscore_and_hash_neighbor(
+        self, analyzer, text, expected_span
+    ):
         results = analyzer.analyze(text, language="ru", score_threshold=0.35)
         phone_results = [r for r in results if r.entity_type == "PHONE_NUMBER"]
-        assert len(phone_results) >= 1
+        exp_start = text.index(expected_span)
+        assert [
+            (r.start, r.end, text[r.start:r.end]) for r in phone_results
+        ] == [(exp_start, exp_start + len(expected_span), expected_span)]
 
 
 # === Email ===

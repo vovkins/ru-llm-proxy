@@ -178,70 +178,407 @@ def test_disabled_or_unhandled_expansion_keeps_order_and_duplicates(mode, kind):
 
 
 @pytest.mark.parametrize(
-    "source,fragment,label,expected",
+    "source,fragment,label,expected,field_name",
     [
         (
             '{"workdir":"/Users/dev/.local/share/jobs/cases/61967/87180033dc8e40ce866830b6271c144a"}',
             "40ce866830b6271c144a",
             "SECRET_KEY",
             "87180033dc8e40ce866830b6271c144a",
+            None,
+        ),
+        (
+            "/Users/dev/.local/share/jobs/cases/61967/87180033dc8e40ce866830b6271c144a",
+            "40ce866830b6271c144a",
+            "SECRET_KEY",
+            "87180033dc8e40ce866830b6271c144a",
+            "workdir",
         ),
         (
             "cd /Users/dev/Documents/projects/development/__P4P_23625d837eade307c6c5fb11_1__-B || exit",
             "d837eade307c6c5fb11",
             "AUTH_TOKEN",
             "__P4P_23625d837eade307c6c5fb11_1__-B",
+            None,
+        ),
+        (
+            'cd "/Users/dev/Documents/projects/__P4P_23625d837eade307c6c5fb11_1__-B" && pwd',
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "__P4P_23625d837eade307c6c5fb11_1__-B",
+            None,
+        ),
+        (
+            '{"file_path":"sources/automation/src/main/java/ru/__P4P_23625d837eade307c6c5fb11_2__/WebViewActions.kt"}',
+            "23625d837eade",
+            "AUTH_TOKEN",
+            "__P4P_23625d837eade307c6c5fb11_2__",
+            None,
         ),
         (
             "sources/automation/src/main/java/ru/__P4P_23625d837eade307c6c5fb11_2__/WebViewActions.kt",
             "23625d837eade",
             "AUTH_TOKEN",
             "__P4P_23625d837eade307c6c5fb11_2__",
+            "path",
         ),
         (
-            "/tmp/secrets/sk_live_abc123def456/config.json",
+            "workdir=/tmp/secrets/sk_live_abc123def456/config.json",
             "abc123def456",
             "SECRET_KEY",
             "sk_live_abc123def456",
+            None,
         ),
     ],
 )
-def test_filesystem_path_bounds_secret_and_auth_expansion_to_segment(source, fragment, label, expected):
+def test_confirmed_path_bounds_secret_and_auth_expansion_to_segment(
+    source, fragment, label, expected, field_name
+):
     spans = _spans(source, [(fragment, label)])
-    result = postprocess_spans(source, spans, "secrets-contracts")
+    result = postprocess_spans(source, spans, "secrets-contracts", field_name=field_name)
     assert _values(source, result) == [(expected, label)]
+    # Verify path outside the masked segment stays intact.
+    start, end, _, _ = result[0]
+    if "/" in source:
+        assert "/" in (source[:start] + source[end:])
 
 
 @pytest.mark.parametrize(
-    "source,fragment,label,expected",
+    "source,fragment,label,expected,field_name",
     [
+        # Unpadded Base64 with slashes in plain text, neutral JSON, and even path field.
+        (
+            "alpha/bravo/charly/delta",
+            "bravo",
+            "AUTH_TOKEN",
+            "alpha/bravo/charly/delta",
+            None,
+        ),
+        (
+            '{"value":"alpha/bravo/charly/delta"}',
+            "bravo",
+            "AUTH_TOKEN",
+            "alpha/bravo/charly/delta",
+            None,
+        ),
+        (
+            "alpha/bravo/charly/delta",
+            "bravo",
+            "AUTH_TOKEN",
+            "alpha/bravo/charly/delta",
+            "path",
+        ),
+        # Leading slash without confirmed path role stays full-value.
+        (
+            "/alpha/bravo/charly/delta",
+            "bravo",
+            "AUTH_TOKEN",
+            "/alpha/bravo/charly/delta",
+            None,
+        ),
+        (
+            '{"data":"/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a"}',
+            "40ce866830b6271c144a",
+            "SECRET_KEY",
+            "/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a",
+            None,
+        ),
+        # Nearby path field must not leak path role onto a separate secret field.
+        (
+            '{"workdir":"/tmp/ok","secret":"/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a"}',
+            "40ce866830b6271c144a",
+            "SECRET_KEY",
+            "/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a",
+            None,
+        ),
+        # Explicit secret/token fields stay full-value.
         (
             "api_key=YdEUNMqr/vy6XxHpAUkrS7KNcAgvpYoRYedpssyN",
             "vy6XxHpAUkrS7K",
             "SECRET_KEY",
             "YdEUNMqr/vy6XxHpAUkrS7KNcAgvpYoRYedpssyN",
+            None,
         ),
         (
             '{"aws_secret":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}',
             "K7MDENG",
             "SECRET_KEY",
             "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            None,
         ),
         (
             '{"token":"aBcDeF12/gHiJkL34/mNoPqR56/sTuVwX78"}',
             "gHiJkL34",
             "AUTH_TOKEN",
             "aBcDeF12/gHiJkL34/mNoPqR56/sTuVwX78",
+            None,
         ),
+        # Finding crossing two segments keeps full value even inside confirmed workdir.
         (
-            '{"username":"/Users/u_fensarjin_879/project/file.txt"}',
+            '{"workdir":"/Users/dev/seg1/seg2/file.txt"}',
+            "seg1/seg2",
+            "SECRET_KEY",
+            "/Users/dev/seg1/seg2/file.txt",
+            None,
+        ),
+        # LOGIN and PASSWORD are never narrowed.
+        (
+            '{"workdir":"/Users/u_fensarjin_879/project/file.txt"}',
             "u_fensarjin_879",
             "LOGIN",
             "/Users/u_fensarjin_879/project/file.txt",
+            None,
+        ),
+        (
+            "/Users/pass_secret_879/project/file.txt",
+            "pass_secret_879",
+            "PASSWORD",
+            "/Users/pass_secret_879/project/file.txt",
+            "workdir",
         ),
     ],
 )
-def test_base64_secrets_and_login_paths_keep_full_value_expansion(source, fragment, label, expected):
+def test_unconfirmed_base64_crossing_and_other_classes_keep_full_value_expansion(
+    source, fragment, label, expected, field_name
+):
     spans = _spans(source, [(fragment, label)])
-    result = postprocess_spans(source, spans, "secrets-contracts")
+    result = postprocess_spans(source, spans, "secrets-contracts", field_name=field_name)
     assert _values(source, result) == [(expected, label)]
+
+
+@pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
+@pytest.mark.parametrize(
+    "source,fragment,label,expected",
+    [
+        # Positive: confirmed workdir narrows to segment (both text & json_arguments).
+        (
+            '{"workdir":"/Users/dev/.local/share/jobs/cases/61967/87180033dc8e40ce866830b6271c144a"}',
+            "40ce866830b6271c144a",
+            "SECRET_KEY",
+            "87180033dc8e40ce866830b6271c144a",
+        ),
+        # Positive: relative file tool path narrows to segment.
+        (
+            '{"file_path":"sources/automation/src/main/java/ru/__P4P_23625d837eade307c6c5fb11_2__/WebViewActions.kt"}',
+            "23625d837eade",
+            "AUTH_TOKEN",
+            "__P4P_23625d837eade307c6c5fb11_2__",
+        ),
+        # Positive: cd inside command argument narrows to segment.
+        (
+            '{"command":"cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B || exit"}',
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "__P4P_23625d837eade307c6c5fb11_1__-B",
+        ),
+        # Negative: unpadded Base64 in neutral JSON keeps full value in both text & json_arguments.
+        (
+            '{"value":"alpha/bravo/charly/delta"}',
+            "bravo",
+            "AUTH_TOKEN",
+            "alpha/bravo/charly/delta",
+        ),
+        # Negative: leading slash in neutral field keeps full value.
+        (
+            '{"data":"/alpha/bravo/charly/delta"}',
+            "bravo",
+            "AUTH_TOKEN",
+            "/alpha/bravo/charly/delta",
+        ),
+        # Negative: explicit secret field keeps full value.
+        (
+            '{"token":"/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a"}',
+            "40ce866830b6271c144a",
+            "SECRET_KEY",
+            "/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a",
+        ),
+        # Negative: finding crossing two segments in workdir keeps full value.
+        (
+            '{"workdir":"/Users/dev/seg1/seg2/file.txt"}',
+            "seg1/seg2",
+            "SECRET_KEY",
+            "/Users/dev/seg1/seg2/file.txt",
+        ),
+    ],
+)
+def test_analyzer_end_to_end_exact_coordinates_for_text_and_json_arguments(
+    monkeypatch, input_kind, source, fragment, label, expected
+):
+    pytest.importorskip("presidio_analyzer")
+    from presidio_analyzer import RecognizerResult
+    from presidio import analyzer_server as server
+    from result_merging import DETECTION_SOURCE_METADATA_KEY, SOURCE_NER
+
+    monkeypatch.setattr(server.ner_recognizer, "require_ready", lambda: None)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    def fake_ner(text, **kwargs):
+        if fragment not in text:
+            return []
+        start = text.index(fragment)
+        ctx = kwargs.get("boundary_context")
+        field_name = (
+            ctx.field_name
+            if ctx is not None and ctx.offset == 0 and len(text) == len(ctx.values.text)
+            else None
+        )
+        repaired = postprocess_spans(
+            text, [(start, start + len(fragment), label, 0.95)], "secrets-contracts",
+            field_name=field_name,
+        )
+        return [
+            RecognizerResult(
+                entity_type=ent_label,
+                start=ent_start,
+                end=ent_end,
+                score=ent_score,
+                recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_NER},
+            )
+            for ent_start, ent_end, ent_label, ent_score in repaired
+        ]
+
+    monkeypatch.setattr(server.ner_recognizer, "analyze", fake_ner)
+    response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source,
+            language="ru",
+            score_threshold=0.35,
+            input_kind=input_kind,
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], source[ent["start"]:ent["end"]])
+        for ent in response.entities
+        if ent["entity_type"] == label
+    ]
+    exp_start = source.index(expected)
+    assert matched == [(exp_start, exp_start + len(expected), label, expected)]
+
+
+def test_analyzer_json_arguments_handles_escaped_key_and_slashes(monkeypatch):
+    pytest.importorskip("presidio_analyzer")
+    from presidio_analyzer import RecognizerResult
+    from presidio import analyzer_server as server
+    from result_merging import DETECTION_SOURCE_METADATA_KEY, SOURCE_NER
+
+    monkeypatch.setattr(server.ner_recognizer, "require_ready", lambda: None)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    source = r'{"\u0077orkdir":"\/Users\/dev\/cases\/61967\/87180033dc8e40ce866830b6271c144a"}'
+    fragment = "40ce866830b6271c144a"
+    expected = "87180033dc8e40ce866830b6271c144a"
+
+    def fake_ner(text, **kwargs):
+        if fragment not in text:
+            return []
+        start = text.index(fragment)
+        ctx = kwargs.get("boundary_context")
+        field_name = ctx.field_name if ctx is not None else None
+        repaired = postprocess_spans(
+            text, [(start, start + len(fragment), "SECRET_KEY", 0.95)], "secrets-contracts",
+            field_name=field_name,
+        )
+        return [
+            RecognizerResult(
+                entity_type=ent_label,
+                start=ent_start,
+                end=ent_end,
+                score=ent_score,
+                recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_NER},
+            )
+            for ent_start, ent_end, ent_label, ent_score in repaired
+        ]
+
+    monkeypatch.setattr(server.ner_recognizer, "analyze", fake_ner)
+    response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source,
+            language="ru",
+            score_threshold=0.35,
+            input_kind="json_arguments",
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], source[ent["start"]:ent["end"]])
+        for ent in response.entities
+        if ent["entity_type"] == "SECRET_KEY"
+    ]
+    exp_start = source.index(expected)
+    assert matched == [(exp_start, exp_start + len(expected), expected)]
+
+
+@pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
+def test_analyzer_preserves_independent_whole_container_finding_in_confirmed_path(monkeypatch, input_kind):
+    pytest.importorskip("presidio_analyzer")
+    from presidio_analyzer import RecognizerResult
+    from presidio import analyzer_server as server
+    from result_merging import DETECTION_SOURCE_METADATA_KEY, SOURCE_NER, SOURCE_STRUCTURAL
+
+    full_path = "/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a"
+    source = f'{{"workdir":"{full_path}"}}'
+    fragment = "40ce866830b6271c144a"
+
+    monkeypatch.setattr(server.ner_recognizer, "require_ready", lambda: None)
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    def fake_deterministic(text, **_kwargs):
+        if full_path not in text:
+            return []
+        start = text.index(full_path)
+        return [
+            RecognizerResult(
+                entity_type="SECRET_KEY",
+                start=start,
+                end=start + len(full_path),
+                score=0.95,
+                recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_STRUCTURAL},
+            )
+        ]
+
+    def fake_ner(text, **kwargs):
+        if fragment not in text:
+            return []
+        start = text.index(fragment)
+        ctx = kwargs.get("boundary_context")
+        field_name = (
+            ctx.field_name
+            if ctx is not None and ctx.offset == 0 and len(text) == len(ctx.values.text)
+            else None
+        )
+        repaired = postprocess_spans(
+            text, [(start, start + len(fragment), "SECRET_KEY", 0.9)], "secrets-contracts",
+            field_name=field_name,
+        )
+        return [
+            RecognizerResult(
+                entity_type=ent_label,
+                start=ent_start,
+                end=ent_end,
+                score=ent_score,
+                recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_NER},
+            )
+            for ent_start, ent_end, ent_label, ent_score in repaired
+        ]
+
+    monkeypatch.setattr(server.analyzer, "analyze", fake_deterministic)
+    monkeypatch.setattr(server.ner_recognizer, "analyze", fake_ner)
+    response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source,
+            language="ru",
+            score_threshold=0.35,
+            input_kind=input_kind,
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], source[ent["start"]:ent["end"]])
+        for ent in response.entities
+        if ent["entity_type"] == "SECRET_KEY"
+    ]
+    exp_start = source.index(full_path)
+    assert matched == [(exp_start, exp_start + len(full_path), full_path)]

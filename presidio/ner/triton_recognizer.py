@@ -746,6 +746,8 @@ class TritonNERRecognizer:
         self,
         text: str,
         entities: list[EntityPrediction],
+        *,
+        field_name: str | None = None,
     ) -> list[EntityPrediction]:
         """Repair fragmented or partial spans according to the active profile."""
         repaired = postprocess_spans(
@@ -755,6 +757,7 @@ class TritonNERRecognizer:
                 for entity in entities
             ],
             self._span_postprocessing,
+            field_name=field_name,
         )
         return [
             EntityPrediction(entity_type=label, start=start, end=end, score=score)
@@ -957,6 +960,7 @@ class TritonNERRecognizer:
             context.offset == 0,
             context.offset + len(text) == len(context.values.text),
         )
+        effective_field_name = context.field_name if all(document_edges) else None
         try:
             window_analysis = self._predict_window_entities(
                 normalized.text,
@@ -1054,6 +1058,7 @@ class TritonNERRecognizer:
                     normalized.text, filtered_predictions + filtered_recovery,
                     cancellation_event=cancellation_event, document_edges=document_edges,
                     crosses_json_boolean=crosses_json_boolean,
+                    field_name=effective_field_name,
                 )
                 boundary_results, remaining = self._resolve_boundary_values(
                     normalized, window_merge.cut, context,
@@ -1126,6 +1131,7 @@ class TritonNERRecognizer:
             entity_predictions = self._postprocess_entities(
                 normalized.text,
                 entity_predictions,
+                field_name=effective_field_name,
             )
         except Exception as exc:
             error = NERProcessingError(
@@ -1527,6 +1533,7 @@ class TritonNERRecognizer:
         cancellation_event: threading.Event | None = None,
         document_edges: tuple[bool, bool] = (True, True),
         crosses_json_boolean: Callable[[int, int], bool] | None = None,
+        field_name: str | None = None,
     ) -> WindowMerge:
         merged = merge_window_predictions(predictions)
         if not merged.cut:
@@ -1539,7 +1546,14 @@ class TritonNERRecognizer:
         # Reuse the existing lexical repair only after shifted inference fails.
         # Every cut edge must expand or have independent syntactic evidence.
         try:
-            expanded = expand_value_spans_with_evidence(text, candidates, self._span_postprocessing)
+            if field_name is not None:
+                expanded = expand_value_spans_with_evidence(
+                    text, candidates, self._span_postprocessing, field_name=field_name,
+                )
+            else:
+                expanded = expand_value_spans_with_evidence(
+                    text, candidates, self._span_postprocessing,
+                )
         except Exception as exc:
             raise NERProcessingError(phase="postprocessing", failure_class="span_postprocessing_failed") from exc
         bounded = []

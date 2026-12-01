@@ -384,10 +384,45 @@ def test_infrastructure_secret_recognizers_are_wired_and_documented():
 
 
 def test_phone_recognizer_requires_digit_boundaries_for_country_code_pattern():
-    source = (ROOT / "presidio" / "recognizers" / "ru_phone.py").read_text()
+    import ast
+    import re
 
-    assert r"(?<!\d)(?:\+?7|8)" in source
-    assert r"(?!\d)" in source
+    source = (ROOT / "presidio" / "recognizers" / "ru_phone.py").read_text()
+    tree = ast.parse(source)
+    patterns: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Pattern":
+            kw = {item.arg: ast.literal_eval(item.value) for item in node.keywords if item.arg in {"name", "regex"}}
+            if "name" in kw and "regex" in kw:
+                patterns[kw["name"]] = kw["regex"]
+
+    assert {"ru_phone_with_country_code", "ru_phone_mobile_10digit"} <= set(patterns)
+    country_re = re.compile(patterns["ru_phone_with_country_code"])
+    mobile_re = re.compile(patterns["ru_phone_mobile_10digit"])
+
+    # Digit-boundary property: never match inside long ASCII or Unicode digit runs.
+    for non_phone in (
+        "40702810900000000000",
+        "1890312345672",
+        "٢89031234567٢",
+        "٢9031234567٢",
+        "989031234567",
+    ):
+        assert country_re.search(non_phone) is None, non_phone
+        assert mobile_re.search(non_phone) is None, non_phone
+
+    # Positive property: standard phones, tel prefix, and ext suffix keep exact spans.
+    for sample, expected in (
+        ("Мой телефон +7 903 123 45 67", "+7 903 123 45 67"),
+        ("tel89031234567", "89031234567"),
+        ("+7 (903) 123-45-67ext42", "+7 (903) 123-45-67"),
+        ("тел89031234567", "89031234567"),
+    ):
+        match = country_re.search(sample)
+        assert match is not None and match.group(0) == expected, sample
+
+    assert mobile_re.search("user_9031234567").group(0) == "9031234567"
+    assert "_is_embedded_in_non_phone_token" in source
 
 
 def test_readme_documents_recognizer_api_target():
