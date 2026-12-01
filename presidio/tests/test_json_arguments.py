@@ -280,3 +280,208 @@ def test_analyze_batch_respects_cancellation_and_errors():
         )
     assert telemetries[0].outcome == "unavailable"
     assert telemetries[0].failure_class == "triton_unavailable"
+
+
+def test_chunked_batch_bounds_working_set_preserves_offsets_and_handles_oversized_scalar(monkeypatch):
+    recognizer, calls = _make_fake_triton_recognizer(batch_size=4)
+    recognizer._batch_max_logical_windows = 6
+    recognizer._batch_max_tokens = 40
+    recognizer._batch_window_cache_max_entries = 16
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+    monkeypatch.setattr(server, "ANALYZER_JSON_SCALAR_CHUNK_MAX_ITEMS", 8)
+
+    # Track live prepared windows between prepare and finalize to confirm bounded working set.
+    live_windows = 0
+    max_live_windows = 0
+    orig_prepare = recognizer._prepare_window_input
+    orig_finalize = recognizer._finalize_item_predictions
+
+    def tracked_prepare(text):
+        nonlocal live_windows, max_live_windows
+        ids, offsets, windows = orig_prepare(text)
+        live_windows += len(windows)
+        max_live_windows = max(max_live_windows, live_windows)
+        return ids, offsets, windows
+
+    def tracked_finalize(*args, **kwargs):
+        nonlocal live_windows
+        window_input = kwargs.get("window_input")
+        if window_input is not None:
+            live_windows = max(0, live_windows - len(window_input[2]))
+        return orig_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(recognizer, "_prepare_window_input", tracked_prepare)
+    monkeypatch.setattr(recognizer, "_finalize_item_predictions", tracked_finalize)
+
+    # Mix: many repeats, many unique scalars, findings across chunk boundaries,
+    # identical window with different leading padding (must never reuse offsets),
+    # an oversized single multi-window scalar (> 40 tokens), and a finding in the very last scalar.
+    items = []
+    for i in range(18):
+        items.append({"tag": "repeat_val", "uniq": f"u_{i}", "who": "Иван Петров" if i in (0, 7, 8, 17) else f"ok_{i}"})
+    oversized = "слово " * 45 + "Анна Сидорова " + "хвост " * 10
+    payload = {
+        "rows": items,
+        "offset_check_a": "Alice",
+        "offset_check_b": "   Alice",
+        "oversized": oversized,
+        "last_scalar": "Финальный Иван Петров",
+    }
+    source = json.dumps(payload, ensure_ascii=False)
+
+    batched = server._analyze_sync(server.AnalyzeRequest(text=source, input_kind="json_arguments"))
+    # Peak live windows stays strictly bounded by chunk cap (or single oversized item).
+    assert max_live_windows <= 6 + 2
+
+    # Compare 1-to-1 with sequential analyze().
+    original_analyze = recognizer.analyze
+    monkeypatch.setattr(recognizer, "analyze", lambda text, **kw: original_analyze(text, **kw))
+    sequential = server._analyze_sync(server.AnalyzeRequest(text=source, input_kind="json_arguments"))
+    monkeypatch.delattr(recognizer, "analyze")
+
+    assert batched.entities == sequential.entities
+    # Verify last scalar and both offset-distinct Alice occurrences are covered accurately.
+    extracted = [source[e["start"]:e["end"]] for e in batched.entities]
+    assert extracted.count("Иван Петров") == 5
+    assert extracted.count("Alice") == 2
+    assert "Анна Сидорова" in extracted
+
+
+def test_cancellation_before_first_batch_during_infer_and_during_projection_leaves_service_healthy(monkeypatch):
+    import threading
+    from ner.triton_recognizer import NERInferenceCancelled
+
+    recognizer, calls = _make_fake_triton_recognizer(batch_size=2)
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    source = json.dumps([{"who": f"Иван Петров #{i}"} for i in range(60)], ensure_ascii=False)
+
+    merge_calls = 0
+    orig_merge = server.merge_results
+
+    def spy_merge(*args, **kwargs):
+        nonlocal merge_calls
+        merge_calls += 1
+        return orig_merge(*args, **kwargs)
+
+    monkeypatch.setattr(server, "merge_results", spy_merge)
+
+    def run_cancelled(cancel_event):
+        token = server._ANALYZER_CANCELLATION_CONTEXT.set(cancel_event)
+        try:
+            return server._analyze_sync(
+                server.AnalyzeRequest(text=source, input_kind="json_arguments")
+            )
+        finally:
+            server._ANALYZER_CANCELLATION_CONTEXT.reset(token)
+
+    cancel_errors = (server.AnalyzerWorkCancelled, NERInferenceCancelled)
+
+    # 1) Cancel before first batch -> 0 infer calls, 0 merge calls.
+    cancel = threading.Event()
+    cancel.set()
+    calls.clear()
+    merge_calls = 0
+    with pytest.raises(cancel_errors):
+        run_cancelled(cancel)
+    assert calls == []
+    assert merge_calls == 0
+
+    # 2) Cancel during first Triton batch -> exactly 1 infer call, no second batch, 0 merge calls.
+    cancel = threading.Event()
+    calls.clear()
+    merge_calls = 0
+    orig_infer = recognizer._infer_window_batch
+
+    def cancel_on_first_infer(id_batches, offset_batches):
+        out = orig_infer(id_batches, offset_batches)
+        cancel.set()
+        return out
+
+    monkeypatch.setattr(recognizer, "_infer_window_batch", cancel_on_first_infer)
+    with pytest.raises(cancel_errors):
+        run_cancelled(cancel)
+    assert len(calls) == 1
+    assert merge_calls == 0
+    monkeypatch.setattr(recognizer, "_infer_window_batch", orig_infer)
+
+    # 3) Cancel at start of coordinate projection after receiving 60 findings -> stops after 1 shift, 0 merge calls.
+    cancel = threading.Event()
+    merge_calls = 0
+    shift_calls = 0
+    orig_shift = server._shift_recognizer_result
+
+    def cancel_on_first_shift(result, offset):
+        nonlocal shift_calls
+        shift_calls += 1
+        cancel.set()
+        return orig_shift(result, offset)
+
+    monkeypatch.setattr(server, "_shift_recognizer_result", cancel_on_first_shift)
+    with pytest.raises(cancel_errors):
+        run_cancelled(cancel)
+    assert shift_calls == 1
+    assert merge_calls == 0
+    monkeypatch.setattr(server, "_shift_recognizer_result", orig_shift)
+
+    # 4) Next clean request succeeds normally (service stays healthy).
+    assert recognizer.is_ready() is True
+    ok = server._analyze_sync(
+        server.AnalyzeRequest(text=json.dumps({"owner": "Иван Петров"}, ensure_ascii=False), input_kind="json_arguments")
+    )
+    assert len(ok.entities) == 1
+    assert ok.entities[0]["text"] == "Иван Петров"
+
+
+@pytest.mark.parametrize("mode", ["short", "extra", "mismatch_second_chunk"])
+def test_analyze_batch_length_mismatch_raises_request_error_without_marking_triton_unready(monkeypatch, mode):
+    from ner.triton_recognizer import NERProcessingError
+
+    recognizer, _calls = _make_fake_triton_recognizer(batch_size=4)
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+    monkeypatch.setattr(server, "ANALYZER_JSON_SCALAR_CHUNK_MAX_ITEMS", 3)
+
+    orig_analyze_batch = recognizer.analyze_batch
+    chunk_num = 0
+
+    def broken_analyze_batch(items, **kwargs):
+        nonlocal chunk_num
+        chunk_num += 1
+        real = orig_analyze_batch(items, **kwargs)
+        if mode == "short":
+            return real[:-1]
+        if mode == "extra":
+            return real + [[]]
+        # Valid first chunk, mismatched second chunk.
+        if chunk_num == 2:
+            return real[:-1]
+        return real
+
+    monkeypatch.setattr(recognizer, "analyze_batch", broken_analyze_batch)
+    source = json.dumps({"a": "Иван Петров", "b": "Анна Сидорова", "c": "Alice", "d": "Иван Петров"}, ensure_ascii=False)
+
+    with pytest.raises(NERProcessingError) as caught:
+        server._analyze_sync(server.AnalyzeRequest(text=source, input_kind="json_arguments"))
+    assert caught.value.failure_class == "span_postprocessing_failed"
+    assert recognizer.is_ready() is True
+
+
+def test_analyze_batch_accepts_empty_findings_at_aligned_positions(monkeypatch):
+    recognizer, _calls = _make_fake_triton_recognizer(batch_size=4)
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    source = json.dumps({"a": "обычный текст", "b": "Иван Петров", "c": "ещё текст"}, ensure_ascii=False)
+    response = server._analyze_sync(server.AnalyzeRequest(text=source, input_kind="json_arguments"))
+    assert [(e["entity_type"], e["text"]) for e in response.entities] == [("PERSON", "Иван Петров")]

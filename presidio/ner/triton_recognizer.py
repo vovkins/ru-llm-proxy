@@ -106,6 +106,12 @@ EXPECTED_ID2LABEL = {
 }
 
 
+DEFAULT_BATCH_MAX_LOGICAL_WINDOWS = 128
+DEFAULT_BATCH_MAX_TOKENS = 16_384
+DEFAULT_BATCH_WINDOW_CACHE_MAX_ENTRIES = 128
+DEFAULT_BATCH_WINDOW_CACHE_MAX_TOKENS = 64
+
+
 @dataclass(frozen=True)
 class NERBatchItem:
     """One text fragment submitted to TritonNERRecognizer.analyze_batch."""
@@ -911,8 +917,9 @@ class TritonNERRecognizer:
         entities: Optional[list[str]] = None,
         telemetry_callback: Callable[[NERInferenceTelemetry], None] | None = None,
         cancellation_event: threading.Event | None = None,
+        window_cache: dict[tuple[int, ...], tuple[tuple[str, float], ...]] | None = None,
     ) -> list[list[RecognizerResult]]:
-        """Analyze multiple independent text items with shared Triton window batches."""
+        """Analyze multiple independent text items with bounded chunked window batches."""
         started_at = time.perf_counter()
         if not items:
             return []
@@ -932,6 +939,7 @@ class TritonNERRecognizer:
                     score_threshold=score_threshold,
                     entities=entities,
                     cancellation_event=cancellation_event,
+                    window_cache=window_cache,
                 )
         except NERInferenceCancelled:
             raise
@@ -1089,6 +1097,7 @@ class TritonNERRecognizer:
         score_threshold: float,
         entities: Optional[list[str]],
         cancellation_event: threading.Event | None,
+        window_cache: dict[tuple[int, ...], tuple[tuple[str, float], ...]] | None = None,
     ) -> tuple[list[list[RecognizerResult]], int, int]:
         _raise_if_cancelled(cancellation_event)
         if self._state == NER_STATE_FAILED:
@@ -1096,11 +1105,181 @@ class TritonNERRecognizer:
         if not self.is_ready():
             self.load_model()
 
-        prepared_items: list[tuple[Any, BoundaryContext, tuple[bool, bool], list[int], list[tuple[int, int]], tuple[TokenWindow, ...], tuple[tuple[int, int], ...] | None]] = []
-        unique_windows: dict[tuple[int, ...], tuple[list[int], list[tuple[int, int]]]] = {}
-        unique_keys: list[tuple[int, ...]] = []
-        item_window_refs: list[list[tuple[TokenWindow, tuple[int, ...], list[tuple[int, int]]]]] = []
+        max_logical_windows = max(
+            1,
+            int(getattr(self, "_batch_max_logical_windows", DEFAULT_BATCH_MAX_LOGICAL_WINDOWS)),
+        )
+        max_tokens = max(
+            1,
+            int(getattr(self, "_batch_max_tokens", DEFAULT_BATCH_MAX_TOKENS)),
+        )
+        cache_max_entries = max(
+            0,
+            int(getattr(self, "_batch_window_cache_max_entries", DEFAULT_BATCH_WINDOW_CACHE_MAX_ENTRIES)),
+        )
+        cache_max_tokens = max(
+            0,
+            int(getattr(self, "_batch_window_cache_max_tokens", DEFAULT_BATCH_WINDOW_CACHE_MAX_TOKENS)),
+        )
+        shared_cache = window_cache if window_cache is not None else {}
+        requested_entities = _normalize_requested_entities(entities)
+
+        all_results: list[list[RecognizerResult]] = []
+        windows_processed = 0
         input_tokens = 0
+
+        chunk_prepared: list[
+            tuple[
+                Any,
+                BoundaryContext,
+                tuple[bool, bool],
+                list[int],
+                list[tuple[int, int]],
+                tuple[TokenWindow, ...],
+                tuple[tuple[int, int], ...] | None,
+            ]
+        ] = []
+        chunk_refs: list[list[tuple[TokenWindow, tuple[int, ...]]]] = []
+        chunk_unique_windows: dict[tuple[int, ...], tuple[list[int], list[tuple[int, int]]]] = {}
+        chunk_unique_keys: list[tuple[int, ...]] = []
+        chunk_logical_windows = 0
+        chunk_tokens = 0
+
+        def flush_chunk() -> None:
+            nonlocal windows_processed, chunk_logical_windows, chunk_tokens
+            if not chunk_prepared:
+                return
+            _raise_if_cancelled(cancellation_event)
+            missing_keys = sorted(
+                (key for key in chunk_unique_keys if key not in shared_cache),
+                key=len,
+            )
+            chunk_predictions: dict[tuple[int, ...], tuple[tuple[str, float], ...]] = {}
+            for batch_start in range(0, len(missing_keys), self._inference_batch_size):
+                _raise_if_cancelled(cancellation_event)
+                batch_keys = missing_keys[batch_start : batch_start + self._inference_batch_size]
+                try:
+                    batch_predictions = self._infer_window_batch(
+                        [chunk_unique_windows[key][0] for key in batch_keys],
+                        [chunk_unique_windows[key][1] for key in batch_keys],
+                    )
+                except NERBackendError as error:
+                    error.windows_processed += windows_processed
+                    self._mark_failed_if_service_wide(error)
+                    raise
+                except NERInferenceCancelled:
+                    raise
+                except Exception as exc:
+                    error = NERProcessingError(
+                        phase="inference",
+                        failure_class="forward_pass_failed",
+                        windows_processed=windows_processed,
+                    )
+                    self._mark_failed_if_service_wide(error)
+                    raise error from exc
+                if len(batch_predictions) != len(batch_keys):
+                    error = NERUnavailableError(
+                        phase="inference",
+                        failure_class="triton_contract_invalid",
+                        windows_processed=windows_processed,
+                    )
+                    self._mark_failed_if_service_wide(error)
+                    raise error
+                for key, token_predictions in zip(batch_keys, batch_predictions):
+                    if len(token_predictions) != len(key):
+                        error = NERUnavailableError(
+                            phase="inference",
+                            failure_class="triton_contract_invalid",
+                            windows_processed=windows_processed,
+                        )
+                        self._mark_failed_if_service_wide(error)
+                        raise error
+                    # Store only offset-free (label, score) templates so shared windows
+                    # can never leak another scalar's character offsets.
+                    compact = tuple((pred.label, pred.score) for pred in token_predictions)
+                    chunk_predictions[key] = compact
+                    if (
+                        cache_max_entries > 0
+                        and len(shared_cache) < cache_max_entries
+                        and len(key) <= cache_max_tokens
+                    ):
+                        shared_cache[key] = compact
+                    windows_processed += 1
+                _raise_if_cancelled(cancellation_event)
+
+            chunk_unique_windows.clear()
+            chunk_unique_keys.clear()
+
+            for (
+                normalized,
+                context,
+                document_edges,
+                item_input_ids,
+                item_offsets,
+                item_windows,
+                protected_spans,
+            ), refs in zip(chunk_prepared, chunk_refs):
+                _raise_if_cancelled(cancellation_event)
+                token_count = len(item_input_ids)
+                window_predictions: list[WindowEntityPrediction] = []
+                for window, key in refs:
+                    template = chunk_predictions.get(key)
+                    if template is None:
+                        template = shared_cache[key]
+                    window_offsets = item_offsets[window.start_token : window.end_token]
+                    token_predictions = [
+                        TokenPrediction(
+                            label=label,
+                            start=start,
+                            end=end,
+                            score=score,
+                        )
+                        for (label, score), (start, end) in zip(template, window_offsets)
+                    ]
+                    first_start = item_offsets[window.start_token][0]
+                    last_end = item_offsets[window.end_token - 1][1]
+                    try:
+                        decoded_entities = decode_bio_predictions(token_predictions)
+                    except Exception as exc:
+                        raise NERProcessingError(
+                            phase="decoding",
+                            failure_class="bio_decoding_failed",
+                            windows_processed=windows_processed,
+                        ) from exc
+                    for entity in decoded_entities:
+                        window_predictions.append(
+                            WindowEntityPrediction(
+                                entity=entity,
+                                window_index=window.index,
+                                touches_left_boundary=(
+                                    (window.start_token > 0 or not document_edges[0])
+                                    and entity.start <= first_start
+                                ),
+                                touches_right_boundary=(
+                                    (window.end_token < token_count or not document_edges[1])
+                                    and entity.end >= last_end
+                                ),
+                            )
+                        )
+                item_results, windows_processed = self._finalize_item_predictions(
+                    normalized,
+                    window_predictions=window_predictions,
+                    window_input=(item_input_ids, item_offsets, item_windows),
+                    windows_processed=windows_processed,
+                    score_threshold=score_threshold,
+                    requested_entities=requested_entities,
+                    cancellation_event=cancellation_event,
+                    protected_spans=protected_spans,
+                    context=context,
+                    document_edges=document_edges,
+                )
+                all_results.append(item_results)
+
+            chunk_prepared.clear()
+            chunk_refs.clear()
+            chunk_predictions.clear()
+            chunk_logical_windows = 0
+            chunk_tokens = 0
 
         for item in items:
             _raise_if_cancelled(cancellation_event)
@@ -1110,7 +1289,7 @@ class TritonNERRecognizer:
                 raise NERProcessingError(
                     phase="normalization",
                     failure_class="normalization_failed",
-                    windows_processed=0,
+                    windows_processed=windows_processed,
                 ) from exc
             context = item.boundary_context or BoundaryContext(BoundaryValues(item.text))
             document_edges = (
@@ -1118,17 +1297,18 @@ class TritonNERRecognizer:
                 context.offset + len(item.text) == len(context.values.text),
             )
             try:
-                input_ids, offsets, windows = self._prepare_window_input(normalized.text)
+                item_input_ids, item_offsets, item_windows = self._prepare_window_input(normalized.text)
             except NERInferenceCancelled:
                 raise
             except NERBackendError as error:
+                error.windows_processed += windows_processed
                 self._mark_failed_if_service_wide(error)
                 raise
             except Exception as exc:
                 error = NERProcessingError(
                     phase="inference",
                     failure_class="unexpected_failure",
-                    windows_processed=0,
+                    windows_processed=windows_processed,
                 )
                 self._mark_failed(
                     phase=error.phase,
@@ -1136,126 +1316,99 @@ class TritonNERRecognizer:
                     clear_components=False,
                 )
                 raise error from exc
-            input_tokens += len(input_ids)
-            refs: list[tuple[TokenWindow, tuple[int, ...], list[tuple[int, int]]]] = []
-            for window in windows:
-                window_ids = input_ids[window.start_token : window.end_token]
-                window_offsets = offsets[window.start_token : window.end_token]
-                key = tuple(window_ids)
-                if key not in unique_windows:
-                    unique_windows[key] = (window_ids, window_offsets)
-                    unique_keys.append(key)
-                refs.append((window, key, window_offsets))
-            prepared_items.append(
-                (normalized, context, document_edges, input_ids, offsets, windows, item.protected_spans)
-            )
-            item_window_refs.append(refs)
 
-        # Group unique windows by token length so batched calls have minimal padding
-        # while remaining 100% mathematically identical to per-window inference.
-        ordered_keys = sorted(unique_keys, key=len)
-        unique_predictions: dict[tuple[int, ...], list[TokenPrediction]] = {}
-        windows_processed = 0
-        for batch_start in range(0, len(ordered_keys), self._inference_batch_size):
-            _raise_if_cancelled(cancellation_event)
-            batch_keys = ordered_keys[batch_start : batch_start + self._inference_batch_size]
-            try:
-                batch_predictions = self._infer_window_batch(
-                    [unique_windows[key][0] for key in batch_keys],
-                    [unique_windows[key][1] for key in batch_keys],
-                )
-            except NERBackendError as error:
-                error.windows_processed += windows_processed
-                self._mark_failed_if_service_wide(error)
-                raise
-            except NERInferenceCancelled:
-                raise
-            except Exception as exc:
-                error = NERProcessingError(
-                    phase="inference",
-                    failure_class="forward_pass_failed",
-                    windows_processed=windows_processed,
-                )
-                self._mark_failed_if_service_wide(error)
-                raise error from exc
-            if len(batch_predictions) != len(batch_keys):
-                error = NERUnavailableError(
-                    phase="inference",
-                    failure_class="triton_contract_invalid",
-                    windows_processed=windows_processed,
-                )
-                self._mark_failed_if_service_wide(error)
-                raise error
-            for key, token_predictions in zip(batch_keys, batch_predictions):
-                if len(token_predictions) != len(key):
-                    error = NERUnavailableError(
-                        phase="inference",
-                        failure_class="triton_contract_invalid",
-                        windows_processed=windows_processed,
-                    )
-                    self._mark_failed_if_service_wide(error)
-                    raise error
-                unique_predictions[key] = token_predictions
-                windows_processed += 1
-            _raise_if_cancelled(cancellation_event)
+            item_window_count = len(item_windows)
+            item_token_count = len(item_input_ids)
+            input_tokens += item_token_count
 
-        requested_entities = _normalize_requested_entities(entities)
-        all_results: list[list[RecognizerResult]] = []
-        for (normalized, context, document_edges, input_ids, offsets, windows, protected_spans), refs in zip(
-            prepared_items, item_window_refs
-        ):
-            _raise_if_cancelled(cancellation_event)
-            token_count = len(input_ids)
-            window_predictions: list[WindowEntityPrediction] = []
-            for window, key, window_offsets in refs:
-                template = unique_predictions[key]
-                token_predictions = [
-                    TokenPrediction(
-                        label=pred.label,
-                        start=start,
-                        end=end,
-                        score=pred.score,
-                    )
-                    for pred, (start, end) in zip(template, window_offsets)
-                ]
-                first_start = offsets[window.start_token][0]
-                last_end = offsets[window.end_token - 1][1]
+            # Oversized single scalar: flush preceding work to preserve order, then run
+            # through standard bounded single-item window processing without skipping coverage.
+            if item_window_count > max_logical_windows or item_token_count > max_tokens:
+                flush_chunk()
+                del item_input_ids, item_offsets, item_windows
                 try:
-                    decoded_entities = decode_bio_predictions(token_predictions)
-                except Exception as exc:
-                    raise NERProcessingError(
-                        phase="decoding",
-                        failure_class="bio_decoding_failed",
-                        windows_processed=windows_processed,
-                    ) from exc
-                for entity in decoded_entities:
-                    window_predictions.append(
-                        WindowEntityPrediction(
-                            entity=entity,
-                            window_index=window.index,
-                            touches_left_boundary=(
-                                (window.start_token > 0 or not document_edges[0])
-                                and entity.start <= first_start
-                            ),
-                            touches_right_boundary=(
-                                (window.end_token < token_count or not document_edges[1])
-                                and entity.end >= last_end
-                            ),
-                        )
+                    window_analysis = self._predict_window_entities(
+                        normalized.text,
+                        cancellation_event=cancellation_event,
+                        document_edges=document_edges,
                     )
-            item_results, windows_processed = self._finalize_item_predictions(
-                normalized,
-                window_predictions=window_predictions,
-                window_input=(input_ids, offsets, windows),
-                windows_processed=windows_processed,
-                score_threshold=score_threshold,
-                requested_entities=requested_entities,
-                cancellation_event=cancellation_event,
-                protected_spans=protected_spans,
-                context=context,
-                document_edges=document_edges,
+                    window_predictions, item_windows_processed = window_analysis
+                except NERInferenceCancelled:
+                    raise
+                except NERBackendError as error:
+                    error.windows_processed += windows_processed
+                    self._mark_failed_if_service_wide(error)
+                    raise
+                except Exception as exc:
+                    error = NERProcessingError(
+                        phase="inference",
+                        failure_class="unexpected_failure",
+                        windows_processed=windows_processed,
+                    )
+                    self._mark_failed(
+                        phase=error.phase,
+                        failure_class=error.failure_class,
+                        clear_components=False,
+                    )
+                    raise error from exc
+                windows_processed += item_windows_processed
+                item_results, windows_processed = self._finalize_item_predictions(
+                    normalized,
+                    window_predictions=window_predictions,
+                    window_input=getattr(window_analysis, "window_input", None),
+                    windows_processed=windows_processed,
+                    score_threshold=score_threshold,
+                    requested_entities=requested_entities,
+                    cancellation_event=cancellation_event,
+                    protected_spans=item.protected_spans,
+                    context=context,
+                    document_edges=document_edges,
+                )
+                all_results.append(item_results)
+                continue
+
+            if chunk_prepared and (
+                chunk_logical_windows + item_window_count > max_logical_windows
+                or chunk_tokens + item_token_count > max_tokens
+            ):
+                flush_chunk()
+
+            refs: list[tuple[TokenWindow, tuple[int, ...]]] = []
+            for window in item_windows:
+                window_ids = item_input_ids[window.start_token : window.end_token]
+                key = tuple(window_ids)
+                if key not in chunk_unique_windows and key not in shared_cache:
+                    chunk_unique_windows[key] = (
+                        window_ids,
+                        item_offsets[window.start_token : window.end_token],
+                    )
+                    chunk_unique_keys.append(key)
+                refs.append((window, key))
+            chunk_prepared.append(
+                (
+                    normalized,
+                    context,
+                    document_edges,
+                    item_input_ids,
+                    item_offsets,
+                    item_windows,
+                    item.protected_spans,
+                )
             )
-            all_results.append(item_results)
+            chunk_refs.append(refs)
+            chunk_logical_windows += item_window_count
+            chunk_tokens += item_token_count
+
+        flush_chunk()
+        if window_cache is None:
+            shared_cache.clear()
+
+        if len(all_results) != len(items):
+            raise NERProcessingError(
+                phase="postprocessing",
+                failure_class="span_postprocessing_failed",
+                windows_processed=windows_processed,
+            )
 
         try:
             self.require_ready()
