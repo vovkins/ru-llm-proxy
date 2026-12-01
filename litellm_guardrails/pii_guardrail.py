@@ -4531,8 +4531,9 @@ class RuPIIGuardrail(CustomGuardrail):
                 pii_fail_closed = bool(
                     pii_mapping and self.failure_mode == "fail_closed"
                 )
+                dictionary_applied = bool(dictionary_mapping or dictionary_rule_counts)
                 dict_fail_closed = bool(
-                    dictionary_mapping
+                    dictionary_applied
                     and self.dictionary_substitutions_failure_mode == "fail_closed"
                 )
                 mapping_failure_mode = (
@@ -4566,7 +4567,9 @@ class RuPIIGuardrail(CustomGuardrail):
                 )
                 if pii_fail_closed:
                     return self._handle_failure("mapping save", e, data, request_id=request_id)
-                if dictionary_mapping:
+                if dict_fail_closed:
+                    return self._handle_dictionary_failure("mapping save", e, data, request_id=request_id)
+                if dictionary_applied and not pii_mapping:
                     return self._handle_dictionary_failure("mapping save", e, data, request_id=request_id)
                 return self._handle_failure("mapping save", e, data, request_id=request_id)
 
