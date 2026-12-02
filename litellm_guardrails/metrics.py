@@ -6,10 +6,9 @@ import logging
 logger = logging.getLogger(__name__)
 
 try:
-    from prometheus_client import Counter, Gauge, Histogram
+    from prometheus_client import Counter, Histogram
 except Exception:  # pragma: no cover - lightweight environments may omit metrics.
     Counter = None
-    Gauge = None
     Histogram = None
 
 
@@ -164,33 +163,6 @@ DICTIONARY_SUBSTITUTION_MAPPING_SIZE = _build_metric(
     "Number of reversible dictionary mappings saved for a substituted request.",
     buckets=(1, 2, 5, 10, 25, 50, 100, 250),
 )
-SPEND_LOG_SERIALIZATION_RETRIES = _build_metric(
-    Counter,
-    "ru_spend_log_serialization_retries",
-    "Retries of a spend-log INSERT after PostgreSQL SQLSTATE 40001.",
-)
-SPEND_LOG_SERIALIZATION_EXHAUSTED = _build_metric(
-    Counter,
-    "ru_spend_log_serialization_exhausted",
-    "Spend-log statements that exhausted their bounded SQLSTATE 40001 retries.",
-)
-SPEND_LOG_ROWS_DROPPED = _build_metric(
-    Counter,
-    "ru_spend_log_rows_dropped",
-    "Spend-log rows actually discarded, excluding accounting-only rescue rows.",
-    ["reason"],
-)
-SPEND_LOG_CHARGES_DROPPED = _build_metric(
-    Counter,
-    "ru_spend_log_charges_dropped",
-    "Accounting charges that could not be retained within the spend-log queue budget.",
-    ["reason"],
-)
-SPEND_LOG_QUEUE_BYTES = _build_metric(
-    Gauge,
-    "ru_spend_log_queue_bytes",
-    "Bytes currently held in the native in-memory spend-log queue.",
-)
 
 
 __all__ = [
@@ -212,10 +184,5 @@ __all__ = [
     "PII_REDIS_LATENCY",
     "PRE_EGRESS_POLICY_BLOCKED",
     "REGULATED_TOPIC_POLICY_BLOCKED",
-    "SPEND_LOG_CHARGES_DROPPED",
-    "SPEND_LOG_QUEUE_BYTES",
-    "SPEND_LOG_ROWS_DROPPED",
-    "SPEND_LOG_SERIALIZATION_EXHAUSTED",
-    "SPEND_LOG_SERIALIZATION_RETRIES",
     "SYNTHETIC_PII_ALLOWLIST_HITS",
 ]

@@ -683,12 +683,11 @@ def insert_attempt_summary(attempt):
 
 
 def check_serialization_retry(base, compose, query):
-    """A transient 40001 retries the failed statement, not committed siblings."""
+    """The stock writer preserves rows and charges after a transient 40001."""
     assert os.getenv("SPEND_LOG_WRITE_BATCH_MAX_ROWS") == "2", (
         "serialization-retry requires SPEND_LOG_WRITE_BATCH_MAX_ROWS=2"
     )
     probe_control(compose, "/trace-reset")
-    retries_before = prometheus_value(base, "ru_spend_log_serialization_retries_total")
     api_key = create_virtual_key(base)
     assert key_spend(base, api_key) == 0
     before_provider = provider_requests(compose)
@@ -724,24 +723,9 @@ def check_serialization_retry(base, compose, query):
         "40001 was not injected into the intact two-row statement",
         insert_attempt_summary(failures[0]),
     )
-    # A healthy writer emits exactly A ✓, B 40001, B ✓, C ✓. Any bisected
-    # singleton or repeated A makes this assertion fail even if some rows land.
-    time.sleep(4)
-    attempts = probe_control(compose, "/state")["insert_attempts"]
-    expected = [
-        ([first_id], "succeeded"),
-        (pending_calls[:2], "failed"),
-        (pending_calls[:2], "succeeded"),
-        (pending_calls[2:], "succeeded"),
-    ]
-    actual = [
-        ([row["litellm_call_id"] for row in attempt["rows"]], attempt["outcome"])
-        for attempt in attempts
-    ]
-    assert actual == expected, (
-        "native 40001 handling did not retry only the failed statement",
-        [insert_attempt_summary(attempt) for attempt in attempts],
-    )
+    # A stock retry may include an already committed sibling in a later
+    # flush. Do not assert an internal call sequence; require one final row
+    # and one charge per original request below.
     expected_spend = 0.0
     for call_id in call_ids:
         db, api_row, cards = wait_for_cards(
@@ -761,14 +745,12 @@ def check_serialization_retry(base, compose, query):
         actual_spend, expected_spend,
     )
     assert provider_requests(compose) == before_provider + 4
-    assert prometheus_value(base, "ru_spend_log_serialization_retries_total") == retries_before + 1
-    print("PASS single PostgreSQL 40001 retries only the failed batch", call_ids, flush=True)
+    print("PASS stock writer preserves four rows and charges after 40001", call_ids, flush=True)
 
 
 def check_responses_sse_serialization_retry(base, compose, query):
     """A real 40001 must not lose post-call cards from a completed Responses SSE."""
     probe_control(compose, "/trace-reset")
-    retries_before = prometheus_value(base, "ru_spend_log_serialization_retries_total")
     api_key = create_virtual_key(base)
     assert key_spend(base, api_key) == 0
     before_provider = provider_requests(compose)
@@ -836,12 +818,12 @@ def check_responses_sse_serialization_retry(base, compose, query):
         time.sleep(.25)
         actual_spend = key_spend(base, api_key)
     assert provider_requests(compose) == before_provider + 1
-    assert prometheus_value(base, "ru_spend_log_serialization_retries_total") == retries_before + 1
 
     state = probe_control(compose, "/state")
     assert not state["writer_timed_out"]
+    # The stock writer may requeue the unchanged row after a failed flush.
     enqueued = [event for event in state["events"] if event["litellm_call_id"] == call_id]
-    assert len(enqueued) == 1, (call_id, len(enqueued))
+    assert enqueued and all(event == enqueued[0] for event in enqueued)
     attempts = [attempt for attempt in state["insert_attempts"]
                 if any(row["litellm_call_id"] == call_id for row in attempt["rows"])]
     assert [(attempt["outcome"], attempt.get("sqlstate")) for attempt in attempts] == [
@@ -873,173 +855,133 @@ def check_responses_sse_serialization_retry(base, compose, query):
 
 
 def check_serialization_exhaustion(base, compose, query):
-    """Persistent 40001 has one bounded budget and loses only its own rows."""
-    probe_control(compose, "/trace-reset")
-    retries_before = prometheus_value(base, "ru_spend_log_serialization_retries_total")
-    exhausted_before = prometheus_value(base, "ru_spend_log_serialization_exhausted_total")
-    dropped_before = prometheus_value(
-        base, "ru_spend_log_rows_dropped_total", {"reason": "serialization_exhausted"},
-    )
+    """The stock writer recovers after an explicitly removed persistent 40001."""
+    api_key = create_virtual_key(base)
+    before_provider = provider_requests(compose)
     probe_control(compose, "/writer-arm")
     pending_calls = []
     try:
-        status, first_id, _ = invoke(base, "chat", False, "test-mask", PERSON)
+        status, first_id, _ = invoke(base, "chat", False, "test-mask", PERSON, api_key=api_key)
         assert status == 200
         wait_probe_writer_blocked(compose)
         for _ in range(3):
-            status, call_id, _ = invoke(base, "chat", False, "test-mask", PERSON)
+            status, call_id, _ = invoke(base, "chat", False, "test-mask", PERSON, api_key=api_key)
             assert status == 200
             pending_calls.append(call_id)
-        # One native attempt plus the adapter's three bounded retries.
-        pg_scalar(compose, "SELECT arm_guardrail_spend_serialization_fault("
-                  f"'{pending_calls[1]}', 4)")
+        target = pending_calls[1]
+        pg_scalar(compose, f"SELECT arm_guardrail_spend_serialization_fault('{target}', 100)")
     finally:
         probe_control(compose, "/writer-release")
-
-    deadline = time.monotonic() + 20
-    attempts = []
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         attempts = probe_control(compose, "/state")["insert_attempts"]
-        failed_batch_attempts = [
-            attempt for attempt in attempts
-            if [row["litellm_call_id"] for row in attempt["rows"]] == pending_calls[:2]
-            and attempt["outcome"] == "failed"
-        ]
-        if len(failed_batch_attempts) == 4:
+        failures = [attempt for attempt in attempts if attempt.get("sqlstate") == "40001"]
+        if len(failures) >= 4:
             break
-        time.sleep(.1)
-    time.sleep(4)
-    attempts = probe_control(compose, "/state")["insert_attempts"]
-    failed_attempts = [attempt for attempt in attempts if attempt["outcome"] == "failed"]
-    assert len(failed_attempts) == 4
-    failed_rows = failed_attempts[0]["rows"]
-    assert all(row["has_charge"] for row in failed_rows)
-    rescue_attempts = [
-        attempt for attempt in attempts
-        if [row["litellm_call_id"] for row in attempt["rows"]] == [None, None]
-    ]
-    assert len(rescue_attempts) == 1 and rescue_attempts[0]["outcome"] == "succeeded"
-    rescued_rows = rescue_attempts[0]["rows"]
-    assert [row["request_id"] for row in rescued_rows] == [row["request_id"] for row in failed_rows]
-    assert [row["accounting_delivery_id"] for row in rescued_rows] == [
-        row["accounting_delivery_id"] for row in failed_rows
-    ]
-    non_rescue_attempts = [attempt for attempt in attempts if attempt not in rescue_attempts]
-    expected = (
-        [([first_id], "succeeded")]
-        + [(pending_calls[:2], "failed")] * 4
-        + [(pending_calls[2:], "succeeded")]
-    )
-    actual = [
-        ([row["litellm_call_id"] for row in attempt["rows"]], attempt["outcome"])
-        for attempt in non_rescue_attempts
-    ]
-    assert actual == expected, (
-        "persistent 40001 escaped its per-statement budget or discarded a sibling",
-        [insert_attempt_summary(attempt) for attempt in attempts],
-    )
-    for call_id in (first_id, pending_calls[2]):
-        db, api_row, cards = wait_for_cards(
-            base, compose, query, call_id, 2, "sibling of persistent PostgreSQL 40001",
-        )
+        time.sleep(.2)
+    assert len(failures) >= 4, "stock writer did not reach its repeated 40001 path"
+    assert pg_row(compose, target) is None
+    pg_scalar(compose, f"DELETE FROM guardrail_spend_serialization_fault WHERE litellm_call_id='{target}'")
+    status, fresh_id, _ = invoke(base, "chat", False, "test-mask", PERSON, api_key=api_key)
+    assert status == 200
+    expected_spend = 0.0
+    for call_id in (first_id, *pending_calls, fresh_id):
+        db, api_row, cards = wait_for_cards(base, compose, query, call_id, 2, "recovered 40001")
         assert_safe_log(db, api_row, cards, call_id, "success")
-    for call_id in pending_calls[:2]:
-        assert pg_row(compose, call_id) is None
-        assert pg_first_insert(compose, call_id) is None
-        logs = get(base + "/spend/logs/ui?" + query)["data"]
-        assert not any(row.get("metadata", {}).get("litellm_call_id") == call_id for row in logs)
-    assert prometheus_value(base, "ru_spend_log_serialization_retries_total") == retries_before + 3
-    assert prometheus_value(base, "ru_spend_log_serialization_exhausted_total") == exhausted_before + 1
-    assert prometheus_value(
-        base, "ru_spend_log_rows_dropped_total", {"reason": "serialization_exhausted"},
-    ) == dropped_before + 2
-    print("PASS persistent PostgreSQL 40001 is bounded and reports two lost rows", flush=True)
+        expected_spend += db["spend"]
+    deadline = time.monotonic() + 35
+    actual_spend = key_spend(base, api_key)
+    while abs(actual_spend - expected_spend) > 1e-9 and time.monotonic() < deadline:
+        time.sleep(.5)
+        actual_spend = key_spend(base, api_key)
+    assert abs(actual_spend - expected_spend) <= 1e-9
+    assert provider_requests(compose) == before_provider + 5
+    print("PASS stock writer recovers all five rows and charges after persistent 40001", flush=True)
 
 
 def check_writer_recovery(base, compose, query):
-    """A real outage honors the byte cap, then recovers without a proxy restart."""
+    """Recover full rows and charges, measuring their losses independently."""
     queue_limit = int(os.getenv("SPEND_LOG_QUEUE_MAX_BYTES", "0"))
-    assert 0 < queue_limit <= 100000, (
-        "writer-recovery requires a small explicit SPEND_LOG_QUEUE_MAX_BYTES larger than one row"
-    )
+    assert 0 < queue_limit <= 100000
     probe_control(compose, "/trace-reset")
-    dropped_before = prometheus_value(
-        base, "ru_spend_log_rows_dropped_total", {"reason": "queue_overflow"},
-    )
-    charges_dropped_before = prometheus_value(
-        base, "ru_spend_log_charges_dropped_total", {"reason": "queue_overflow"},
-    )
+    api_key = create_virtual_key(base)
+    before_provider = provider_requests(compose)
     probe_control(compose, "/writer-arm")
     old_calls = []
     try:
-        status, _, _ = invoke(base, "chat", False, "test-mask", PERSON)
+        status, _, _ = invoke(base, "chat", False, "test-mask", PERSON, api_key=api_key)
         assert status == 200
         wait_probe_writer_blocked(compose)
         subprocess.check_output([*compose, "stop", "db"], text=True, timeout=30)
-        # The master-key path and mock provider remain available while all new
-        # spend rows accumulate behind the deliberately blocked native writer.
         for _ in range(12):
-            status, call_id, body = invoke(base, "chat", False, "test-mask", PERSON)
+            status, call_id, body = invoke(base, "chat", False, "test-mask", PERSON, api_key=api_key)
             assert status == 200, (status, body)
             old_calls.append(call_id)
-        queued_bytes = prometheus_value(base, "ru_spend_log_queue_bytes")
-        dropped = prometheus_value(
-            base, "ru_spend_log_rows_dropped_total", {"reason": "queue_overflow"},
-        )
-        assert 0 < queued_bytes <= queue_limit, (queued_bytes, queue_limit)
-        assert dropped > dropped_before, "queue overflow did not report actual discarded rows"
-        charges_dropped = prometheus_value(
-            base, "ru_spend_log_charges_dropped_total", {"reason": "queue_overflow"},
-        )
-        assert charges_dropped > charges_dropped_before, "discarded accounting charges were not visible"
+        logs = subprocess.check_output([*compose, "logs", "litellm"], text=True, stderr=subprocess.STDOUT)
+        assert f"spend log queue is at its {queue_limit} byte budget" in logs
     finally:
         probe_control(compose, "/writer-release")
-
     try:
         deadline = time.monotonic() + 20
-        transient_failures = []
         while time.monotonic() < deadline:
             attempts = probe_control(compose, "/state")["insert_attempts"]
-            transient_failures = [
-                attempt for attempt in attempts
-                if attempt["outcome"] == "failed" and attempt.get("transient")
-            ]
+            transient_failures = [attempt for attempt in attempts
+                                  if attempt["outcome"] == "failed" and attempt.get("transient")]
             if transient_failures:
                 break
             time.sleep(.1)
         assert transient_failures, "database outage never reached the native transient-retry path"
-        # Let the native retry budget expire and park/requeue its rows before
-        # bringing the same disposable PostgreSQL container back.
         time.sleep(8)
     finally:
         subprocess.check_output([*compose, "start", "db"], text=True, timeout=30)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            ready = subprocess.run(
-                [*compose, "exec", "-T", "db", "pg_isready", "-U", "postgres"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-            )
+            ready = subprocess.run([*compose, "exec", "-T", "db", "pg_isready", "-U", "postgres"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
             if ready.returncode == 0:
                 break
             time.sleep(.25)
         else:
             raise AssertionError("PostgreSQL did not become ready")
-
-    # Responses requests explicitly wake the native queue monitor; do not make
-    # recovery depend on its post-outage exponential backoff timer.
-    status, fresh_id, body = invoke(base, "responses", False, "test-mask", PERSON)
+    status, fresh_id, body = invoke(base, "responses", False, "test-mask", PERSON, api_key=api_key)
     assert status == 200, (status, body)
-    # The newest pre-outage row survives the oldest-first byte-cap eviction;
-    # the fresh row proves that the same writer process resumed normal work.
-    for call_id, label in ((old_calls[-1], "buffered outage row"),
-                           (fresh_id, "first post-recovery row")):
-        db, api_row, cards = wait_for_cards(base, compose, query, call_id, 2, label)
-        assert_safe_log(db, api_row, cards, call_id, "success")
-    deadline = time.monotonic() + 15
-    while prometheus_value(base, "ru_spend_log_queue_bytes") != 0 and time.monotonic() < deadline:
-        time.sleep(.25)
-    assert prometheus_value(base, "ru_spend_log_queue_bytes") == 0
-    print("PASS database outage has bounded queue loss and automatic writer recovery", flush=True)
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        newest = pg_row(compose, old_calls[-1])
+        if newest is not None and newest["metadata"]["guardrail_information"]:
+            break
+        time.sleep(.5)
+    assert newest is not None, "last buffered row was not recovered"
+    assert pg_first_insert(compose, old_calls[-1]) is not None
+    fresh = wait_for_cards(base, compose, query, fresh_id, 2, "first post-recovery row")
+    assert_safe_log(newest, *fresh[1:], old_calls[-1], "success")
+    events = probe_control(compose, "/state")["events"]
+    expected_spend = .000003 * len(old_calls + [fresh_id])
+    expected_deliveries = {
+        next(event["accounting_delivery_id"] for event in events if event["litellm_call_id"] == call_id)
+        for call_id in old_calls + [fresh_id]
+    }
+    actual_spend = key_spend(base, api_key)
+    deadline = time.monotonic() + 35
+    while actual_spend < expected_spend - 1e-9 and time.monotonic() < deadline:
+        time.sleep(.5)
+        actual_spend = key_spend(base, api_key)
+    quoted = ",".join(f"'{delivery_id}'" for delivery_id in expected_deliveries)
+    raw = pg_scalar(compose, f"""SELECT COALESCE(json_object_agg(delivery_id, state), '{{}}'::json)
+        FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id IN ({quoted})""") or "{}"
+    states = json.loads(raw)
+    assert set(states).issubset(expected_deliveries)
+    applied = sum(state == "applied" for state in states.values())
+    full_rows = sum(pg_row(compose, call_id) is not None for call_id in old_calls + [fresh_id])
+    mock_control(compose, "/capture/reset", {})
+    assert provider_requests(compose) == 0
+    print("PASS stock writer recovery: requests=%d full_rows=%d lost_rows=%d applied_charges=%d "
+          "lost_charges=%d actual_spend=%s" % (
+              len(old_calls) + 1, full_rows, len(old_calls) + 1 - full_rows,
+              applied, len(old_calls) + 1 - applied, actual_spend), flush=True)
+    assert actual_spend >= expected_spend - 1e-9
+    mock_control(compose, "/capture/reset", {})
+    assert provider_requests(compose) == 0
 
 
 def assert_no_spend_row(base, compose, query, call_id, label):

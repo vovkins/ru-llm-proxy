@@ -189,10 +189,7 @@ def _patch_writer() -> None:
 
     if getattr(SpendLogsRepository, "_spend_probe_installed", False):
         return
-    # Trace native attempts inside the bounded retry adapter when installed.
-    original_insert = getattr(
-        SpendLogsRepository, "_ru_spend_retry_original", SpendLogsRepository.insert_with_deliveries,
-    )
+    original_insert = SpendLogsRepository.insert_with_deliveries
 
     async def observed_insert(repository, rows, *, write_spend_logs=True):
         from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
@@ -241,10 +238,7 @@ def _patch_writer() -> None:
             with _LOCK:
                 _STATE["writer_blocked"] = False
 
-    if hasattr(SpendLogsRepository, "_ru_spend_retry_original"):
-        SpendLogsRepository._ru_spend_retry_original = observed_insert
-    else:
-        SpendLogsRepository.insert_with_deliveries = observed_insert
+    SpendLogsRepository.insert_with_deliveries = observed_insert
     SpendLogsRepository._spend_probe_installed = True
 
 
@@ -286,16 +280,5 @@ def install() -> None:
 
 
 if __name__ == "__main__":
-    from litellm_guardrails import spend_writer
-
-    native_writer_install = spend_writer.install_spend_writer_retry
-
-    def install_writer_then_observe_queue() -> None:
-        native_writer_install()
-        # The server entrypoint runs after this probe's initial install. Keep
-        # the observation wrapper outermost when the native adapter is added.
-        _patch_enqueue()
-
-    spend_writer.install_spend_writer_retry = install_writer_then_observe_queue
     install()
     runpy.run_module("litellm_guardrails.server", run_name="__main__")
