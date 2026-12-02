@@ -5,6 +5,7 @@ import hashlib
 import importlib.metadata
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -1036,14 +1037,40 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                     batch_results = ner_recognizer.analyze_batch(batch_items, **batch_kwargs)
                     check()
                     if (
-                        not isinstance(batch_results, Sequence)
-                        or isinstance(batch_results, (str, bytes))
+                        not isinstance(batch_results, (list, tuple))
                         or len(batch_results) != len(batch_items)
                     ):
                         raise NERProcessingError(
                             phase="postprocessing",
                             failure_class="span_postprocessing_failed",
                         )
+                    for (_offsets, _value, chunk, _boundaries, _chunk_spans), item_results in zip(
+                        scalar_jobs, batch_results
+                    ):
+                        check()
+                        if not isinstance(item_results, (list, tuple)):
+                            raise NERProcessingError(
+                                phase="postprocessing",
+                                failure_class="span_postprocessing_failed",
+                            )
+                        chunk_len = chunk.end - chunk.start
+                        for raw_result in item_results:
+                            check()
+                            if (
+                                not isinstance(raw_result, RecognizerResult)
+                                or not isinstance(raw_result.entity_type, str)
+                                or not raw_result.entity_type
+                                or type(raw_result.start) is not int
+                                or type(raw_result.end) is not int
+                                or not 0 <= raw_result.start < raw_result.end <= chunk_len
+                                or type(raw_result.score) not in (int, float)
+                                or not math.isfinite(raw_result.score)
+                                or not 0.0 <= raw_result.score <= 1.0
+                            ):
+                                raise NERProcessingError(
+                                    phase="postprocessing",
+                                    failure_class="span_postprocessing_failed",
+                                )
                     for (offsets, value, chunk, _boundaries, _chunk_spans), ner_results in zip(
                         scalar_jobs, batch_results
                     ):

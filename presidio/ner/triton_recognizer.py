@@ -1177,7 +1177,7 @@ class TritonNERRecognizer:
                     )
                     self._mark_failed_if_service_wide(error)
                     raise error from exc
-                if len(batch_predictions) != len(batch_keys):
+                if not isinstance(batch_predictions, (list, tuple)) or len(batch_predictions) != len(batch_keys):
                     error = NERUnavailableError(
                         phase="inference",
                         failure_class="triton_contract_invalid",
@@ -1186,7 +1186,7 @@ class TritonNERRecognizer:
                     self._mark_failed_if_service_wide(error)
                     raise error
                 for key, token_predictions in zip(batch_keys, batch_predictions):
-                    if len(token_predictions) != len(key):
+                    if not isinstance(token_predictions, (list, tuple)) or len(token_predictions) != len(key):
                         error = NERUnavailableError(
                             phase="inference",
                             failure_class="triton_contract_invalid",
@@ -1223,6 +1223,7 @@ class TritonNERRecognizer:
                 token_count = len(item_input_ids)
                 window_predictions: list[WindowEntityPrediction] = []
                 for window, key in refs:
+                    _raise_if_cancelled(cancellation_event)
                     template = chunk_predictions.get(key)
                     if template is None:
                         template = shared_cache[key]
@@ -1261,6 +1262,8 @@ class TritonNERRecognizer:
                                 ),
                             )
                         )
+                    _raise_if_cancelled(cancellation_event)
+                _raise_if_cancelled(cancellation_event)
                 item_results, windows_processed = self._finalize_item_predictions(
                     normalized,
                     window_predictions=window_predictions,
@@ -1321,18 +1324,18 @@ class TritonNERRecognizer:
             item_token_count = len(item_input_ids)
             input_tokens += item_token_count
 
-            # Oversized single scalar: flush preceding work to preserve order, then run
-            # through standard bounded single-item window processing without skipping coverage.
+            # Oversized single scalar: flush preceding work to preserve order, then reuse
+            # the already prepared tokens/offsets/windows through standard bounded inference.
             if item_window_count > max_logical_windows or item_token_count > max_tokens:
                 flush_chunk()
-                del item_input_ids, item_offsets, item_windows
                 try:
-                    window_analysis = self._predict_window_entities(
-                        normalized.text,
+                    window_predictions, item_windows_processed = self._predict_windows(
+                        item_input_ids,
+                        item_offsets,
+                        item_windows,
                         cancellation_event=cancellation_event,
                         document_edges=document_edges,
                     )
-                    window_predictions, item_windows_processed = window_analysis
                 except NERInferenceCancelled:
                     raise
                 except NERBackendError as error:
@@ -1352,10 +1355,11 @@ class TritonNERRecognizer:
                     )
                     raise error from exc
                 windows_processed += item_windows_processed
+                _raise_if_cancelled(cancellation_event)
                 item_results, windows_processed = self._finalize_item_predictions(
                     normalized,
                     window_predictions=window_predictions,
-                    window_input=getattr(window_analysis, "window_input", None),
+                    window_input=(item_input_ids, item_offsets, item_windows),
                     windows_processed=windows_processed,
                     score_threshold=score_threshold,
                     requested_entities=requested_entities,
@@ -1364,6 +1368,7 @@ class TritonNERRecognizer:
                     context=context,
                     document_edges=document_edges,
                 )
+                del item_input_ids, item_offsets, item_windows, window_predictions
                 all_results.append(item_results)
                 continue
 
@@ -1434,6 +1439,7 @@ class TritonNERRecognizer:
         context: BoundaryContext,
         document_edges: tuple[bool, bool],
     ) -> tuple[list[RecognizerResult], int]:
+        _raise_if_cancelled(cancellation_event)
         supporting_name_spans = (
             tuple((ctx.start, ctx.end) for ctx in name_context_evidence(normalized.text))
             if requested_entities and requested_entities & {"PERSON", "ORGANIZATION"}
@@ -1867,6 +1873,7 @@ class TritonNERRecognizer:
                     windows_processed=windows_processed,
                 ) from exc
             for window, token_predictions in zip(batch, batch_predictions):
+                _raise_if_cancelled(cancellation_event)
                 first_start = offsets[window.start_token][0]
                 last_end = offsets[window.end_token - 1][1]
                 try:
