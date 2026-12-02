@@ -901,3 +901,30 @@ def test_make_wrong_role_never_mutates_or_streams_another_project(tmp_path, monk
     assert "NODE_ROLE" in result.stderr
     calls = [json.loads(line) for line in trace.read_text().splitlines()]
     assert all(not ({"down", "logs", "up", "stop", "rm"} & set(call)) for call in calls)
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="Compose CLI not installed")
+@pytest.mark.parametrize("flag_value,expected", [(None, "false"), ("false", "false"), ("true", "true")])
+def test_resolved_primary_role_passes_placeholder_dedup_flag_and_compute_omits_it(
+    tmp_path, monkeypatch, node_file, flag_value, expected
+):
+    env_file = tmp_path / ".env"
+    lines = [
+        line
+        for line in (ROOT / ".env.example").read_text().splitlines()
+        if not line.startswith("PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS=")
+    ]
+    if flag_value is not None:
+        lines.append(f"PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS={flag_value}")
+    env_file.write_text("\n".join(lines) + "\n")
+    monkeypatch.delenv("PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS", raising=False)
+    monkeypatch.setenv("ENV_FILE", str(env_file))
+    primary = role_context(monkeypatch, node_file, "primary", "litellm-presidio")
+    primary_model = primary.model
+    assert (
+        primary_model["services"]["litellm"]["environment"]["PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS"]
+        == expected
+    )
+
+    compute = role_context(monkeypatch, node_file, "compute", "litellm-presidio")
+    assert "PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS" not in json.dumps(compute.model)
