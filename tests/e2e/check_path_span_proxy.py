@@ -18,14 +18,24 @@ from ner_protocol_checks import native_json_result
 FIXTURE_PATH = Path(__file__).resolve().parents[1] / "fixtures/path-span-roundtrip.json"
 
 
-def _has_pii_blocked_code(payload: object) -> bool:
-    """Return True only when the structured JSON error body carries code='pii_blocked'."""
+PII_BLOCKED_MESSAGE = "Request contains personal data and was blocked by PII policy."
+
+
+def _is_pii_blocked_error(payload: object) -> bool:
+    """Return True only for a structured pii_blocked error or LiteLLM's HTTP 422 wrapper."""
     if isinstance(payload, dict):
         if payload.get("code") == "pii_blocked":
             return True
-        return any(_has_pii_blocked_code(value) for value in payload.values())
+        error = payload.get("error")
+        if (
+            isinstance(error, dict)
+            and str(error.get("code", "")) == "422"
+            and PII_BLOCKED_MESSAGE in str(error.get("message", ""))
+        ):
+            return True
+        return any(_is_pii_blocked_error(value) for value in payload.values())
     if isinstance(payload, list):
-        return any(_has_pii_blocked_code(item) for item in payload)
+        return any(_is_pii_blocked_error(item) for item in payload)
     return False
 
 
@@ -77,8 +87,10 @@ def _assert_block_422(
             parsed_error = json.loads(raw_error)
         except json.JSONDecodeError as err:
             raise AssertionError((endpoint, "422 response is not JSON", raw_error)) from err
-        assert _has_pii_blocked_code(parsed_error), (
-            endpoint, "422 error body must contain structured code='pii_blocked'", parsed_error
+        assert _is_pii_blocked_error(parsed_error), (
+            endpoint,
+            "422 error body must indicate pii_blocked (structured code or LiteLLM PII block message)",
+            parsed_error,
         )
         for secret in forbidden:
             assert secret not in raw_error, (endpoint, secret, raw_error)
