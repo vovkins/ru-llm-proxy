@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from presidio.ner.span_postprocessing import (
     expand_value_spans, expand_value_spans_with_evidence, postprocess_spans,
 )
+
+PATH_SPAN_FIXTURE = (
+    Path(__file__).resolve().parents[2] / "tests/fixtures/path-span-roundtrip.json"
+)
+PATH_SPAN_CASES = json.loads(PATH_SPAN_FIXTURE.read_text(encoding="utf-8"))
 
 
 def _spans(text, pieces, score=0.9):
@@ -229,6 +237,20 @@ def test_disabled_or_unhandled_expansion_keeps_order_and_duplicates(mode, kind):
             "sk_live_abc123def456",
             None,
         ),
+        (
+            "pwd && cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B || exit",
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "__P4P_23625d837eade307c6c5fb11_1__-B",
+            "command",
+        ),
+        (
+            'cd "/Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B" && pwd',
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "__P4P_23625d837eade307c6c5fb11_1__-B",
+            "command",
+        ),
     ],
 )
 def test_confirmed_path_bounds_secret_and_auth_expansion_to_segment(
@@ -246,7 +268,7 @@ def test_confirmed_path_bounds_secret_and_auth_expansion_to_segment(
 @pytest.mark.parametrize(
     "source,fragment,label,expected,field_name",
     [
-        # Unpadded Base64 with slashes in plain text, neutral JSON, and even path field.
+        # Unpadded Base64 with slashes in plain text, neutral JSON, and path field.
         (
             "alpha/bravo/charly/delta",
             "bravo",
@@ -268,6 +290,35 @@ def test_confirmed_path_bounds_secret_and_auth_expansion_to_segment(
             "alpha/bravo/charly/delta",
             "path",
         ),
+        # Leading slash does NOT clear Base64 ambiguity even inside confirmed workdir/cd.
+        (
+            '{"workdir":"/alpha/bravo/charly/xxxx"}',
+            "bravo",
+            "AUTH_TOKEN",
+            "/alpha/bravo/charly/xxxx",
+            None,
+        ),
+        (
+            "/alpha/bravo/charly/xxxx",
+            "bravo",
+            "AUTH_TOKEN",
+            "/alpha/bravo/charly/xxxx",
+            "workdir",
+        ),
+        (
+            '{"workdir":"/alpha/bravo/charly/xxw"}',
+            "bravo",
+            "AUTH_TOKEN",
+            "/alpha/bravo/charly/xxw",
+            None,
+        ),
+        (
+            "cd /alpha/bravo/charly/xxxx",
+            "bravo",
+            "AUTH_TOKEN",
+            "/alpha/bravo/charly/xxxx",
+            "command",
+        ),
         # Leading slash without confirmed path role stays full-value.
         (
             "/alpha/bravo/charly/delta",
@@ -282,6 +333,71 @@ def test_confirmed_path_bounds_secret_and_auth_expansion_to_segment(
             "SECRET_KEY",
             "/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a",
             None,
+        ),
+        # Secret or neutral field containing 'cd ...' must NOT narrow.
+        (
+            '{"token":"cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B || exit"}',
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B || exit",
+            None,
+        ),
+        (
+            "cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B || exit",
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "/Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B",
+            "token",
+        ),
+        (
+            '{"value":"cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B || exit"}',
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B || exit",
+            None,
+        ),
+        (
+            'token="cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B"',
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B",
+            None,
+        ),
+        # Quoted or non-command 'cd ...' inside command must NOT narrow.
+        (
+            '{"command":"echo \'cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B\'"}',
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "echo 'cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B'",
+            None,
+        ),
+        (
+            "echo 'cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B'",
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "/Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B",
+            "command",
+        ),
+        (
+            '{"command":"echo \\"x; cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B\\""}',
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            'echo \\"x; cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B\\"',
+            None,
+        ),
+        (
+            'echo "x; cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B"',
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "/Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B",
+            "command",
+        ),
+        (
+            "echo cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B",
+            "d837eade307c6c5fb11",
+            "AUTH_TOKEN",
+            "/Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B",
+            "command",
         ),
         # Nearby path field must not leak path role onto a separate secret field.
         (
@@ -346,100 +462,213 @@ def test_unconfirmed_base64_crossing_and_other_classes_keep_full_value_expansion
     assert _values(source, result) == [(expected, label)]
 
 
+class _CharTokenizer:
+    """Minimal character-level tokenizer for driving real TritonNERRecognizer end-to-end."""
+
+    is_fast = True
+
+    def __call__(
+        self,
+        text,
+        *,
+        add_special_tokens=False,
+        padding=False,
+        return_attention_mask=False,
+        return_offsets_mapping=True,
+        truncation=False,
+    ):
+        del add_special_tokens, padding, return_attention_mask, return_offsets_mapping, truncation
+        return {
+            "input_ids": [index + 1 for index in range(len(text))],
+            "offset_mapping": [(index, index + 1) for index in range(len(text))],
+        }
+
+
+def _make_fixed_inference_recognizer(monkeypatch, fragment: str, label: str, score: float = 0.95):
+    """Build a real TritonNERRecognizer mocking only inference, keeping real postprocessing."""
+    from presidio.ner.triton_recognizer import TokenPrediction
+    from presidio.tests.test_ner import FakeModel, make_recognizer
+
+    instance = make_recognizer(
+        tokenizer=_CharTokenizer(),
+        model=FakeModel(),
+        span_postprocessing="secrets-contracts",
+    )
+    current_texts: dict[tuple[int, ...], str] = {}
+    orig_tokenize = instance._tokenize_content
+
+    def tracking_tokenize(text: str):
+        ids, offsets = orig_tokenize(text)
+        current_texts[tuple(ids)] = text
+        return ids, offsets
+
+    def fake_infer_window_batch(id_windows, offset_windows):
+        batch = []
+        for ids, offsets in zip(id_windows, offset_windows):
+            window_text = current_texts.get(tuple(ids), "")
+            frag_start = window_text.find(fragment) if fragment and window_text else -1
+            frag_end = frag_start + len(fragment) if frag_start != -1 else -1
+            preds = []
+            for tok_start, tok_end in offsets:
+                if frag_start != -1 and frag_start <= tok_start < tok_end <= frag_end:
+                    tag = f"B-{label}" if tok_start == frag_start else f"I-{label}"
+                    preds.append(TokenPrediction(label=tag, start=tok_start, end=tok_end, score=score))
+                else:
+                    preds.append(TokenPrediction(label="O", start=tok_start, end=tok_end, score=0.99))
+            batch.append(preds)
+        return batch
+
+    monkeypatch.setattr(instance, "_tokenize_content", tracking_tokenize)
+    monkeypatch.setattr(instance, "_infer_window_batch", fake_infer_window_batch)
+    return instance
+
+
+@pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
+@pytest.mark.parametrize("case", PATH_SPAN_CASES, ids=lambda c: c["id"])
+def test_analyzer_end_to_end_exact_coordinates_for_fixture_cases(
+    monkeypatch, input_kind, case
+):
+    from presidio import analyzer_server as server
+
+    source = case["source"]
+    fragment = case["fragment"]
+    label = case["label"]
+    expected = (
+        case["expected_json_arguments"]
+        if input_kind == "json_arguments"
+        else case["expected_text"]
+    )
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, fragment, label)
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source,
+            language="ru",
+            score_threshold=0.35,
+            input_kind=input_kind,
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], source[ent["start"]:ent["end"]])
+        for ent in response.entities
+        if ent["entity_type"] == label
+    ]
+    exp_start = source.index(expected)
+    assert matched == [(exp_start, exp_start + len(expected), label, expected)]
+
+
+@pytest.mark.parametrize("base64_policy", ["content", "logistic"])
+@pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
+@pytest.mark.parametrize("case", PATH_SPAN_CASES, ids=lambda c: c["id"])
+def test_analyzer_full_pipeline_preserves_contract_under_both_base64_policies(
+    monkeypatch, base64_policy, input_kind, case
+):
+    from presidio import analyzer_server as server
+
+    source = case["source"]
+    fragment = case["fragment"]
+    label = case["label"]
+    expected = (
+        case["expected_json_arguments"]
+        if input_kind == "json_arguments"
+        else case["expected_text"]
+    )
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, fragment, label)
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    b64_recognizers = [
+        rec for rec in server.analyzer.registry.recognizers
+        if isinstance(rec, server.Base64DataRecognizer)
+    ]
+    assert b64_recognizers, "Base64DataRecognizer must be registered in analyzer"
+    for rec in b64_recognizers:
+        monkeypatch.setattr(rec, "policy", base64_policy)
+
+    response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source,
+            language="ru",
+            score_threshold=0.35,
+            input_kind=input_kind,
+        )
+    )
+    exp_start = source.index(expected)
+    exp_end = exp_start + len(expected)
+    covered = set()
+    for ent in response.entities:
+        covered.update(range(ent["start"], ent["end"]))
+    # Full required coverage must always be masked.
+    assert set(range(exp_start, exp_end)) <= covered
+    # On confirmed narrowed paths, safe segments must stay uncovered.
+    for safe_segment in case["safe_segments_preserved"]:
+        safe_start = source.index(safe_segment)
+        safe_range = set(range(safe_start, safe_start + len(safe_segment)))
+        assert safe_range.isdisjoint(covered), (
+            base64_policy, input_kind, case["id"], safe_segment, response.entities
+        )
+
+
 @pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
 @pytest.mark.parametrize(
     "source,fragment,label,expected",
     [
-        # Positive: confirmed workdir narrows to segment (both text & json_arguments).
-        (
-            '{"workdir":"/Users/dev/.local/share/jobs/cases/61967/87180033dc8e40ce866830b6271c144a"}',
-            "40ce866830b6271c144a",
-            "SECRET_KEY",
-            "87180033dc8e40ce866830b6271c144a",
-        ),
-        # Positive: relative file tool path narrows to segment.
+        # Relative file tool path narrows to segment.
         (
             '{"file_path":"sources/automation/src/main/java/ru/__P4P_23625d837eade307c6c5fb11_2__/WebViewActions.kt"}',
             "23625d837eade",
             "AUTH_TOKEN",
             "__P4P_23625d837eade307c6c5fb11_2__",
         ),
-        # Positive: cd inside command argument narrows to segment.
-        (
-            '{"command":"cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B || exit"}',
-            "d837eade307c6c5fb11",
-            "AUTH_TOKEN",
-            "__P4P_23625d837eade307c6c5fb11_1__-B",
-        ),
-        # Negative: unpadded Base64 in neutral JSON keeps full value in both text & json_arguments.
-        (
-            '{"value":"alpha/bravo/charly/delta"}',
-            "bravo",
-            "AUTH_TOKEN",
-            "alpha/bravo/charly/delta",
-        ),
-        # Negative: leading slash in neutral field keeps full value.
+        # Leading slash in neutral field keeps full value.
         (
             '{"data":"/alpha/bravo/charly/delta"}',
             "bravo",
             "AUTH_TOKEN",
             "/alpha/bravo/charly/delta",
         ),
-        # Negative: explicit secret field keeps full value.
+        # Explicit secret field keeps full value.
         (
             '{"token":"/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a"}',
             "40ce866830b6271c144a",
             "SECRET_KEY",
             "/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a",
         ),
-        # Negative: finding crossing two segments in workdir keeps full value.
+        # Finding crossing two segments in workdir keeps full value.
         (
             '{"workdir":"/Users/dev/seg1/seg2/file.txt"}',
             "seg1/seg2",
             "SECRET_KEY",
             "/Users/dev/seg1/seg2/file.txt",
         ),
+        # LOGIN and PASSWORD are never narrowed even inside workdir.
+        (
+            '{"workdir":"/Users/u_fensarjin_879/project/file.txt"}',
+            "u_fensarjin_879",
+            "LOGIN",
+            "/Users/u_fensarjin_879/project/file.txt",
+        ),
+        (
+            '{"workdir":"/Users/pass_secret_879/project/file.txt"}',
+            "pass_secret_879",
+            "PASSWORD",
+            "/Users/pass_secret_879/project/file.txt",
+        ),
     ],
 )
-def test_analyzer_end_to_end_exact_coordinates_for_text_and_json_arguments(
+def test_analyzer_end_to_end_additional_exact_coordinates(
     monkeypatch, input_kind, source, fragment, label, expected
 ):
-    pytest.importorskip("presidio_analyzer")
-    from presidio_analyzer import RecognizerResult
     from presidio import analyzer_server as server
-    from result_merging import DETECTION_SOURCE_METADATA_KEY, SOURCE_NER
 
-    monkeypatch.setattr(server.ner_recognizer, "require_ready", lambda: None)
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, fragment, label)
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
     monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
     monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
     monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
 
-    def fake_ner(text, **kwargs):
-        if fragment not in text:
-            return []
-        start = text.index(fragment)
-        ctx = kwargs.get("boundary_context")
-        field_name = (
-            ctx.field_name
-            if ctx is not None and ctx.offset == 0 and len(text) == len(ctx.values.text)
-            else None
-        )
-        repaired = postprocess_spans(
-            text, [(start, start + len(fragment), label, 0.95)], "secrets-contracts",
-            field_name=field_name,
-        )
-        return [
-            RecognizerResult(
-                entity_type=ent_label,
-                start=ent_start,
-                end=ent_end,
-                score=ent_score,
-                recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_NER},
-            )
-            for ent_start, ent_end, ent_label, ent_score in repaired
-        ]
-
-    monkeypatch.setattr(server.ner_recognizer, "analyze", fake_ner)
     response = server._analyze_sync(
         server.AnalyzeRequest(
             text=source,
@@ -458,42 +687,18 @@ def test_analyzer_end_to_end_exact_coordinates_for_text_and_json_arguments(
 
 
 def test_analyzer_json_arguments_handles_escaped_key_and_slashes(monkeypatch):
-    pytest.importorskip("presidio_analyzer")
-    from presidio_analyzer import RecognizerResult
     from presidio import analyzer_server as server
-    from result_merging import DETECTION_SOURCE_METADATA_KEY, SOURCE_NER
-
-    monkeypatch.setattr(server.ner_recognizer, "require_ready", lambda: None)
-    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
-    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
-    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
 
     source = r'{"\u0077orkdir":"\/Users\/dev\/cases\/61967\/87180033dc8e40ce866830b6271c144a"}'
     fragment = "40ce866830b6271c144a"
     expected = "87180033dc8e40ce866830b6271c144a"
 
-    def fake_ner(text, **kwargs):
-        if fragment not in text:
-            return []
-        start = text.index(fragment)
-        ctx = kwargs.get("boundary_context")
-        field_name = ctx.field_name if ctx is not None else None
-        repaired = postprocess_spans(
-            text, [(start, start + len(fragment), "SECRET_KEY", 0.95)], "secrets-contracts",
-            field_name=field_name,
-        )
-        return [
-            RecognizerResult(
-                entity_type=ent_label,
-                start=ent_start,
-                end=ent_end,
-                score=ent_score,
-                recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_NER},
-            )
-            for ent_start, ent_end, ent_label, ent_score in repaired
-        ]
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, fragment, "SECRET_KEY")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
 
-    monkeypatch.setattr(server.ner_recognizer, "analyze", fake_ner)
     response = server._analyze_sync(
         server.AnalyzeRequest(
             text=source,
@@ -513,16 +718,16 @@ def test_analyzer_json_arguments_handles_escaped_key_and_slashes(monkeypatch):
 
 @pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
 def test_analyzer_preserves_independent_whole_container_finding_in_confirmed_path(monkeypatch, input_kind):
-    pytest.importorskip("presidio_analyzer")
     from presidio_analyzer import RecognizerResult
     from presidio import analyzer_server as server
-    from result_merging import DETECTION_SOURCE_METADATA_KEY, SOURCE_NER, SOURCE_STRUCTURAL
+    from result_merging import DETECTION_SOURCE_METADATA_KEY, SOURCE_STRUCTURAL
 
     full_path = "/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a"
     source = f'{{"workdir":"{full_path}"}}'
     fragment = "40ce866830b6271c144a"
 
-    monkeypatch.setattr(server.ner_recognizer, "require_ready", lambda: None)
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, fragment, "SECRET_KEY", score=0.9)
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
     monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
     monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
 
@@ -540,33 +745,7 @@ def test_analyzer_preserves_independent_whole_container_finding_in_confirmed_pat
             )
         ]
 
-    def fake_ner(text, **kwargs):
-        if fragment not in text:
-            return []
-        start = text.index(fragment)
-        ctx = kwargs.get("boundary_context")
-        field_name = (
-            ctx.field_name
-            if ctx is not None and ctx.offset == 0 and len(text) == len(ctx.values.text)
-            else None
-        )
-        repaired = postprocess_spans(
-            text, [(start, start + len(fragment), "SECRET_KEY", 0.9)], "secrets-contracts",
-            field_name=field_name,
-        )
-        return [
-            RecognizerResult(
-                entity_type=ent_label,
-                start=ent_start,
-                end=ent_end,
-                score=ent_score,
-                recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_NER},
-            )
-            for ent_start, ent_end, ent_label, ent_score in repaired
-        ]
-
     monkeypatch.setattr(server.analyzer, "analyze", fake_deterministic)
-    monkeypatch.setattr(server.ner_recognizer, "analyze", fake_ner)
     response = server._analyze_sync(
         server.AnalyzeRequest(
             text=source,
@@ -582,3 +761,153 @@ def test_analyzer_preserves_independent_whole_container_finding_in_confirmed_pat
     ]
     exp_start = source.index(full_path)
     assert matched == [(exp_start, exp_start + len(full_path), full_path)]
+
+
+def test_mock_triton_path_span_backend_binary_protocol_end_to_end(monkeypatch):
+    """Verify mock_triton_path_span binary HTTP protocol directly against real TritonModel and Analyzer."""
+    import httpx
+    from presidio import analyzer_server as server
+    from presidio.model_artifact import ModelFile, ModelManifest
+    from presidio.model_contract import INPUT_NAMES, MODEL_ID, MODEL_REVISION, MODEL_VARIANT
+    from presidio.model_profiles import PROFILES
+    from presidio.ner.backend_settings import BackendSettings
+    from presidio.ner.triton_model import TritonModel, label_digest
+    from presidio.ner.triton_recognizer import EXPECTED_ID2LABEL
+    from presidio.tests.test_ner import make_recognizer
+    from tests.e2e.mock_triton_path_span import (
+        MockTritonPathSpanBackend,
+        build_inference_rules,
+        build_triton_config,
+    )
+
+    class _ContractCharTokenizer:
+        is_fast = True
+        cls_token_id = 101
+        sep_token_id = 102
+        pad_token_id = 0
+
+        def __call__(
+            self,
+            text,
+            *,
+            add_special_tokens=False,
+            padding=False,
+            return_attention_mask=False,
+            return_offsets_mapping=True,
+            truncation=False,
+        ):
+            del add_special_tokens, padding, return_attention_mask, return_offsets_mapping, truncation
+            return {
+                "input_ids": [ord(ch) + 1000 for ch in text],
+                "offset_mapping": [(idx, idx + 1) for idx in range(len(text))],
+            }
+
+        def build_inputs_with_special_tokens(self, input_ids):
+            return [self.cls_token_id, *input_ids, self.sep_token_id]
+
+        def create_token_type_ids_from_sequences(self, input_ids):
+            return [0] * (len(input_ids) + 2)
+
+    tokenizer = _ContractCharTokenizer()
+    triton_config = build_triton_config(
+        source_model_sha256="a" * 64,
+        tokenizer_sha256="b" * 64,
+        onnx_sha256="c" * 64,
+    )
+    rules = build_inference_rules(tokenizer, PATH_SPAN_CASES)
+    backend = MockTritonPathSpanBackend(triton_config=triton_config, rules=rules)
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        status, resp_headers, resp_body = backend.handle_request(
+            request.method,
+            request.url.path,
+            dict(request.headers.items()),
+            request.content,
+        )
+        return httpx.Response(status, headers=resp_headers, content=resp_body)
+
+    manifest = ModelManifest(
+        PROFILES["tiny2"].model_id,
+        PROFILES["tiny2"].revision,
+        "BertForTokenClassification",
+        "test",
+        "test",
+        (
+            ModelFile("model.safetensors", 1, "a" * 64),
+            ModelFile("tokenizer.json", 1, "b" * 64),
+        ),
+    )
+    config = {"architectures": ["BertForTokenClassification"], "id2label": EXPECTED_ID2LABEL}
+    trusted = dict(
+        schema_version=2,
+        model_profile="tiny2",
+        precision="fp32",
+        source_model_id=MODEL_ID,
+        source_revision=MODEL_REVISION,
+        source_variant=MODEL_VARIANT,
+        source_model_sha256="a" * 64,
+        tokenizer_sha256="b" * 64,
+        onnx_sha256="c" * 64,
+        label_contract_sha256=label_digest(EXPECTED_ID2LABEL),
+        sequence_length=386,
+        max_batch_size=32,
+        input_names=list(INPUT_NAMES),
+        opset=17,
+        source_files=[dict(path=f.path, size=f.size, sha256=f.sha256) for f in manifest.files],
+        versions={name: "test" for name in ("python", "torch", "transformers", "onnx", "onnxruntime", "tokenizers")},
+    )
+    client = httpx.Client(transport=httpx.MockTransport(transport_handler))
+    model = TritonModel(
+        BackendSettings(backend="triton", url="http://test"),
+        manifest,
+        config,
+        client,
+        export_manifest=trusted,
+    )
+    try:
+        recognizer = make_recognizer(
+            tokenizer=tokenizer,
+            model=model,
+            span_postprocessing="secrets-contracts",
+            o_logit_bias=1.0,
+        )
+        monkeypatch.setattr(server, "ner_recognizer", recognizer)
+        monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+        monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+        monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+        # Warmup/ordinary text returns zero entities.
+        warmup = server._analyze_sync(
+            server.AnalyzeRequest(text="Проверка готовности NER.", language="ru", score_threshold=0.35)
+        )
+        assert warmup.entities == []
+
+        # Every path-span fixture case passes through real TritonModel binary HTTP + real postprocessing.
+        for case in PATH_SPAN_CASES:
+            for input_kind in ("text", "json_arguments"):
+                source = case["source"]
+                label = case["label"]
+                expected = (
+                    case["expected_json_arguments"]
+                    if input_kind == "json_arguments"
+                    else case["expected_text"]
+                )
+                response = server._analyze_sync(
+                    server.AnalyzeRequest(
+                        text=source,
+                        language="ru",
+                        score_threshold=0.35,
+                        input_kind=input_kind,
+                    )
+                )
+                matched = [
+                    (ent["start"], ent["end"], ent["entity_type"], source[ent["start"]:ent["end"]])
+                    for ent in response.entities
+                    if ent["entity_type"] == label
+                ]
+                exp_start = source.index(expected)
+                assert matched == [(exp_start, exp_start + len(expected), label, expected)], (
+                    case["id"], input_kind, matched
+                )
+    finally:
+        model.close()

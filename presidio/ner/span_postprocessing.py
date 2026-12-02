@@ -26,7 +26,6 @@ CONTRACT_TYPES = frozenset({"CONTRACT_NUMBER"})
 _SCALAR = re.compile(r"[^\s\"'`,;()\[\]{}<>]+")
 _ASSIGNMENT = re.compile(r"[^\W\d][\w.-]*=(?!=)")
 _URI = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`<>]+")
-_PATH_PREFIX_RE = re.compile(r"^(?:/|\./|\.\./|~/)")
 _CONFIRMED_PATH_FIELD_NAMES = frozenset({
     "workdir",
     "working_dir",
@@ -47,79 +46,136 @@ _CONFIRMED_PATH_FIELD_NAMES = frozenset({
     "root_dir",
     "base_dir",
 })
+_CONFIRMED_COMMAND_FIELD_NAMES = frozenset({
+    "command",
+    "cmd",
+    "shell_command",
+    "script",
+})
 _JSON_KEY_PREFIX_RE = re.compile(r'"([^"\\]{1,64})"\s*:\s*$')
-_CD_PREFIX_RE = re.compile(
-    r"""(?:^|[\n;|&(`"'])\s*(?:builtin\s+)?cd(?:\s+(?:-[LPe@]+|--))*\s+["']?$"""
+_CD_COMMAND_ONLY_RE = re.compile(
+    r"^\s*(?:builtin\s+)?cd(?:\s+(?:-[LPe@]+|--))*\s+$"
 )
-_PATH_ASSIGNMENT_PREFIX_RE = re.compile(r"(?:^|[\s;|&(`'\"])([A-Za-z_][A-Za-z0-9_.-]{0,63})=$")
-_UNPADDED_BASE64_ONLY_RE = re.compile(r"^[A-Za-z0-9/]+$")
+_PATH_ASSIGNMENT_PREFIX_RE = re.compile(
+    r"(?:^|[\s;|&(])([A-Za-z_][A-Za-z0-9_.-]{0,63})=$"
+)
+_STANDARD_BASE64_ONLY_RE = re.compile(r"^[A-Za-z0-9/]+$")
+_CANONICAL_MOD2_TAIL_CHARS = frozenset("AQgw")
+_CANONICAL_MOD3_TAIL_CHARS = frozenset("AEIMQUYcgkosw048")
+_MAX_CD_SCAN_CHARS = 4096
 
 
 def _is_confirmed_path_field_name(name: str | None) -> bool:
     return bool(name and name.strip().lower() in _CONFIRMED_PATH_FIELD_NAMES)
 
 
-def _has_confirmed_path_role(
-    text: str,
-    left: int,
-    right: int,
-    *,
-    context_start: int,
-    is_json_string: bool,
-    field_name: str | None,
-) -> bool:
-    """Return True only when the specific value at [left, right) has a confirmed path role."""
-    if field_name is not None and left == 0 and right == len(text):
-        if _is_confirmed_path_field_name(field_name):
-            return True
-    prefix_window = text[max(0, context_start - 128) : context_start]
-    if is_json_string:
-        key_match = _JSON_KEY_PREFIX_RE.search(prefix_window)
-        if key_match and _is_confirmed_path_field_name(key_match.group(1)):
-            return True
-    if _CD_PREFIX_RE.search(prefix_window):
+def _is_confirmed_command_field_name(name: str | None) -> bool:
+    return bool(name and name.strip().lower() in _CONFIRMED_COMMAND_FIELD_NAMES)
+
+
+def _json_key_before(text: str, pos: int) -> str | None:
+    prefix_window = text[max(0, pos - 128) : pos]
+    match = _JSON_KEY_PREFIX_RE.search(prefix_window)
+    return match.group(1) if match else None
+
+
+def _assignment_key_before(text: str, pos: int) -> str | None:
+    prefix_window = text[max(0, pos - 128) : pos]
+    match = _PATH_ASSIGNMENT_PREFIX_RE.search(prefix_window)
+    return match.group(1) if match else None
+
+
+def _is_canonical_standard_base64(value: str) -> bool:
+    """Return True if value is a canonical standard Base64 spelling by format only.
+
+    A leading slash does not clear ambiguity with standard Base64 (e.g.
+    '/alpha/bravo/charly/xxxx' is 24 chars over [A-Za-z0-9/]). Canonical
+    unpadded tails (len % 4 in {2, 3}) require zero trailing padding bits.
+    """
+    if len(value) < 16 or not _STANDARD_BASE64_ONLY_RE.match(value):
+        return False
+    rem = len(value) % 4
+    if rem == 0:
         return True
-    assign_match = _PATH_ASSIGNMENT_PREFIX_RE.search(prefix_window)
-    if assign_match and _is_confirmed_path_field_name(assign_match.group(1)):
-        return True
+    if rem == 2:
+        return value[-1] in _CANONICAL_MOD2_TAIL_CHARS
+    if rem == 3:
+        return value[-1] in _CANONICAL_MOD3_TAIL_CHARS
     return False
 
 
-def _filesystem_path_segment(
+def _is_cd_command_prefix(
+    text: str,
+    scope_start: int,
+    path_start: int,
+    *,
+    reject_backslashes: bool = False,
+) -> bool:
+    """Return True only when path_start is the direct path argument of an unquoted cd command."""
+    if path_start <= scope_start:
+        return False
+    line_start = text.rfind("\n", scope_start, path_start)
+    scan_start = scope_start if line_start == -1 else line_start + 1
+    if path_start - scan_start > _MAX_CD_SCAN_CHARS:
+        return False
+    if reject_backslashes and "\\" in text[scope_start:path_start]:
+        return False
+    quote: str | None = None
+    quote_pos = -1
+    escaped = False
+    cmd_start = scan_start
+    for idx in range(scan_start, path_start):
+        ch = text[idx]
+        if escaped:
+            escaped = False
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+                quote_pos = -1
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+                quote_pos = -1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            quote_pos = idx
+            continue
+        if ch in (";", "&", "|", "("):
+            cmd_start = idx + 1
+    if escaped:
+        return False
+    if quote is not None:
+        # Allow a quote only when it wraps the path argument itself (e.g. cd "/path"),
+        # never when cd itself sits inside a quoted literal (e.g. echo 'cd /path').
+        if quote_pos != path_start - 1:
+            return False
+        return bool(_CD_COMMAND_ONLY_RE.match(text[cmd_start:quote_pos]))
+    return bool(_CD_COMMAND_ONLY_RE.match(text[cmd_start:path_start]))
+
+
+def _narrow_path_segment(
     text: str,
     left: int,
     right: int,
     start: int,
     end: int,
-    *,
-    context_start: int,
-    is_json_string: bool,
-    field_name: str | None,
 ) -> tuple[int, int] | None:
-    """Bound SECRET_KEY/AUTH_TOKEN expansion to one segment of a structurally confirmed path."""
+    """Bound SECRET_KEY/AUTH_TOKEN expansion to one segment of a confirmed path."""
     if start < left or end > right or "/" in text[start:end]:
-        return None
-    if not _has_confirmed_path_role(
-        text,
-        left,
-        right,
-        context_start=context_start,
-        is_json_string=is_json_string,
-        field_name=field_name,
-    ):
         return None
     value = text[left:right]
     if "/" not in value or "://" in value or "+" in value or "=" in value:
         return None
     if any(ch in "\r\n\t" for ch in value):
         return None
-    # Guard against conflict with canonical unpadded Base64 (e.g. alpha/bravo/charly/delta).
-    if (
-        not _PATH_PREFIX_RE.match(value)
-        and len(value) >= 16
-        and len(value) % 4 == 0
-        and _UNPADDED_BASE64_ONLY_RE.match(value)
-    ):
+    # Give Base64 ambiguity priority over path narrowing, even with a leading '/'.
+    if _is_canonical_standard_base64(value):
         return None
     rel_left = value.rfind("/", 0, start - left)
     seg_left = left if rel_left == -1 else left + rel_left + 1
@@ -220,36 +276,50 @@ class _ValueBoundaries:
         if literal is not None:
             if literal.content_start <= start < end <= literal.content_end:
                 if label in _PATH_BOUNDED_CREDENTIAL_TYPES:
-                    segment = _filesystem_path_segment(
-                        self.text,
-                        literal.content_start,
-                        literal.content_end,
-                        start,
-                        end,
-                        context_start=literal.start,
-                        is_json_string=(self.text[literal.start:literal.content_start] == '"'),
-                        field_name=self.field_name,
-                    )
-                    if segment is not None:
-                        return bounded(*segment)
-                    inner_scalar = self._containing(self.scalars, self.scalar_starts, start, end)
-                    if (
-                        inner_scalar is not None
-                        and literal.content_start <= inner_scalar[0]
-                        and inner_scalar[1] <= literal.content_end
-                    ):
-                        segment = _filesystem_path_segment(
+                    is_json_string = self.text[literal.start:literal.content_start] == '"'
+                    json_key = _json_key_before(self.text, literal.start) if is_json_string else None
+                    whole_literal_confirmed = False
+                    if json_key is not None:
+                        whole_literal_confirmed = _is_confirmed_path_field_name(json_key)
+                    elif self.field_name is None or _is_confirmed_command_field_name(self.field_name):
+                        whole_literal_confirmed = (
+                            _is_cd_command_prefix(self.text, 0, literal.start)
+                            or _is_confirmed_path_field_name(
+                                _assignment_key_before(self.text, literal.start)
+                            )
+                        )
+                    if whole_literal_confirmed:
+                        segment = _narrow_path_segment(
                             self.text,
-                            inner_scalar[0],
-                            inner_scalar[1],
+                            literal.content_start,
+                            literal.content_end,
                             start,
                             end,
-                            context_start=inner_scalar[0],
-                            is_json_string=False,
-                            field_name=None,
                         )
                         if segment is not None:
                             return bounded(*segment)
+                    if json_key is not None and _is_confirmed_command_field_name(json_key):
+                        inner_scalar = self._containing(self.scalars, self.scalar_starts, start, end)
+                        if (
+                            inner_scalar is not None
+                            and literal.content_start <= inner_scalar[0]
+                            and inner_scalar[1] <= literal.content_end
+                            and _is_cd_command_prefix(
+                                self.text,
+                                literal.content_start,
+                                inner_scalar[0],
+                                reject_backslashes=True,
+                            )
+                        ):
+                            segment = _narrow_path_segment(
+                                self.text,
+                                inner_scalar[0],
+                                inner_scalar[1],
+                                start,
+                                end,
+                            )
+                            if segment is not None:
+                                return bounded(*segment)
                 return bounded(literal.content_start, literal.content_end)
             return unknown
         scalar = self._containing(self.scalars, self.scalar_starts, start, end)
@@ -283,18 +353,20 @@ class _ValueBoundaries:
             self.scalar_cache[scalar] = left, right
         left, right = self.scalar_cache[scalar]
         if label in _PATH_BOUNDED_CREDENTIAL_TYPES and left <= start:
-            segment = _filesystem_path_segment(
-                self.text,
-                left,
-                right,
-                start,
-                end,
-                context_start=left,
-                is_json_string=False,
-                field_name=self.field_name,
-            )
-            if segment is not None:
-                return bounded(*segment)
+            scalar_confirmed = False
+            if self.field_name is not None and left == 0 and right == len(self.text):
+                scalar_confirmed = _is_confirmed_path_field_name(self.field_name)
+            elif self.field_name is None or _is_confirmed_command_field_name(self.field_name):
+                if left > scalar[0] and self.text[left - 1] == "=":
+                    scalar_confirmed = _is_confirmed_path_field_name(
+                        self.text[scalar[0] : left - 1]
+                    )
+                elif left == scalar[0]:
+                    scalar_confirmed = _is_cd_command_prefix(self.text, 0, left)
+            if scalar_confirmed:
+                segment = _narrow_path_segment(self.text, left, right, start, end)
+                if segment is not None:
+                    return bounded(*segment)
         return bounded(left, right) if left <= start else bounded(start, right, confirm_left=False)
 
 

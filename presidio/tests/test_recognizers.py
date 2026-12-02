@@ -86,6 +86,14 @@ class TestRuPhone:
             "٢9031234567٢",
             "1890312345672",
             "40702810900000000000",
+            "550e8400-e29b-41d4-8903-1234567abcde",
+            "deadbeef8-9031234567cafe",
+            "8-903-123-45-67deadbeef",
+            "89031234567extabc",
+            "9031234567ext.42abc",
+            "89031234567x1234567",
+            "id89031234567ext.42",
+            "89031234567ext.42٢",
         ],
     )
     def test_no_false_positive_inside_hex_alnum_or_long_digit_runs(self, analyzer, text):
@@ -100,6 +108,19 @@ class TestRuPhone:
             ("tel89031234567", "89031234567"),
             ("TEL9031234567", "9031234567"),
             ("tel+79031234567", "+79031234567"),
+            ("contact8-903-123-45-67", "8-903-123-45-67"),
+            ("contact8.903.123.45.67", "8.903.123.45.67"),
+            ("contact+7-903-123-45-67", "+7-903-123-45-67"),
+            ("contact8-9031234567", "8-9031234567"),
+            ("contact8-903-123-45-67ext.42", "8-903-123-45-67"),
+            ("tel:+79031234567ext.42", "+79031234567"),
+            ("89031234567ext.42", "89031234567"),
+            ("9031234567ext.42", "9031234567"),
+            ("tel:9031234567ext. 42", "9031234567"),
+            ("tel89031234567ext.42", "89031234567"),
+            ("TEL9031234567ext.42", "9031234567"),
+            ("89031234567EXT.1234", "89031234567"),
+            ("9031234567x99", "9031234567"),
             ("+7 (903) 123-45-67ext42", "+7 (903) 123-45-67"),
             ("89031234567ext42", "89031234567"),
             ("9031234567ext5", "9031234567"),
@@ -108,6 +129,9 @@ class TestRuPhone:
             ("user_9031234567", "9031234567"),
             ("phone_89031234567_main", "89031234567"),
             ("hash=78308188747c912a2396cb1 phone=+7 (903) 123-45-67", "+7 (903) 123-45-67"),
+            ("hash=78308188747c912a2396cb1 contact8-903-123-45-67", "8-903-123-45-67"),
+            ("DEADBEEF89031234567CAFE tel:+79031234567ext.42", "+79031234567"),
+            ("DEADBEEF9031234567CAFE 9031234568ext.42", "9031234568"),
             ("8ab84543819444eeb63810e89c00db71 89031234567", "89031234567"),
             ("b6c2ec66c50b80848058283 и 9031234567", "9031234567"),
         ],
@@ -121,6 +145,54 @@ class TestRuPhone:
         assert [
             (r.start, r.end, text[r.start:r.end]) for r in phone_results
         ] == [(exp_start, exp_start + len(expected_span), expected_span)]
+
+    def test_long_alnum_token_bounds_are_not_rescanned_per_candidate(self, monkeypatch):
+        from presidio_analyzer import RecognizerResult
+        from presidio.recognizers.ru_phone import RuPhoneRecognizer
+
+        recognizer = RuPhoneRecognizer()
+        calls = []
+        original_bounds = RuPhoneRecognizer._ascii_alnum_run_bounds
+
+        def counted_bounds(cls, text, index):
+            calls.append(index)
+            return original_bounds(text, index)
+
+        monkeypatch.setattr(
+            RuPhoneRecognizer,
+            "_ascii_alnum_run_bounds",
+            classmethod(counted_bounds),
+        )
+
+        # 1. One 12k-char alnum token with hundreds of embedded country-code and 10-digit candidates.
+        long_token = "a" + ("89031234567a9031234567b" * 530) + "89031234567"
+        assert len(long_token) >= 12000
+        assert recognizer.analyze(long_token, entities=["PHONE_NUMBER"]) == []
+        assert len(calls) == 1
+
+        # 2. Multiple candidates in the same long token that all trigger left-bound lookup reuse the cache.
+        calls.clear()
+        shared_token = "deadbeef" * 1000 + "89031234567"
+        synthetic_candidates = [
+            RecognizerResult(
+                entity_type="PHONE_NUMBER",
+                start=idx,
+                end=idx + 11,
+                score=0.85,
+            )
+            for idx in range(100, 6000, 100)
+        ]
+        monkeypatch.setattr(
+            RuPhoneRecognizer,
+            "_has_valid_right_boundary",
+            classmethod(lambda cls, text, end: True),
+        )
+        monkeypatch.setattr(
+            "presidio_analyzer.PatternRecognizer.analyze",
+            lambda self, **_kwargs: synthetic_candidates,
+        )
+        assert recognizer.analyze(shared_token, entities=["PHONE_NUMBER"]) == []
+        assert len(calls) == 1
 
 
 # === Email ===
