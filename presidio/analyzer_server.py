@@ -1044,7 +1044,7 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                             phase="postprocessing",
                             failure_class="span_postprocessing_failed",
                         )
-                    for (_offsets, _value, chunk, _boundaries, _chunk_spans), item_results in zip(
+                    for (_offsets, value, chunk, _boundaries, _chunk_spans), item_results in zip(
                         scalar_jobs, batch_results
                     ):
                         check()
@@ -1054,6 +1054,7 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                                 failure_class="span_postprocessing_failed",
                             )
                         chunk_len = chunk.end - chunk.start
+                        value_len = len(value)
                         for raw_result in item_results:
                             check()
                             if (
@@ -1062,11 +1063,24 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                                 or not raw_result.entity_type
                                 or type(raw_result.start) is not int
                                 or type(raw_result.end) is not int
-                                or not 0 <= raw_result.start < raw_result.end <= chunk_len
                                 or type(raw_result.score) not in (int, float)
                                 or not math.isfinite(raw_result.score)
                                 or not 0.0 <= raw_result.score <= 1.0
+                                or (
+                                    raw_result.recognition_metadata is not None
+                                    and not isinstance(raw_result.recognition_metadata, dict)
+                                )
                             ):
+                                raise NERProcessingError(
+                                    phase="postprocessing",
+                                    failure_class="span_postprocessing_failed",
+                                )
+                            coords_valid = (
+                                0 <= chunk.start + raw_result.start < chunk.start + raw_result.end <= value_len
+                                if is_boundary_container(raw_result)
+                                else 0 <= raw_result.start < raw_result.end <= chunk_len
+                            )
+                            if not coords_valid:
                                 raise NERProcessingError(
                                     phase="postprocessing",
                                     failure_class="span_postprocessing_failed",

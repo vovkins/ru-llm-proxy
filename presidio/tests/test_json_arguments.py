@@ -775,3 +775,125 @@ def test_oversized_scalar_prepares_windows_once_and_matches_sequential(monkeypat
         "Анна Сидорова",
         "Alice",
     ]
+
+
+def test_analyze_batch_accepts_cross_chunk_boundary_container_negative_offset(monkeypatch):
+    from fastapi.testclient import TestClient
+    from result_merging import (
+        DETECTION_SOURCE_METADATA_KEY,
+        NER_BOUNDARY_CONTAINER_KEY,
+        SOURCE_NER,
+    )
+
+    recognizer, _calls = _make_fake_triton_recognizer(batch_size=4)
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    orig_plan_text_chunks = server.plan_text_chunks
+    monkeypatch.setattr(
+        server,
+        "plan_text_chunks",
+        lambda text: orig_plan_text_chunks(
+            text,
+            max_chunk_characters=80,
+            overlap_characters=16,
+            boundary_search_characters=16,
+        ),
+    )
+
+    long_value = "A" * 12 + "\n" + (" " * 120) + "B" * 12
+    source = json.dumps({"Base64": long_value}, ensure_ascii=False)
+    planned_chunks = server.plan_text_chunks(long_value)
+    assert len(planned_chunks) >= 2 and planned_chunks[-1].start > 0
+
+    def boundary_analyze_batch(items, **kwargs):
+        last_chunk = planned_chunks[-1]
+        assert items[-1].boundary_context.offset == last_chunk.start
+        container = RecognizerResult(
+            entity_type="ORGANIZATION",
+            start=-last_chunk.start,
+            end=len(long_value) - last_chunk.start,
+            score=0.95,
+            recognition_metadata={
+                DETECTION_SOURCE_METADATA_KEY: SOURCE_NER,
+                NER_BOUNDARY_CONTAINER_KEY: True,
+            },
+        )
+        return [[] for _ in range(len(items) - 1)] + [[container]]
+
+    monkeypatch.setattr(recognizer, "analyze_batch", boundary_analyze_batch)
+    client = TestClient(server.app)
+    resp = client.post("/api/v1/analyze", json={"text": source, "input_kind": "json_arguments"})
+    assert resp.status_code == 200
+    encoded_value = json.dumps(long_value, ensure_ascii=False)[1:-1]
+    start = source.index(encoded_value)
+    assert any(
+        e["entity_type"] == "ORGANIZATION"
+        and e["start"] == start
+        and e["end"] == start + len(encoded_value)
+        for e in resp.json()["entities"]
+    )
+
+
+@pytest.mark.parametrize("delta_start,delta_end", [(-1, 0), (0, 1)])
+def test_analyze_batch_rejects_out_of_bounds_boundary_container_with_503(
+    monkeypatch, delta_start, delta_end
+):
+    from fastapi.testclient import TestClient
+    from ner.triton_recognizer import NERProcessingError
+    from result_merging import (
+        DETECTION_SOURCE_METADATA_KEY,
+        NER_BOUNDARY_CONTAINER_KEY,
+        SOURCE_NER,
+    )
+
+    recognizer, _calls = _make_fake_triton_recognizer(batch_size=4)
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    orig_plan_text_chunks = server.plan_text_chunks
+    monkeypatch.setattr(
+        server,
+        "plan_text_chunks",
+        lambda text: orig_plan_text_chunks(
+            text,
+            max_chunk_characters=80,
+            overlap_characters=16,
+            boundary_search_characters=16,
+        ),
+    )
+
+    long_value = "A" * 12 + "\n" + (" " * 120) + "B" * 12
+    source = json.dumps({"Base64": long_value}, ensure_ascii=False)
+    planned_chunks = server.plan_text_chunks(long_value)
+    assert len(planned_chunks) >= 2 and planned_chunks[-1].start > 0
+
+    def invalid_boundary_analyze_batch(items, **kwargs):
+        last_chunk = planned_chunks[-1]
+        assert items[-1].boundary_context.offset == last_chunk.start
+        bad_container = RecognizerResult(
+            entity_type="ORGANIZATION",
+            start=-last_chunk.start + delta_start,
+            end=len(long_value) - last_chunk.start + delta_end,
+            score=0.95,
+            recognition_metadata={
+                DETECTION_SOURCE_METADATA_KEY: SOURCE_NER,
+                NER_BOUNDARY_CONTAINER_KEY: True,
+            },
+        )
+        return [[] for _ in range(len(items) - 1)] + [[bad_container]]
+
+    monkeypatch.setattr(recognizer, "analyze_batch", invalid_boundary_analyze_batch)
+    with pytest.raises(NERProcessingError) as caught:
+        server._analyze_sync(server.AnalyzeRequest(text=source, input_kind="json_arguments"))
+    assert caught.value.phase == "postprocessing"
+    assert caught.value.failure_class == "span_postprocessing_failed"
+
+    client = TestClient(server.app)
+    resp = client.post("/api/v1/analyze", json={"text": source, "input_kind": "json_arguments"})
+    assert resp.status_code == 503
+    assert recognizer.is_ready() is True
