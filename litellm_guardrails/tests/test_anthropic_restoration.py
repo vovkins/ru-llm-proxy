@@ -432,6 +432,7 @@ async def test_messages_terminal_error_uses_stock_http_sse_serializer(failure, t
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 
     g = guard() if failure == 'wrong_delta' else guard({'unusedAlias': 'privateOriginal'})
+    g.guardrail_name = 'ru-post'
     request = {'stream': True, 'metadata': {'pii_request_id': 'local'},
                'litellm_metadata': {'endpoint': 'http://proxy/v1/messages'}}
     provider_error = {'type': 'error', 'error': {'type': 'overloaded_error', 'message': 'Busy'}}
@@ -463,6 +464,12 @@ async def test_messages_terminal_error_uses_stock_http_sse_serializer(failure, t
     assert not any(item['type'] == 'message_stop' for item in decoded)
     if failure == 'provider_error':
         assert decoded[-1] == provider_error
+        card, = request['litellm_metadata']['standard_logging_guardrail_information']
+        assert card['guardrail_action'] == 'upstream_failure'
+        assert card['guardrail_status'] == 'guardrail_failed_to_respond'
+        assert card['ru_guardrail_report']['failure_operation'] == 'upstream_protocol'
+        assert card['ru_guardrail_report']['error_type'] == 'overloaded_error'
+        assert 'Busy' not in json.dumps(card)
     else:
         assert 'event: error\n' in output
         assert decoded[-1]['error']['type'] == 'api_error'

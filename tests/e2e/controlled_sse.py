@@ -22,6 +22,7 @@ class Events:
         self.tool = tool
         self.sequence = 0
         self.created = int(time.time())
+        self.chat_id = "chatcmpl_" + uuid.uuid4().hex
         self.response_id = "resp_" + uuid.uuid4().hex
 
     def event(self, kind, **fields):
@@ -44,7 +45,7 @@ class Events:
         return self.chat(delta)
 
     def chat(self, delta, finish=None):
-        return {"id": "chatcmpl_sse_test", "object": "chat.completion.chunk",
+        return {"id": self.chat_id, "object": "chat.completion.chunk",
                 "created": self.created, "model": "mock-chat",
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
