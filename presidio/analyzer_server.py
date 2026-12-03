@@ -5,12 +5,13 @@ import hashlib
 import importlib.metadata
 import json
 import logging
+import math
 import os
 import threading
 import time
 import uuid
 from bisect import bisect_left
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -48,9 +49,14 @@ from ner import (
     NERInferenceTelemetry,
     NERProcessingError,
 )
+from ner.triton_recognizer import NERBatchItem
 from ner.work_budget import (
     BUDGET_HEADER, CURRENT_BUDGET, check_work, parse_budget, remaining_seconds, work_scope,
 )
+
+ANALYZER_JSON_SCALAR_CHUNK_MAX_ITEMS = 128
+ANALYZER_JSON_SCALAR_CHUNK_MAX_CHARS = 32_768
+
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -988,30 +994,162 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
             protected = None
             if recheck_enabled:
                 protected = sorted((r.start, r.end) for r in results)
-            for scalar in argument_view.scalars:
-                check()
-                offsets = scalar.compact_offsets
-                value = scalar.decoded
-                if value is None and scalar.is_number:
-                    value = request.text[offsets[0]:offsets[-1]]
-                if not value or not value.strip():
-                    continue
-                boundaries = BoundaryValues(value, confirmed_value=True)
-                for chunk in plan_text_chunks(value):
-                    chunk_spans = () if protected is None else tuple(
-                        (bisect_left(offsets, left) - chunk.start,
-                         bisect_left(offsets, right) - chunk.start)
-                        for left, right in protected
-                        if offsets[chunk.start] <= left < right <= offsets[chunk.end]
-                    )
-                    for result in analyze_ner_chunk(
-                        value[chunk.start:chunk.end], chunk, len(value), boundaries, chunk_spans,
-                    ):
-                        if not 0 <= result.start < result.end <= len(value):
-                            raise NERProcessingError(phase="postprocessing", failure_class="span_postprocessing_failed")
-                        result.start, result.end = offsets[result.start], offsets[result.end]
-                        results.append(result)
+            use_batch = (
+                hasattr(ner_recognizer, "analyze_batch")
+                and "analyze" not in getattr(ner_recognizer, "__dict__", {})
+            )
+            pass_window_cache = (
+                use_batch
+                and isinstance(ner_recognizer, TritonNERRecognizer)
+                and "analyze_batch" not in getattr(ner_recognizer, "__dict__", {})
+            )
+            batch_window_cache: dict[tuple[int, ...], tuple[tuple[str, float], ...]] = {}
+            scalar_jobs = []
+            scalar_chunk_chars = 0
 
+            def flush_scalar_jobs() -> None:
+                nonlocal scalar_chunk_chars
+                if not scalar_jobs:
+                    return
+                check()
+                if use_batch:
+                    batch_items = [
+                        NERBatchItem(
+                            text=value[chunk.start:chunk.end],
+                            protected_spans=chunk_spans if recheck_enabled else None,
+                            boundary_context=BoundaryContext(
+                                boundaries,
+                                chunk.start,
+                                person_window,
+                                requested_entities=requested_entities,
+                            ),
+                        )
+                        for _offsets, value, chunk, boundaries, chunk_spans in scalar_jobs
+                    ]
+                    batch_kwargs = dict(
+                        score_threshold=request.score_threshold,
+                        entities=ner_entities,
+                        telemetry_callback=capture_ner_telemetry,
+                        cancellation_event=cancellation_event,
+                    )
+                    if pass_window_cache:
+                        batch_kwargs["window_cache"] = batch_window_cache
+                    batch_results = ner_recognizer.analyze_batch(batch_items, **batch_kwargs)
+                    check()
+                    if (
+                        not isinstance(batch_results, (list, tuple))
+                        or len(batch_results) != len(batch_items)
+                    ):
+                        raise NERProcessingError(
+                            phase="postprocessing",
+                            failure_class="span_postprocessing_failed",
+                        )
+                    for (_offsets, value, chunk, _boundaries, _chunk_spans), item_results in zip(
+                        scalar_jobs, batch_results
+                    ):
+                        check()
+                        if not isinstance(item_results, (list, tuple)):
+                            raise NERProcessingError(
+                                phase="postprocessing",
+                                failure_class="span_postprocessing_failed",
+                            )
+                        chunk_len = chunk.end - chunk.start
+                        value_len = len(value)
+                        for raw_result in item_results:
+                            check()
+                            if (
+                                not isinstance(raw_result, RecognizerResult)
+                                or not isinstance(raw_result.entity_type, str)
+                                or not raw_result.entity_type
+                                or type(raw_result.start) is not int
+                                or type(raw_result.end) is not int
+                                or type(raw_result.score) not in (int, float)
+                                or not math.isfinite(raw_result.score)
+                                or not 0.0 <= raw_result.score <= 1.0
+                                or (
+                                    raw_result.recognition_metadata is not None
+                                    and not isinstance(raw_result.recognition_metadata, dict)
+                                )
+                            ):
+                                raise NERProcessingError(
+                                    phase="postprocessing",
+                                    failure_class="span_postprocessing_failed",
+                                )
+                            coords_valid = (
+                                0 <= chunk.start + raw_result.start < chunk.start + raw_result.end <= value_len
+                                if is_boundary_container(raw_result)
+                                else 0 <= raw_result.start < raw_result.end <= chunk_len
+                            )
+                            if not coords_valid:
+                                raise NERProcessingError(
+                                    phase="postprocessing",
+                                    failure_class="span_postprocessing_failed",
+                                )
+                    for (offsets, value, chunk, _boundaries, _chunk_spans), ner_results in zip(
+                        scalar_jobs, batch_results
+                    ):
+                        check()
+                        for raw_result in ner_results:
+                            check()
+                            if not _is_complete_chunk_result(raw_result, chunk, len(value)):
+                                continue
+                            result = _shift_recognizer_result(raw_result, chunk.start)
+                            if not 0 <= result.start < result.end <= len(value):
+                                raise NERProcessingError(
+                                    phase="postprocessing",
+                                    failure_class="span_postprocessing_failed",
+                                )
+                            result.start, result.end = offsets[result.start], offsets[result.end]
+                            results.append(result)
+                else:
+                    for offsets, value, chunk, boundaries, chunk_spans in scalar_jobs:
+                        check()
+                        for result in analyze_ner_chunk(
+                            value[chunk.start:chunk.end], chunk, len(value), boundaries, chunk_spans,
+                        ):
+                            check()
+                            if not 0 <= result.start < result.end <= len(value):
+                                raise NERProcessingError(
+                                    phase="postprocessing",
+                                    failure_class="span_postprocessing_failed",
+                                )
+                            result.start, result.end = offsets[result.start], offsets[result.end]
+                            results.append(result)
+                scalar_jobs.clear()
+                scalar_chunk_chars = 0
+
+            try:
+                for scalar in argument_view.scalars:
+                    check()
+                    offsets = scalar.compact_offsets
+                    value = scalar.decoded
+                    if value is None and scalar.is_number:
+                        value = request.text[offsets[0]:offsets[-1]]
+                    if not value or not value.strip():
+                        continue
+                    boundaries = BoundaryValues(value, confirmed_value=True)
+                    for chunk in plan_text_chunks(value):
+                        check()
+                        chunk_spans = () if protected is None else tuple(
+                            (bisect_left(offsets, left) - chunk.start,
+                             bisect_left(offsets, right) - chunk.start)
+                            for left, right in protected
+                            if offsets[chunk.start] <= left < right <= offsets[chunk.end]
+                        )
+                        chunk_len = chunk.end - chunk.start
+                        if scalar_jobs and (
+                            len(scalar_jobs) >= ANALYZER_JSON_SCALAR_CHUNK_MAX_ITEMS
+                            or scalar_chunk_chars + chunk_len > ANALYZER_JSON_SCALAR_CHUNK_MAX_CHARS
+                        ):
+                            flush_scalar_jobs()
+                        scalar_jobs.append((offsets, value, chunk, boundaries, chunk_spans))
+                        scalar_chunk_chars += chunk_len
+                flush_scalar_jobs()
+            finally:
+                scalar_jobs.clear()
+                batch_window_cache.clear()
+
+        check()
         # Record one aggregate NER event even when large input used many chunks.
         ner_telemetry = _aggregate_ner_telemetry(ner_telemetries)
         if ner_telemetry is not None:
