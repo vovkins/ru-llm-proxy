@@ -300,7 +300,7 @@ async def test_real_litellm_adapter_and_proxy_callback_chain(monkeypatch, stream
     from litellm.caching.caching import DualCache
     from litellm.proxy.utils import ProxyLogging
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.llms.anthropic.experimental_pass_through.adapters.transformation import AnthropicAdapter
+    from litellm.llms.anthropic.messages.adapters.transformation import AnthropicAdapter
     # The callback dispatcher imports the proxy's configured router. No DB,
     # provider or model router is needed for this real dispatcher/adapter test.
     proxy_server = ModuleType('litellm.proxy.proxy_server')
@@ -450,6 +450,7 @@ async def test_messages_terminal_error_uses_stock_http_sse_serializer(failure, t
     proxy_logger = SimpleNamespace(
         async_post_call_streaming_iterator_hook=g.async_post_call_streaming_iterator_hook,
         async_post_call_streaming_hook=AsyncMock(side_effect=lambda **kw: kw['response']),
+        arelease_max_parallel_requests=AsyncMock(),
     )
     generator = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
         response=chunks(frames), user_api_key_dict=AUTH, request_data=request,
