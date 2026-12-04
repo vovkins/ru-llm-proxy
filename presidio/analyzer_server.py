@@ -904,7 +904,9 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                 dict.fromkeys([*request.entities, "PERSON", "ORGANIZATION"])
             )
 
-        def analyze_ner_chunk(chunk_text, chunk, source_length, boundaries, protected):
+        def analyze_ner_chunk(
+            chunk_text, chunk, source_length, boundaries, protected, *, field_name=None,
+        ):
             check()
             ner_kwargs = dict(
                 score_threshold=request.score_threshold,
@@ -912,7 +914,9 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                 telemetry_callback=capture_ner_telemetry,
                 cancellation_event=cancellation_event,
                 boundary_context=BoundaryContext(
-                    boundaries, chunk.start, person_window, requested_entities=requested_entities,
+                    boundaries, chunk.start, person_window,
+                    requested_entities=requested_entities,
+                    field_name=field_name,
                 ),
             )
             if recheck_enabled:
@@ -1022,9 +1026,10 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                                 chunk.start,
                                 person_window,
                                 requested_entities=requested_entities,
+                                field_name=scalar_field_name,
                             ),
                         )
-                        for _offsets, value, chunk, boundaries, chunk_spans in scalar_jobs
+                        for _offsets, value, chunk, boundaries, chunk_spans, scalar_field_name in scalar_jobs
                     ]
                     batch_kwargs = dict(
                         score_threshold=request.score_threshold,
@@ -1044,7 +1049,7 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                             phase="postprocessing",
                             failure_class="span_postprocessing_failed",
                         )
-                    for (_offsets, value, chunk, _boundaries, _chunk_spans), item_results in zip(
+                    for (_offsets, value, chunk, _boundaries, _chunk_spans, _field_name), item_results in zip(
                         scalar_jobs, batch_results
                     ):
                         check()
@@ -1085,7 +1090,7 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                                     phase="postprocessing",
                                     failure_class="span_postprocessing_failed",
                                 )
-                    for (offsets, value, chunk, _boundaries, _chunk_spans), ner_results in zip(
+                    for (offsets, value, chunk, _boundaries, _chunk_spans, _field_name), ner_results in zip(
                         scalar_jobs, batch_results
                     ):
                         check()
@@ -1102,10 +1107,11 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                             result.start, result.end = offsets[result.start], offsets[result.end]
                             results.append(result)
                 else:
-                    for offsets, value, chunk, boundaries, chunk_spans in scalar_jobs:
+                    for offsets, value, chunk, boundaries, chunk_spans, scalar_field_name in scalar_jobs:
                         check()
                         for result in analyze_ner_chunk(
                             value[chunk.start:chunk.end], chunk, len(value), boundaries, chunk_spans,
+                            field_name=scalar_field_name,
                         ):
                             check()
                             if not 0 <= result.start < result.end <= len(value):
@@ -1128,6 +1134,7 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                     if not value or not value.strip():
                         continue
                     boundaries = BoundaryValues(value, confirmed_value=True)
+                    scalar_field_name = scalar.key if not scalar.is_key else None
                     for chunk in plan_text_chunks(value):
                         check()
                         chunk_spans = () if protected is None else tuple(
@@ -1142,7 +1149,9 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
                             or scalar_chunk_chars + chunk_len > ANALYZER_JSON_SCALAR_CHUNK_MAX_CHARS
                         ):
                             flush_scalar_jobs()
-                        scalar_jobs.append((offsets, value, chunk, boundaries, chunk_spans))
+                        scalar_jobs.append(
+                            (offsets, value, chunk, boundaries, chunk_spans, scalar_field_name)
+                        )
                         scalar_chunk_chars += chunk_len
                 flush_scalar_jobs()
             finally:

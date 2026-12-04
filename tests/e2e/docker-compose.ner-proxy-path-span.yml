@@ -1,0 +1,29 @@
+services:
+  ner-triton:
+    image: ${ANALYZER_IMAGE:-ru-llm-proxy-ner-tests:analyzer}
+    pull_policy: never
+    entrypoint: ["python", "/workspace/tests/e2e/mock_triton_path_span.py"]
+    command: []
+    volumes:
+      - ../..:/workspace:ro
+    environment:
+      PYTHONPATH: "/app:/workspace:/workspace/presidio"
+      PATH_SPAN_FIXTURE: "/workspace/tests/fixtures/path-span-roundtrip.json"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v2/models/tiny2/versions/1/ready', timeout=2).read()"
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  mock-upstream:
+    environment:
+      - PORT=8080
+      - FINAL_PAYLOAD_LEAK_CHECK_CANARIES=${NER_PROXY_CANARIES}
+      - MOCK_ECHO_CHAT_CONTENT=true
+      - MOCK_ECHO_RESPONSES_CONTENT=true
+      - MOCK_DKB_CORPUS=false
+      - MOCK_CAPTURE_PROVIDER_TEXTS=true

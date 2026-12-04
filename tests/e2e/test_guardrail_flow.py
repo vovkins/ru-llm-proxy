@@ -23,6 +23,7 @@ DKB_CORPUS = Path(__file__).resolve().parents[1] / "fixtures/dkb"
 DKB_CASES = json.loads((DKB_CORPUS / "manifest.json").read_text())
 NER_VALUE_CASES = json.loads((Path(__file__).resolve().parents[1] / "fixtures/ner-value-repair.json").read_text())
 NER_BOUNDARY_CASES = json.loads((Path(__file__).resolve().parents[1] / "fixtures/ner-boundary-values.json").read_text())
+PATH_SPAN_CASES = json.loads((Path(__file__).resolve().parents[1] / "fixtures/path-span-roundtrip.json").read_text())
 
 
 @pytest_asyncio.fixture
@@ -182,6 +183,382 @@ async def test_boundary_container_is_blocked_before_provider(api, stream, case):
     assert payload["code"] == "pii_blocked"
     assert set(payload["details"]["entities"]) == {kind for _, kind in case["expected"]}
     assert all(value not in json.dumps(payload, ensure_ascii=False) for value, _ in case["expected"])
+    assert {key: data[key] for key in original} == original
+    guardrail._redis.setex.assert_not_called()
+
+
+def _path_case_expected_entities(case):
+    """Return shared fixture spans (verified against real Analyzer in recognizer-api and ner-proxy)."""
+    expected_masked = case["expected_text"]
+    label = case["label"]
+
+    async def analyzer(text: str):
+        if expected_masked not in text:
+            return []
+        return [_entity(text, expected_masked, label)]
+
+    return analyzer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("output_kind", ["text", "arguments"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("case", PATH_SPAN_CASES, ids=lambda c: c["id"])
+async def test_path_span_mask_roundtrip_with_provider(
+    api, output_kind, stream, case, llm_logging_lifecycle
+):
+    source = case["source"]
+    expected_masked = case["expected_text"]
+    label = case["label"]
+    guardrail = RuPIIGuardrail()
+    store = {}
+    redis = AsyncMock()
+
+    async def setex(key, ttl, value):
+        store[key] = value
+
+    async def delete(key):
+        store.pop(key, None)
+
+    redis.setex.side_effect = setex
+    redis.get.side_effect = store.get
+    redis.delete.side_effect = delete
+    guardrail._redis = redis
+
+    data = (
+        {"messages": [{"role": "user", "content": source}]}
+        if api == "chat"
+        else {"input": source}
+    )
+    data["stream"] = stream
+
+    with patch.object(
+        guardrail,
+        "_analyze_text",
+        side_effect=_path_case_expected_entities(case),
+    ):
+        masked = await guardrail.async_pre_call_hook(MagicMock(), MagicMock(), data)
+
+    mapping_id = masked["metadata"]["pii_request_id"]
+    mapping = json.loads(store[f"pii_mapping:{mapping_id}"])
+    placeholder = f"<{label}_1>"
+    stored_values = mapping["values"] if mapping.get("version") == 3 else mapping
+    assert stored_values == {placeholder: expected_masked}
+
+    upstream_text = (
+        masked["messages"][0]["content"] if api == "chat" else masked["input"]
+    )
+    upstream_output = upstream_text
+    pieces = [upstream_output[i : i + 5] for i in range(0, len(upstream_output), 5)]
+    events = []
+    if api == "chat":
+        for index, piece in enumerate(pieces):
+            delta = (
+                {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "type": "function",
+                            "function": {"arguments": piece},
+                        }
+                    ]
+                }
+                if output_kind == "arguments"
+                else {"content": piece}
+            )
+            if output_kind == "arguments" and index == 0:
+                delta["tool_calls"][0].update(id="call-path")
+                delta["tool_calls"][0]["function"]["name"] = "run_tool"
+            events.append(
+                {
+                    "id": "chat-path",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "gpt-4o-mini",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                }
+            )
+        events.append(
+            {
+                "id": "chat-path",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": (
+                            "tool_calls" if output_kind == "arguments" else "stop"
+                        ),
+                    }
+                ],
+            }
+        )
+    else:
+        kind = (
+            "response.function_call_arguments"
+            if output_kind == "arguments"
+            else "response.output_text"
+        )
+        for index, piece in enumerate(pieces):
+            event = {
+                "type": kind + ".delta",
+                "item_id": "item-path",
+                "output_index": 0,
+                "sequence_number": index,
+                "delta": piece,
+            }
+            if output_kind != "arguments":
+                event.update(content_index=0, logprobs=[])
+            events.append(event)
+        done = {
+            "type": kind + ".done",
+            "item_id": "item-path",
+            "output_index": 0,
+            "sequence_number": len(events),
+        }
+        if output_kind == "arguments":
+            done.update(arguments=upstream_output, name="run_tool")
+            item = {
+                "type": "function_call",
+                "id": "item-path",
+                "call_id": "call-path",
+                "name": "run_tool",
+                "arguments": upstream_output,
+                "status": "completed",
+            }
+        else:
+            done.update(text=upstream_output, content_index=0, logprobs=[])
+            item = {
+                "type": "message",
+                "id": "item-path",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    {"type": "output_text", "text": upstream_output, "annotations": []}
+                ],
+            }
+        events.append(done)
+        events.append(
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "sequence_number": len(events),
+                "item": item,
+            }
+        )
+        events.append(
+            {
+                "type": "response.completed",
+                "sequence_number": len(events),
+                "response": {
+                    "id": "resp-path",
+                    "object": "response",
+                    "created_at": 1,
+                    "model": "gpt-4o-mini",
+                    "status": "completed",
+                    "output": [item],
+                    "parallel_tool_calls": True,
+                    "tool_choice": "auto",
+                    "tools": [],
+                },
+            }
+        )
+
+    wire = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+    if api == "chat":
+        wire += "data: [DONE]\n\n"
+    transport_stream = _WireStream(wire.encode())
+    provider_requests = []
+
+    def provider(request):
+        body = json.loads(request.content)
+        provider_requests.append(body)
+        sent = body["messages"][0]["content"] if api == "chat" else body["input"]
+        wire_serialized = json.dumps(body, ensure_ascii=False)
+        # Actual outgoing provider payload must never contain the masked secret value.
+        assert expected_masked not in sent
+        assert expected_masked not in wire_serialized
+        assert case["fragment"] not in wire_serialized
+        assert placeholder in sent
+        assert sent == source.replace(expected_masked, placeholder, 1)
+        if case["narrowed"]:
+            for safe_segment in case["safe_segments_preserved"]:
+                assert safe_segment in sent
+        if not stream:
+            if api == "chat":
+                message = {"role": "assistant", "content": upstream_output}
+                if output_kind == "arguments":
+                    message.update(
+                        content=None,
+                        tool_calls=[
+                            {
+                                "id": "call-path",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_tool",
+                                    "arguments": upstream_output,
+                                },
+                            }
+                        ],
+                    )
+                document = {
+                    "id": "chat-path",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": message,
+                            "finish_reason": (
+                                "tool_calls" if output_kind == "arguments" else "stop"
+                            ),
+                        }
+                    ],
+                }
+            else:
+                document = events[-1]["response"]
+            return httpx.Response(200, json=document)
+        return httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"}, stream=transport_stream
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(provider)
+    ) as http_client:
+        if api == "chat":
+            client = AsyncOpenAI(
+                api_key="synthetic-test-key",
+                base_url="http://mock.invalid/v1",
+                http_client=http_client,
+            )
+            response = await litellm.acompletion(
+                model="openai/gpt-4o-mini",
+                messages=masked["messages"],
+                stream=stream,
+                client=client,
+            )
+        else:
+            client = AsyncHTTPHandler()
+            await client.client.aclose()
+            client.client = http_client
+            response = await litellm.aresponses(
+                model="openai/gpt-4o-mini",
+                input=masked["input"],
+                stream=stream,
+                api_key="synthetic-test-key",
+                api_base="http://mock.invalid/v1",
+                client=client,
+            )
+        if stream:
+            restored = [
+                event
+                async for event in guardrail.async_post_call_streaming_iterator_hook(
+                    MagicMock(), response, masked
+                )
+            ]
+        else:
+            await guardrail.async_post_call_success_hook(masked, MagicMock(), response)
+            restored = [response]
+
+    assert len(provider_requests) == 1
+    assert not store
+    redis.delete.assert_awaited_once_with(f"pii_mapping:{mapping_id}")
+    if api == "chat":
+        if output_kind == "arguments":
+            output = "".join(
+                call.function.arguments or ""
+                for event in restored
+                for choice in event.choices
+                for call in (choice.delta if stream else choice.message).tool_calls or []
+            )
+            assert json.loads(output) == json.loads(source)
+        else:
+            output = "".join(
+                (choice.delta if stream else choice.message).content or ""
+                for event in restored
+                for choice in event.choices
+            )
+            assert output == source
+    else:
+        documents = [event.model_dump() for event in restored]
+        final_response = documents[-1]["response"] if stream else documents[0]
+        final_item = final_response["output"][0]
+        output = (
+            "".join(event.get("delta", "") for event in documents)
+            if stream
+            else (
+                final_item["arguments"]
+                if output_kind == "arguments"
+                else final_item["content"][0]["text"]
+            )
+        )
+        if output_kind == "arguments":
+            assert json.loads(output) == json.loads(source)
+            assert json.loads(final_item["arguments"]) == json.loads(source)
+        else:
+            assert output == source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("case", PATH_SPAN_CASES, ids=lambda c: c["id"])
+async def test_path_span_block_rejects_before_provider(
+    api, stream, case, llm_logging_lifecycle
+):
+    source = case["source"]
+    expected_masked = case["expected_text"]
+    label = case["label"]
+    guardrail = RuPIIGuardrail(pii_mode="block")
+    guardrail._redis = AsyncMock()
+    data = (
+        {"messages": [{"role": "user", "content": source}]}
+        if api == "chat"
+        else {"input": source}
+    )
+    data["stream"] = stream
+    original = deepcopy(data)
+    provider_requests = []
+
+    def provider(request):
+        provider_requests.append(json.loads(request.content))
+        return httpx.Response(500, json={"error": "provider must not be called in BLOCK mode"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(provider)
+    ) as http_client:
+        with patch.object(
+            guardrail,
+            "_analyze_text",
+            side_effect=_path_case_expected_entities(case),
+        ):
+            with pytest.raises(litellm.UnprocessableEntityError) as exc_info:
+                masked = await guardrail.async_pre_call_hook(MagicMock(), MagicMock(), data)
+                # Guard: if pre_call_hook ever fails to raise, this call hits provider and fails the test.
+                client = AsyncOpenAI(
+                    api_key="synthetic-test-key",
+                    base_url="http://mock.invalid/v1",
+                    http_client=http_client,
+                )
+                await litellm.acompletion(
+                    model="openai/gpt-4o-mini",
+                    messages=masked.get("messages", [{"role": "user", "content": masked.get("input", "")}]),
+                    stream=False,
+                    client=client,
+                )
+
+    assert len(provider_requests) == 0
+    assert exc_info.value.response.status_code == 422
+    payload = exc_info.value.response.json()["error"]
+    assert payload["code"] == "pii_blocked"
+    assert label in payload["details"]["entities"]
+    serialized_error = json.dumps(payload, ensure_ascii=False)
+    assert expected_masked not in serialized_error
+    assert case["fragment"] not in serialized_error
     assert {key: data[key] for key in original} == original
     guardrail._redis.setex.assert_not_called()
 

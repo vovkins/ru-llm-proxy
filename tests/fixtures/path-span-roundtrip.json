@@ -1,0 +1,122 @@
+[
+  {
+    "id": "confirmed-workdir",
+    "source": "{\"workdir\":\"/Users/dev/.local/share/jobs/cases/61967/87180033dc8e40ce866830b6271c144a\"}",
+    "fragment": "40ce866830b6271c144a",
+    "label": "SECRET_KEY",
+    "expected_text": "87180033dc8e40ce866830b6271c144a",
+    "expected_json_arguments": "87180033dc8e40ce866830b6271c144a",
+    "narrowed": true,
+    "safe_segments_preserved": [
+      "/Users/dev/.local/share/jobs/cases/61967/"
+    ]
+  },
+  {
+    "id": "confirmed-cd-command",
+    "source": "{\"command\":\"cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B || exit\"}",
+    "fragment": "d837eade307c6c5fb11",
+    "label": "AUTH_TOKEN",
+    "expected_text": "__P4P_23625d837eade307c6c5fb11_1__-B",
+    "expected_json_arguments": "__P4P_23625d837eade307c6c5fb11_1__-B",
+    "narrowed": true,
+    "safe_segments_preserved": [
+      "cd /Users/dev/projects/",
+      " || exit"
+    ]
+  },
+  {
+    "id": "ambiguous-leading-slash-base64-workdir",
+    "source": "{\"workdir\":\"/alpha/bravo/charly/xxxx\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "/alpha/bravo/charly/xxxx",
+    "expected_json_arguments": "/alpha/bravo/charly/xxxx",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "ambiguous-unpadded-base64-neutral",
+    "source": "{\"value\":\"alpha/bravo/charly/delta\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "alpha/bravo/charly/delta",
+    "expected_json_arguments": "alpha/bravo/charly/delta",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "secret-token-field-with-cd",
+    "source": "{\"token\":\"cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B || exit\"}",
+    "fragment": "d837eade307c6c5fb11",
+    "label": "AUTH_TOKEN",
+    "expected_text": "cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B || exit",
+    "expected_json_arguments": "/Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "quoted-cd-in-command",
+    "source": "{\"command\":\"echo 'cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B'\"}",
+    "fragment": "d837eade307c6c5fb11",
+    "label": "AUTH_TOKEN",
+    "expected_text": "echo 'cd /Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B'",
+    "expected_json_arguments": "/Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "multiline-quoted-cd-in-command",
+    "source": "{\"command\":\"echo 'заметка\\ncd /tmp/example/bravo/file.txt'\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "echo 'заметка\\ncd /tmp/example/bravo/file.txt'",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "comment-semicolon-cd-in-command",
+    "source": "{\"command\":\"# заметка; cd /tmp/example/bravo/file.txt\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "# заметка; cd /tmp/example/bravo/file.txt",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "heredoc-cd-in-command",
+    "source": "{\"command\":\"cat <<EOF\\ncd /tmp/example/bravo/file.txt\\nEOF\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "cat <<EOF\\ncd /tmp/example/bravo/file.txt\\nEOF",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "short-ambiguous-base64-workdir",
+    "source": "{\"workdir\":\"/ab/bravo/gA\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "/ab/bravo/gA",
+    "expected_json_arguments": "/ab/bravo/gA",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "escaped-slash-workdir",
+    "source": "{\"workdir\":\"\\/tmp\\/example\\/bravo\\/file.txt\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "\\/tmp\\/example\\/bravo\\/file.txt",
+    "expected_json_arguments": "bravo",
+    "narrowed": false,
+    "safe_segments_preserved": [],
+    "narrowed_json_arguments": true,
+    "safe_segments_preserved_json_arguments": [
+      "/tmp/example/",
+      "/file.txt"
+    ]
+  }
+]
