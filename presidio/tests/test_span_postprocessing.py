@@ -1238,3 +1238,108 @@ def test_analyzer_escaped_slash_never_corrupts_separator_and_restores_exactly(mo
     assert json.loads(masked_args) == {"workdir": "/tmp/example/<AUTH_TOKEN_1>/file.txt"}
     assert masked_args.replace("<AUTH_TOKEN_1>", source[a_start:a_end]) == source
     assert json.loads(masked_args.replace("<AUTH_TOKEN_1>", source[a_start:a_end])) == json.loads(source)
+
+
+@pytest.mark.parametrize(
+    "prefix_opener,closing_suffix",
+    [
+        ("echo 'заметка\n", "'"),
+        ('echo "заметка\n', '"'),
+        ("cat <<EOF\n", "\nEOF"),
+    ],
+)
+@pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
+def test_analyzer_cd_heuristic_disabled_when_chunk_starts_on_artificial_boundary(
+    monkeypatch, prefix_opener, closing_suffix, input_kind
+):
+    """When an opening quote/heredoc lives in an earlier chunk, cd in the next chunk must not narrow."""
+    from presidio import analyzer_server as server
+
+    full_path = "/tmp/example/bravo/file.txt"
+    assert len(full_path) == 27
+    script = prefix_opener + ("обычный текст " * 20) + "\ncd " + full_path + closing_suffix
+    source = (
+        json.dumps({"command": script}, ensure_ascii=False)
+        if input_kind == "json_arguments"
+        else script
+    )
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    orig_plan = server.plan_text_chunks
+    monkeypatch.setattr(
+        server,
+        "plan_text_chunks",
+        lambda text: orig_plan(
+            text, max_chunk_characters=160, overlap_characters=32, boundary_search_characters=24
+        ),
+    )
+    planned = server.plan_text_chunks(script)
+    assert len(planned) >= 2 and planned[-1].start > len(prefix_opener)
+
+    batched = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source, language="ru", score_threshold=0.35, input_kind=input_kind
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], source[ent["start"]:ent["end"]])
+        for ent in batched.entities
+        if ent["entity_type"] == "AUTH_TOKEN"
+    ]
+    exp_start = source.index(full_path)
+    assert matched == [(exp_start, exp_start + len(full_path), "AUTH_TOKEN", full_path)]
+
+    if input_kind == "json_arguments":
+        orig_analyze = recognizer.analyze
+        monkeypatch.setattr(recognizer, "analyze", lambda text, **kw: orig_analyze(text, **kw))
+        sequential = server._analyze_sync(
+            server.AnalyzeRequest(
+                text=source, language="ru", score_threshold=0.35, input_kind="json_arguments"
+            )
+        )
+        assert [(e["start"], e["end"], e["entity_type"]) for e in sequential.entities] == [
+            (e["start"], e["end"], e["entity_type"]) for e in batched.entities
+        ]
+
+
+def test_analyzer_multichunk_token_field_preserves_field_name_and_never_narrows_cd(monkeypatch):
+    """Splitting a long 'token' scalar across chunks must not erase field_name to None in chunk 1."""
+    from presidio import analyzer_server as server
+
+    full_path = "/tmp/example/bravo/file.txt"
+    long_token = f"cd {full_path} " + ("x" * 240)
+    source = json.dumps({"token": long_token}, ensure_ascii=False)
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    orig_plan = server.plan_text_chunks
+    monkeypatch.setattr(
+        server,
+        "plan_text_chunks",
+        lambda text: orig_plan(
+            text, max_chunk_characters=160, overlap_characters=32, boundary_search_characters=24
+        ),
+    )
+    assert len(server.plan_text_chunks(long_token)) >= 2
+
+    response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source, language="ru", score_threshold=0.35, input_kind="json_arguments"
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], source[ent["start"]:ent["end"]])
+        for ent in response.entities
+        if ent["entity_type"] == "AUTH_TOKEN"
+    ]
+    exp_start = source.index(full_path)
+    assert matched == [(exp_start, exp_start + len(full_path), "AUTH_TOKEN", full_path)]

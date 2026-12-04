@@ -242,9 +242,17 @@ def _uri_values(text):
 
 
 class _ValueBoundaries:
-    def __init__(self, text, *, contracts, field_name: str | None = None):
+    def __init__(
+        self,
+        text,
+        *,
+        contracts,
+        field_name: str | None = None,
+        document_edges: tuple[bool, bool] = (True, True),
+    ):
         self.text = text
         self.field_name = field_name
+        self.document_edges = document_edges
         self.strings = StringSpans(text)
         self.scalars = [match.span() for match in _SCALAR.finditer(text)]
         self.scalar_starts = [start for start, _ in self.scalars]
@@ -298,7 +306,10 @@ class _ValueBoundaries:
                         whole_literal_confirmed = _is_confirmed_path_field_name(json_key)
                     elif self.field_name is None or _is_confirmed_command_field_name(self.field_name):
                         whole_literal_confirmed = (
-                            _is_cd_command_prefix(self.text, 0, literal.start)
+                            (
+                                self.document_edges[0]
+                                and _is_cd_command_prefix(self.text, 0, literal.start)
+                            )
                             or _is_confirmed_path_field_name(
                                 _assignment_key_before(self.text, literal.start)
                             )
@@ -313,7 +324,11 @@ class _ValueBoundaries:
                         )
                         if segment is not None:
                             return bounded(*segment)
-                    if json_key is not None and _is_confirmed_command_field_name(json_key):
+                    if (
+                        self.document_edges[0]
+                        and json_key is not None
+                        and _is_confirmed_command_field_name(json_key)
+                    ):
                         inner_scalar = self._containing(self.scalars, self.scalar_starts, start, end)
                         if (
                             inner_scalar is not None
@@ -369,14 +384,19 @@ class _ValueBoundaries:
         left, right = self.scalar_cache[scalar]
         if label in _PATH_BOUNDED_CREDENTIAL_TYPES and left <= start:
             scalar_confirmed = False
-            if self.field_name is not None and left == 0 and right == len(self.text):
+            if (
+                self.field_name is not None
+                and all(self.document_edges)
+                and left == 0
+                and right == len(self.text)
+            ):
                 scalar_confirmed = _is_confirmed_path_field_name(self.field_name)
             elif self.field_name is None or _is_confirmed_command_field_name(self.field_name):
                 if left > scalar[0] and self.text[left - 1] == "=":
                     scalar_confirmed = _is_confirmed_path_field_name(
                         self.text[scalar[0] : left - 1]
                     )
-                elif left == scalar[0]:
+                elif left == scalar[0] and self.document_edges[0]:
                     scalar_confirmed = _is_cd_command_prefix(self.text, 0, left)
             if scalar_confirmed:
                 segment = _narrow_path_segment(self.text, left, right, start, end)
@@ -386,17 +406,29 @@ class _ValueBoundaries:
 
 
 def expand_value_spans(
-    text: str, spans: list[Span], mode: str, *, field_name: str | None = None,
+    text: str,
+    spans: list[Span],
+    mode: str,
+    *,
+    field_name: str | None = None,
+    document_edges: tuple[bool, bool] = (True, True),
 ) -> list[Span]:
     """Preserve input order and duplicates for source-evidence associations."""
     return [
         value.span
-        for value in expand_value_spans_with_evidence(text, spans, mode, field_name=field_name)
+        for value in expand_value_spans_with_evidence(
+            text, spans, mode, field_name=field_name, document_edges=document_edges
+        )
     ]
 
 
 def expand_value_spans_with_evidence(
-    text: str, spans: list[Span], mode: str, *, field_name: str | None = None,
+    text: str,
+    spans: list[Span],
+    mode: str,
+    *,
+    field_name: str | None = None,
+    document_edges: tuple[bool, bool] = (True, True),
 ) -> list[ValueSpanExpansion]:
     """Use the existing grammar to distinguish bounded values from no-ops."""
     if mode not in SPAN_POSTPROCESSING_MODES:
@@ -408,6 +440,7 @@ def expand_value_spans_with_evidence(
         text,
         contracts=any(label in CONTRACT_TYPES for _, _, label, _ in spans),
         field_name=field_name,
+        document_edges=document_edges,
     )
     repaired = []
     for span in spans:
@@ -416,9 +449,16 @@ def expand_value_spans_with_evidence(
 
 
 def postprocess_spans(
-    text: str, spans: list[Span], mode: str, *, field_name: str | None = None,
+    text: str,
+    spans: list[Span],
+    mode: str,
+    *,
+    field_name: str | None = None,
+    document_edges: tuple[bool, bool] = (True, True),
 ) -> list[Span]:
-    repaired = expand_value_spans(text, spans, mode, field_name=field_name)
+    repaired = expand_value_spans(
+        text, spans, mode, field_name=field_name, document_edges=document_edges
+    )
     labels = CREDENTIAL_TYPES | (CONTRACT_TYPES if mode == SPAN_POSTPROCESSING_SECRETS_CONTRACTS else frozenset())
     if mode == SPAN_POSTPROCESSING_NONE or not any(label in labels for _, _, label, _ in spans):
         return repaired

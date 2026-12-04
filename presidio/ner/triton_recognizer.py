@@ -763,8 +763,14 @@ class TritonNERRecognizer:
         entities: list[EntityPrediction],
         *,
         field_name: str | None = None,
+        document_edges: tuple[bool, bool] = (True, True),
     ) -> list[EntityPrediction]:
         """Repair fragmented or partial spans according to the active profile."""
+        pp_kwargs: dict[str, Any] = {}
+        if field_name is not None:
+            pp_kwargs["field_name"] = field_name
+        if document_edges != (True, True):
+            pp_kwargs["document_edges"] = document_edges
         repaired = postprocess_spans(
             text,
             [
@@ -772,7 +778,7 @@ class TritonNERRecognizer:
                 for entity in entities
             ],
             self._span_postprocessing,
-            field_name=field_name,
+            **pp_kwargs,
         )
         return [
             EntityPrediction(entity_type=label, start=start, end=end, score=score)
@@ -1443,7 +1449,6 @@ class TritonNERRecognizer:
         document_edges: tuple[bool, bool],
     ) -> tuple[list[RecognizerResult], int]:
         _raise_if_cancelled(cancellation_event)
-        effective_field_name = context.field_name if all(document_edges) else None
         supporting_name_spans = (
             tuple((ctx.start, ctx.end) for ctx in name_context_evidence(normalized.text))
             if requested_entities and requested_entities & {"PERSON", "ORGANIZATION"}
@@ -1514,7 +1519,7 @@ class TritonNERRecognizer:
                     normalized.text, filtered_predictions + filtered_recovery,
                     cancellation_event=cancellation_event, document_edges=document_edges,
                     crosses_json_boolean=crosses_json_boolean,
-                    field_name=effective_field_name,
+                    field_name=context.field_name,
                 )
                 boundary_results, remaining = self._resolve_boundary_values(
                     normalized, window_merge.cut, context,
@@ -1587,7 +1592,8 @@ class TritonNERRecognizer:
             entity_predictions = self._postprocess_entities(
                 normalized.text,
                 entity_predictions,
-                field_name=effective_field_name,
+                field_name=context.field_name,
+                document_edges=document_edges,
             )
         except Exception as exc:
             error = NERProcessingError(
@@ -1994,15 +2000,18 @@ class TritonNERRecognizer:
         ]
         # Reuse the existing lexical repair only after shifted inference fails.
         # Every cut edge must expand or have independent syntactic evidence.
+        expand_kwargs: dict[str, Any] = {}
+        if field_name is not None:
+            expand_kwargs["field_name"] = field_name
+        if document_edges != (True, True):
+            expand_kwargs["document_edges"] = document_edges
         try:
-            if field_name is not None:
-                expanded = expand_value_spans_with_evidence(
-                    text, candidates, self._span_postprocessing, field_name=field_name,
-                )
-            else:
-                expanded = expand_value_spans_with_evidence(
-                    text, candidates, self._span_postprocessing,
-                )
+            expanded = expand_value_spans_with_evidence(
+                text,
+                candidates,
+                self._span_postprocessing,
+                **expand_kwargs,
+            )
         except Exception as exc:
             raise NERProcessingError(phase="postprocessing", failure_class="span_postprocessing_failed") from exc
         bounded = []
