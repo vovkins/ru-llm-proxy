@@ -63,5 +63,60 @@
     "expected_json_arguments": "/Users/dev/projects/__P4P_23625d837eade307c6c5fb11_1__-B",
     "narrowed": false,
     "safe_segments_preserved": []
+  },
+  {
+    "id": "multiline-quoted-cd-in-command",
+    "source": "{\"command\":\"echo 'заметка\\ncd /tmp/example/bravo/file.txt'\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "echo 'заметка\\ncd /tmp/example/bravo/file.txt'",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "comment-semicolon-cd-in-command",
+    "source": "{\"command\":\"# заметка; cd /tmp/example/bravo/file.txt\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "# заметка; cd /tmp/example/bravo/file.txt",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "heredoc-cd-in-command",
+    "source": "{\"command\":\"cat <<EOF\\ncd /tmp/example/bravo/file.txt\\nEOF\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "cat <<EOF\\ncd /tmp/example/bravo/file.txt\\nEOF",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "short-ambiguous-base64-workdir",
+    "source": "{\"workdir\":\"/ab/bravo/gA\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "/ab/bravo/gA",
+    "expected_json_arguments": "/ab/bravo/gA",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "escaped-slash-workdir",
+    "source": "{\"workdir\":\"\\/tmp\\/example\\/bravo\\/file.txt\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "\\/tmp\\/example\\/bravo\\/file.txt",
+    "expected_json_arguments": "bravo",
+    "narrowed": false,
+    "safe_segments_preserved": [],
+    "narrowed_json_arguments": true,
+    "safe_segments_preserved_json_arguments": [
+      "/tmp/example/",
+      "/file.txt"
+    ]
   }
 ]

@@ -108,7 +108,37 @@ def check(proxy_url: str, blocked_url: str, capture_url: str, fixture_path: Path
     if not cases:
         raise ValueError(f"Path-span fixture is empty: {fixture_path}")
 
-    counts = {"text_mask": 0, "text_block": 0, "json_args_mask": 0, "json_args_block": 0}
+    counts = {
+        "text_mask": 0,
+        "text_block": 0,
+        "json_args_mask": 0,
+        "json_args_block": 0,
+        "clean_block_control": 0,
+    }
+
+    clean_message = "Обычное контрольное сообщение без секретов и путей."
+    for api in ("chat/completions", "responses"):
+        for stream in (False, True):
+            clean_payload = {
+                "model": "mock-chat" if api == "chat/completions" else "mock-responses",
+                "stream": stream,
+            }
+            clean_payload.update(
+                {"messages": [{"role": "user", "content": clean_message}]}
+                if api == "chat/completions"
+                else {"input": clean_message}
+            )
+            reset(capture_url)
+            clean_body = _request(blocked_url, "/v1/" + api, clean_payload, stream=stream)
+            clean_state = capture(capture_url)
+            assert clean_state["provider_requests"] == 1, ("clean_block_control", api, stream, clean_state)
+            assert not clean_state["provider_saw_pii_placeholder"], (
+                "clean_block_control", api, stream, clean_state
+            )
+            assert _restored_text(clean_body, api, stream) == clean_message, (
+                "clean_block_control", api, stream, clean_body
+            )
+            counts["clean_block_control"] += 1
 
     for case in cases:
         case_id = case["id"]
@@ -120,6 +150,8 @@ def check(proxy_url: str, blocked_url: str, capture_url: str, fixture_path: Path
         expected_json_args = case["expected_json_arguments"]
         narrowed = bool(case["narrowed"])
         safe_segments = tuple(case["safe_segments_preserved"])
+        narrowed_json = bool(case.get("narrowed_json_arguments", narrowed))
+        safe_segments_json = tuple(case.get("safe_segments_preserved_json_arguments", safe_segments))
         expected_obj = json.loads(source)
         expected_masked_text = source.replace(expected_text, placeholder, 1)
         expected_masked_json_obj = json.loads(source.replace(expected_json_args, placeholder, 1))
@@ -213,10 +245,14 @@ def check(proxy_url: str, blocked_url: str, capture_url: str, fixture_path: Path
                 assert fragment not in outgoing_args, (
                     case_id, api, stream, "fragment leaked in JSON arguments", outgoing_args
                 )
-                if narrowed:
-                    for segment in safe_segments:
-                        assert segment in outgoing_args, (
-                            case_id, api, stream, "safe segment lost in JSON arguments", segment, outgoing_args
+                if narrowed_json:
+                    decoded_values = "\n".join(
+                        v for v in outgoing_args_obj.values() if isinstance(v, str)
+                    )
+                    for segment in safe_segments_json:
+                        assert segment in decoded_values, (
+                            case_id, api, stream, "safe segment lost in JSON arguments",
+                            segment, outgoing_args_obj, outgoing_args,
                         )
                 restored_args = native_json_result(body, api, stream, True)
                 assert json.loads(restored_args) == expected_obj, (

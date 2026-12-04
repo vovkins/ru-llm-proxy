@@ -88,11 +88,12 @@ def _assignment_key_before(text: str, pos: int) -> str | None:
 def _is_canonical_standard_base64(value: str) -> bool:
     """Return True if value is a canonical standard Base64 spelling by format only.
 
-    A leading slash does not clear ambiguity with standard Base64 (e.g.
-    '/alpha/bravo/charly/xxxx' is 24 chars over [A-Za-z0-9/]). Canonical
-    unpadded tails (len % 4 in {2, 3}) require zero trailing padding bits.
+    Length does not clear ambiguity with standard Base64, nor does a leading
+    slash (e.g. '/ab/bravo/gA' and '/alpha/bravo/charly/xxxx' are both
+    canonical spellings over [A-Za-z0-9/]). Canonical unpadded tails
+    (len % 4 in {2, 3}) require zero trailing padding bits.
     """
-    if len(value) < 16 or not _STANDARD_BASE64_ONLY_RE.match(value):
+    if len(value) < 2 or not _STANDARD_BASE64_ONLY_RE.match(value):
         return False
     rem = len(value) % 4
     if rem == 0:
@@ -111,21 +112,29 @@ def _is_cd_command_prefix(
     *,
     reject_backslashes: bool = False,
 ) -> bool:
-    """Return True only when path_start is the direct path argument of an unquoted cd command."""
+    """Return True only when path_start is the direct path argument of an unquoted cd command.
+
+    Scans from scope_start so multi-line quotes, heredocs, and shell comments
+    cannot be misread as a new cd command on a later line or after ';'.
+    """
     if path_start <= scope_start:
         return False
-    line_start = text.rfind("\n", scope_start, path_start)
-    scan_start = scope_start if line_start == -1 else line_start + 1
-    if path_start - scan_start > _MAX_CD_SCAN_CHARS:
+    if path_start - scope_start > _MAX_CD_SCAN_CHARS:
         return False
     if reject_backslashes and "\\" in text[scope_start:path_start]:
         return False
     quote: str | None = None
     quote_pos = -1
     escaped = False
-    cmd_start = scan_start
-    for idx in range(scan_start, path_start):
+    in_comment = False
+    cmd_start = scope_start
+    for idx in range(scope_start, path_start):
         ch = text[idx]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                cmd_start = idx + 1
+            continue
         if escaped:
             escaped = False
             continue
@@ -142,13 +151,19 @@ def _is_cd_command_prefix(
                 quote = None
                 quote_pos = -1
             continue
+        if ch == "#" and (idx == scope_start or text[idx - 1] in " \t\r\n;|&("):
+            in_comment = True
+            continue
+        if ch == "<" and idx + 1 < path_start and text[idx + 1] == "<":
+            # Conservatively reject heredocs/here-strings without a full shell parser.
+            return False
         if ch in ("'", '"'):
             quote = ch
             quote_pos = idx
             continue
-        if ch in (";", "&", "|", "("):
+        if ch in ("\n", ";", "&", "|", "("):
             cmd_start = idx + 1
-    if escaped:
+    if escaped or in_comment:
         return False
     if quote is not None:
         # Allow a quote only when it wraps the path argument itself (e.g. cd "/path"),
@@ -170,11 +185,11 @@ def _narrow_path_segment(
     if start < left or end > right or "/" in text[start:end]:
         return None
     value = text[left:right]
-    if "/" not in value or "://" in value or "+" in value or "=" in value:
+    if "/" not in value or "\\" in value or "://" in value or "+" in value or "=" in value:
         return None
     if any(ch in "\r\n\t" for ch in value):
         return None
-    # Give Base64 ambiguity priority over path narrowing, even with a leading '/'.
+    # Give Base64 ambiguity priority over path narrowing, regardless of length or leading '/'.
     if _is_canonical_standard_base64(value):
         return None
     rel_left = value.rfind("/", 0, start - left)

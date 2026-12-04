@@ -911,3 +911,330 @@ def test_mock_triton_path_span_backend_binary_protocol_end_to_end(monkeypatch):
                 )
     finally:
         model.close()
+
+
+def test_analyzer_json_arguments_batch_and_sequential_parity_with_field_context(monkeypatch):
+    """Batched and sequential paths must agree on field_name without leaking context across scalars."""
+    from presidio import analyzer_server as server
+
+    path_val = "/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a"
+    fragment = "40ce866830b6271c144a"
+    narrowed_val = "87180033dc8e40ce866830b6271c144a"
+    source = json.dumps(
+        {
+            "workdir": path_val,
+            "note": path_val,
+            "token": path_val,
+            "file_path": "/tmp/example/bravo/file.txt",
+        },
+        ensure_ascii=False,
+    )
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, fragment, "SECRET_KEY")
+    batch_infer_calls: list[int] = []
+    orig_infer = recognizer._infer_window_batch
+
+    def counting_infer(window_ids, window_offsets):
+        batch_infer_calls.append(len(window_ids))
+        return orig_infer(window_ids, window_offsets)
+
+    monkeypatch.setattr(recognizer, "_infer_window_batch", counting_infer)
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    # Batched path (uses analyze_batch from #152).
+    batched_response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source,
+            language="ru",
+            score_threshold=0.35,
+            input_kind="json_arguments",
+        )
+    )
+    batched_calls = list(batch_infer_calls)
+    batch_infer_calls.clear()
+
+    # Sequential path (forced via instance attribute on analyze, matching analyzer_server switch).
+    orig_analyze = recognizer.analyze
+    monkeypatch.setattr(recognizer, "analyze", lambda text, **kw: orig_analyze(text, **kw))
+    seq_response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source,
+            language="ru",
+            score_threshold=0.35,
+            input_kind="json_arguments",
+        )
+    )
+    seq_calls = list(batch_infer_calls)
+
+    batched_spans = [
+        (e["start"], e["end"], e["entity_type"], source[e["start"]:e["end"]])
+        for e in batched_response.entities
+    ]
+    seq_spans = [
+        (e["start"], e["end"], e["entity_type"], source[e["start"]:e["end"]])
+        for e in seq_response.entities
+    ]
+    assert batched_spans == seq_spans
+    # workdir narrows to segment; note (neutral) and token (secret) keep full path.
+    assert [s[3] for s in batched_spans] == [narrowed_val, path_val, path_val]
+    # Batched path combines windows across scalars into fewer Triton calls than sequential.
+    assert len(batched_calls) < len(seq_calls)
+    assert max(batched_calls) > 1
+
+
+def test_analyzer_json_arguments_key_never_receives_value_field_name(monkeypatch):
+    """Key scalars must not inherit field_name from their value or adjacent fields."""
+    from presidio import analyzer_server as server
+
+    key_path = "/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a"
+    fragment = "40ce866830b6271c144a"
+    source = json.dumps({"workdir": "ok", key_path: "val"}, ensure_ascii=False)
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, fragment, "SECRET_KEY")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source,
+            language="ru",
+            score_threshold=0.35,
+            input_kind="json_arguments",
+        )
+    )
+    matched = [
+        (e["entity_type"], source[e["start"]:e["end"]])
+        for e in response.entities
+        if e["entity_type"] == "SECRET_KEY"
+    ]
+    assert matched == [("SECRET_KEY", key_path)]
+
+
+def test_analyzer_json_arguments_oversized_and_multichunk_parity(monkeypatch):
+    """Oversized single scalar and multi-chunk scalar keep parity between batched and sequential."""
+    from presidio import analyzer_server as server
+
+    # 1. Oversized single scalar (> _batch_max_logical_windows) in workdir vs token.
+    fragment = "40ce866830b6271c144a"
+    long_path = "/Users/dev/" + "/".join(f"dir{i}" for i in range(30)) + "/87180033dc8e40ce866830b6271c144a"
+    source = json.dumps({"workdir": long_path, "token": long_path}, ensure_ascii=False)
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, fragment, "SECRET_KEY")
+    recognizer._batch_max_logical_windows = 1
+    recognizer._batch_max_tokens = 10
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    batched = server._analyze_sync(
+        server.AnalyzeRequest(text=source, language="ru", score_threshold=0.35, input_kind="json_arguments")
+    )
+    orig_analyze = recognizer.analyze
+    monkeypatch.setattr(recognizer, "analyze", lambda text, **kw: orig_analyze(text, **kw))
+    sequential = server._analyze_sync(
+        server.AnalyzeRequest(text=source, language="ru", score_threshold=0.35, input_kind="json_arguments")
+    )
+    monkeypatch.delattr(recognizer, "analyze")
+
+    assert [(e["start"], e["end"], e["entity_type"]) for e in batched.entities] == [
+        (e["start"], e["end"], e["entity_type"]) for e in sequential.entities
+    ]
+    assert [source[e["start"]:e["end"]] for e in batched.entities] == [
+        "87180033dc8e40ce866830b6271c144a",
+        long_path,
+    ]
+
+    # 2. Multi-chunk scalar: artificial chunk boundary disables field_name narrowing consistently.
+    orig_plan = server.plan_text_chunks
+    monkeypatch.setattr(
+        server,
+        "plan_text_chunks",
+        lambda text: orig_plan(
+            text, max_chunk_characters=140, overlap_characters=40, boundary_search_characters=24
+        ),
+    )
+    chunked_val = (
+        ("padding " * 15)
+        + "/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a"
+        + " trailing"
+    )
+    planned = server.plan_text_chunks(chunked_val)
+    assert len(planned) >= 2
+    chunked_source = json.dumps({"workdir": chunked_val}, ensure_ascii=False)
+    batched_c = server._analyze_sync(
+        server.AnalyzeRequest(text=chunked_source, language="ru", score_threshold=0.35, input_kind="json_arguments")
+    )
+    monkeypatch.setattr(recognizer, "analyze", lambda text, **kw: orig_analyze(text, **kw))
+    seq_c = server._analyze_sync(
+        server.AnalyzeRequest(text=chunked_source, language="ru", score_threshold=0.35, input_kind="json_arguments")
+    )
+    assert [(e["start"], e["end"], e["entity_type"]) for e in batched_c.entities] == [
+        (e["start"], e["end"], e["entity_type"]) for e in seq_c.entities
+    ]
+    assert [chunked_source[e["start"]:e["end"]] for e in batched_c.entities] == [
+        "/Users/dev/cases/61967/87180033dc8e40ce866830b6271c144a"
+    ]
+
+
+@pytest.mark.parametrize(
+    "command_value,expected_in_text,expected_in_json_args",
+    [
+        # Positive controls: genuine cd / builtin cd including quoted path argument.
+        ("cd /tmp/example/bravo/file.txt", "bravo", "bravo"),
+        ("builtin cd /tmp/example/bravo/file.txt", "bravo", "bravo"),
+        ("cd -- '/tmp/example/bravo/file.txt'", "bravo", "bravo"),
+        ('cd "/tmp/example/bravo/file.txt"', 'cd \\"/tmp/example/bravo/file.txt\\"', "bravo"),
+        ('builtin cd -- "/tmp/example/bravo/file.txt"', 'builtin cd -- \\"/tmp/example/bravo/file.txt\\"', "bravo"),
+        ("true && cd /tmp/example/bravo/file.txt", "bravo", "bravo"),
+        ("set -e\ncd /tmp/example/bravo/file.txt", "set -e\\ncd /tmp/example/bravo/file.txt", "bravo"),
+        # Negative controls: single-line quote, multi-line quote, comment with ';', heredoc.
+        ("echo 'cd /tmp/example/bravo/file.txt'", "echo 'cd /tmp/example/bravo/file.txt'", "/tmp/example/bravo/file.txt"),
+        (
+            "echo 'заметка\ncd /tmp/example/bravo/file.txt'",
+            "echo 'заметка\\ncd /tmp/example/bravo/file.txt'",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            'echo "заметка\ncd /tmp/example/bravo/file.txt"',
+            'echo \\"заметка\\ncd /tmp/example/bravo/file.txt\\"',
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "# заметка; cd /tmp/example/bravo/file.txt",
+            "# заметка; cd /tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "cat <<EOF\ncd /tmp/example/bravo/file.txt\nEOF",
+            "cat <<EOF\\ncd /tmp/example/bravo/file.txt\\nEOF",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "cat <<'EOF'\ncd /tmp/example/bravo/file.txt\nEOF",
+            "cat <<'EOF'\\ncd /tmp/example/bravo/file.txt\\nEOF",
+            "/tmp/example/bravo/file.txt",
+        ),
+    ],
+)
+@pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
+def test_analyzer_cd_command_positive_and_negative_controls(
+    monkeypatch, command_value, expected_in_text, expected_in_json_args, input_kind
+):
+    from presidio import analyzer_server as server
+
+    source = json.dumps({"command": command_value}, ensure_ascii=False)
+    expected = expected_in_json_args if input_kind == "json_arguments" else expected_in_text
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source,
+            language="ru",
+            score_threshold=0.35,
+            input_kind=input_kind,
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], source[ent["start"]:ent["end"]])
+        for ent in response.entities
+        if ent["entity_type"] == "AUTH_TOKEN"
+    ]
+    exp_start = source.index(expected)
+    assert matched == [(exp_start, exp_start + len(expected), "AUTH_TOKEN", expected)]
+
+
+@pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
+@pytest.mark.parametrize(
+    "path_value,expected",
+    [
+        # Short canonical Base64 with leading '/' keeps full coverage.
+        ("/ab/bravo/gA", "/ab/bravo/gA"),
+        # Long canonical Base64 with leading '/' keeps full coverage.
+        ("/alpha/bravo/charly/xxxx", "/alpha/bravo/charly/xxxx"),
+        # Unpadded canonical Base64 keeps full coverage.
+        ("alpha/bravo/charly/delta", "alpha/bravo/charly/delta"),
+        # Ordinary path narrows cleanly to the flagged segment.
+        ("/tmp/example/bravo/file.txt", "bravo"),
+    ],
+)
+def test_analyzer_short_and_long_ambiguous_base64_vs_ordinary_path(
+    monkeypatch, input_kind, path_value, expected
+):
+    from presidio import analyzer_server as server
+
+    source = json.dumps({"workdir": path_value}, ensure_ascii=False)
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source,
+            language="ru",
+            score_threshold=0.35,
+            input_kind=input_kind,
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], source[ent["start"]:ent["end"]])
+        for ent in response.entities
+        if ent["entity_type"] == "AUTH_TOKEN"
+    ]
+    exp_start = source.index(expected)
+    assert matched == [(exp_start, exp_start + len(expected), "AUTH_TOKEN", expected)]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        r'{"workdir":"\/tmp\/example\/bravo\/file.txt"}',
+        r'{"workdir":"/tmp/example/bravo\/file.txt"}',
+    ],
+)
+def test_analyzer_escaped_slash_never_corrupts_separator_and_restores_exactly(monkeypatch, source):
+    from presidio import analyzer_server as server
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    # 1. Plain text: conservatively keeps full literal value so '\/' is never split or eaten.
+    text_resp = server._analyze_sync(
+        server.AnalyzeRequest(text=source, language="ru", score_threshold=0.35, input_kind="text")
+    )
+    text_ents = [e for e in text_resp.entities if e["entity_type"] == "AUTH_TOKEN"]
+    assert len(text_ents) == 1
+    t_start, t_end = text_ents[0]["start"], text_ents[0]["end"]
+    raw_val = source[source.index('":"') + 3 : -2]
+    assert source[t_start:t_end] == raw_val
+    masked_text = source[:t_start] + "<AUTH_TOKEN_1>" + source[t_end:]
+    assert json.loads(masked_text) == {"workdir": "<AUTH_TOKEN_1>"}
+    assert masked_text.replace("<AUTH_TOKEN_1>", source[t_start:t_end]) == source
+
+    # 2. Structured json_arguments: narrows to 'bravo', keeping separators on both sides intact.
+    args_resp = server._analyze_sync(
+        server.AnalyzeRequest(text=source, language="ru", score_threshold=0.35, input_kind="json_arguments")
+    )
+    args_ents = [e for e in args_resp.entities if e["entity_type"] == "AUTH_TOKEN"]
+    assert len(args_ents) == 1
+    a_start, a_end = args_ents[0]["start"], args_ents[0]["end"]
+    assert source[a_start:a_end] == "bravo"
+    masked_args = source[:a_start] + "<AUTH_TOKEN_1>" + source[a_end:]
+    assert json.loads(masked_args) == {"workdir": "/tmp/example/<AUTH_TOKEN_1>/file.txt"}
+    assert masked_args.replace("<AUTH_TOKEN_1>", source[a_start:a_end]) == source
+    assert json.loads(masked_args.replace("<AUTH_TOKEN_1>", source[a_start:a_end])) == json.loads(source)
