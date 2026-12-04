@@ -71,6 +71,7 @@ EXPECTED_DOCUMENTED_ENV = {
     "PRESIDIO_ANALYZER_DETECT_PUBLIC_IPS",
     # Guardrail policy
     "PII_GUARDRAIL_MODE",
+    "PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS",
     "PII_GUARDRAIL_FAILURE_MODE",
     "PII_MAPPING_TTL_SECONDS",
     "PRE_EGRESS_POLICY_MODE",
@@ -163,6 +164,7 @@ QUICK_START_ENV = {
     "PIP_PROXY",
     "PYTORCH_INDEX_URL",
     "NER_MODEL_PROXY",
+    "PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS",
 }
 
 
@@ -272,7 +274,9 @@ def test_compose_defaults_use_fail_closed_and_optional_provider_keys_are_quiet()
     guardrail = _read("litellm_guardrails/pii_guardrail.py")
 
     assert "PII_GUARDRAIL_FAILURE_MODE=${PII_GUARDRAIL_FAILURE_MODE:-fail_closed}" in compose
+    assert "PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS=${PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS:-false}" in compose
     assert 'os.getenv("PII_GUARDRAIL_FAILURE_MODE", "fail_closed")' in guardrail
+    assert 'os.getenv(\n    "PII_GUARDRAIL_DEDUPLICATE_PLACEHOLDERS",\n    "false",\n)' in guardrail
     assert "OPENAI_API_KEY=${OPENAI_API_KEY:-}" in compose
     assert "ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}" in compose
     assert "REDIS_URL=${REDIS_URL:-redis://redis:6379}" in compose

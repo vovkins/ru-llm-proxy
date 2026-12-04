@@ -204,6 +204,9 @@ SHELL_EMPTY_DEFAULT_CHECKS = [
     'test -n "${JIRA_TOKEN:-}" || unavailable "JIRA_TOKEN is not set"',
     '  test -n "${CONFLUENCE_TOKEN:-}" || unavailable "CONFLUENCE_TOKEN is not set"',
     '\ttest -z "${API_KEY:-}" || exit 1\r\n',
+    'python3 "$p" --job "${PWD:t}" summary',
+    'echo "${PWD:h:t}" "${PWD:r}" "${PWD:a}"',
+    '{"command":"python3 \\"$p\\" --job \\"${PWD:t}\\" summary","timeout":1000}',
     BASH_WITH_UNRELATED_YAML,
 ]
 
@@ -269,6 +272,17 @@ SHELL_LITERAL_SECRET_PAYLOADS = [
     'test -n "${JIRA_TOKEN:-}"\nPASSWORD: jira-literal-secret',
     'test -n "${JIRA_TOKEN:-}"\n{"PASSWORD": "${OTHER_TOKEN:-}"}',
     'test -n "${JIRA_TOKEN:-}"\ntest -n "${OTHER_TOKEN:-jira-literal-secret}"',
+    'echo "{PWD:t}"',
+    r'echo "\${PWD:t}"',
+    'echo "${PWD:mysecret}"',
+    'echo "${API_KEY:t}"',
+    'PWD="${PWD:t}"',
+    'PASSWORD: "${PWD:t}"',
+    '{"PWD": "${PWD:t}"}',
+    '{"PASSWORD": "${PWD:t}"}',
+    'environment: {PWD: t}',
+    'python3 "$p" --job "${PWD:t}"\nPASSWORD=jira-literal-secret',
+    'PASSWORD:\n  ${PWD:t}',
     *YAML_MULTILINE_SECRET_PAYLOADS,
 ]
 
@@ -2416,6 +2430,319 @@ class TestPreCallHook:
         assert caught.value.status_code == 422
         assert caught.value.type == "dictionary_substitution_ambiguous"
         analyze.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_mapping_save_failure_stays_fail_closed_when_pii_present_and_dictionary_fail_open(self):
+        guardrail = RuPIIGuardrail(
+            failure_mode="fail_closed",
+            dictionary_substitutions_enabled=True,
+            dictionary_substitutions_file="",
+            dictionary_substitutions_failure_mode="fail_open",
+            dictionary_substitutions_json=_dictionary_substitutions(
+                {
+                    "id": "tbank_to_zetta",
+                    "source": "Т-Банк",
+                    "replacement": "Зетта Групп",
+                }
+            ),
+        )
+        guardrail._redis = _mock_redis()
+        text = "Клиент Т-Банк, телефон +79035551234"
+        post_dict_text = "Клиент Зетта Групп, телефон +79035551234"
+        phone_start = post_dict_text.index("+79035551234")
+        entities = [
+            {
+                "entity_type": "PHONE_NUMBER",
+                "start": phone_start,
+                "end": phone_start + len("+79035551234"),
+                "score": 0.95,
+            }
+        ]
+        audit_events = []
+
+        with patch.object(guardrail, "_analyze_text", AsyncMock(return_value=entities)):
+            with patch.object(guardrail, "_save_mapping", AsyncMock(side_effect=RuntimeError("redis down"))):
+                with patch.object(guardrail, "_log_gateway_audit", side_effect=lambda **kw: audit_events.append(kw)):
+                    with pytest.raises(ProxyException) as caught:
+                        await guardrail.async_pre_call_hook(
+                            user_api_key_dict=MagicMock(),
+                            cache=MagicMock(),
+                            data={"messages": [{"role": "user", "content": text}]},
+                        )
+
+        assert caught.value.status_code == 503
+        assert audit_events[-1]["status"] == "blocked"
+        assert audit_events[-1]["policy_result"] == "fail_closed"
+        assert audit_events[-1]["block_reason"] == "guardrail_failure"
+
+    @pytest.mark.asyncio
+    async def test_mapping_save_failure_stays_fail_closed_when_dictionary_fail_closed_and_pii_fail_open(self):
+        guardrail = RuPIIGuardrail(
+            failure_mode="fail_open",
+            dictionary_substitutions_enabled=True,
+            dictionary_substitutions_file="",
+            dictionary_substitutions_failure_mode="fail_closed",
+            dictionary_substitutions_json=_dictionary_substitutions(
+                {
+                    "id": "tbank_to_zetta",
+                    "source": "Т-Банк",
+                    "replacement": "Зетта Групп",
+                }
+            ),
+        )
+        guardrail._redis = _mock_redis()
+        text = "Клиент Т-Банк, телефон +79035551234"
+        post_dict_text = "Клиент Зетта Групп, телефон +79035551234"
+        phone_start = post_dict_text.index("+79035551234")
+        entities = [
+            {
+                "entity_type": "PHONE_NUMBER",
+                "start": phone_start,
+                "end": phone_start + len("+79035551234"),
+                "score": 0.95,
+            }
+        ]
+
+        with patch.object(guardrail, "_analyze_text", AsyncMock(return_value=entities)):
+            with patch.object(guardrail, "_save_mapping", AsyncMock(side_effect=RuntimeError("redis down"))):
+                with pytest.raises(ProxyException) as caught:
+                    await guardrail.async_pre_call_hook(
+                        user_api_key_dict=MagicMock(),
+                        cache=MagicMock(),
+                        data={"messages": [{"role": "user", "content": text}]},
+                    )
+
+        assert caught.value.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_mapping_save_failure_dictionary_only_respects_dictionary_fail_open(self):
+        guardrail = RuPIIGuardrail(
+            failure_mode="fail_closed",
+            dictionary_substitutions_enabled=True,
+            dictionary_substitutions_file="",
+            dictionary_substitutions_failure_mode="fail_open",
+            dictionary_substitutions_json=_dictionary_substitutions(
+                {
+                    "id": "tbank_to_zetta",
+                    "source": "Т-Банк",
+                    "replacement": "Зетта Групп",
+                }
+            ),
+        )
+        guardrail._redis = _mock_redis()
+        text = "Обычное сообщение про Т-Банк без персональных данных"
+
+        with patch.object(guardrail, "_analyze_text", AsyncMock(return_value=[])):
+            with patch.object(guardrail, "_save_mapping", AsyncMock(side_effect=RuntimeError("redis down"))):
+                result = await guardrail.async_pre_call_hook(
+                    user_api_key_dict=MagicMock(),
+                    cache=MagicMock(),
+                    data={"messages": [{"role": "user", "content": text}]},
+                )
+
+        assert result["messages"][0]["content"] == text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("restore_flag", [False, True])
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("api_kind", ["chat", "responses", "messages"])
+    async def test_mapping_save_failure_blocks_rolled_back_dictionary_even_when_irreversible(
+        self, restore_flag, stream, api_kind, caplog
+    ):
+        guardrail = RuPIIGuardrail(
+            failure_mode="fail_open",
+            dictionary_substitutions_enabled=True,
+            dictionary_substitutions_file="",
+            dictionary_substitutions_failure_mode="fail_closed",
+            dictionary_substitutions_json=_dictionary_substitutions(
+                {
+                    "id": "tbank_to_zetta",
+                    "source": "Т-Банк",
+                    "replacement": "Зетта Групп",
+                    "restore": restore_flag,
+                }
+            ),
+        )
+        redis = _MemoryRedis()
+        redis.setex = AsyncMock(side_effect=RuntimeError("redis setex failed"))
+        guardrail._redis = redis
+        text = "Клиент Т-Банк, почта qa.user@example.test"
+        post_dict_text = "Клиент Зетта Групп, почта qa.user@example.test"
+        email_start = post_dict_text.index("qa.user@example.test")
+        entities = [
+            {
+                "entity_type": "EMAIL_ADDRESS",
+                "start": email_start,
+                "end": email_start + len("qa.user@example.test"),
+                "score": 0.95,
+            }
+        ]
+        if api_kind == "chat":
+            data = {"messages": [{"role": "user", "content": text}], "stream": stream}
+            call_type = "completion"
+        elif api_kind == "responses":
+            data = {"input": text, "stream": stream}
+            call_type = "responses"
+        else:
+            data = {"messages": [{"role": "user", "content": [{"type": "text", "text": text}]}], "stream": stream}
+            call_type = "anthropic_messages"
+
+        refusals = []
+        with caplog.at_level(logging.INFO, logger=pii_guardrail.logger.name):
+            with patch.object(guardrail, "_analyze_text", AsyncMock(return_value=entities)):
+                with patch.object(
+                    pii_guardrail,
+                    "mark_guardrail_http_refusal",
+                    side_effect=lambda rid, status, **kw: refusals.append((rid, status, kw)),
+                ):
+                    with pytest.raises(ProxyException) as caught:
+                        await guardrail.async_pre_call_hook(
+                            user_api_key_dict=MagicMock(),
+                            cache=MagicMock(),
+                            data=data,
+                            call_type=call_type,
+                        )
+
+        audit_records = [
+            json.loads(rec.getMessage())
+            for rec in caplog.records
+            if '"gateway_guardrail_audit"' in rec.getMessage() or '"failure_operation"' in rec.getMessage()
+        ]
+        assert audit_records
+        audit = audit_records[-1]
+        assert caught.value.status_code == 503
+        assert caught.value.type == "guardrail_dependency_unavailable"
+        assert refusals == [(audit["request_id"], 503, {"retry_after_seconds": pii_guardrail.DEFAULT_DEPENDENCY_RETRY_AFTER_SECONDS})]
+        assert audit["status"] == "blocked"
+        assert audit["policy_result"] == "fail_closed"
+        assert audit["failure_operation"] == "mapping_save"
+        assert audit["block_reason"] == "guardrail_failure"
+        assert "Т-Банк" not in caplog.text
+        assert "qa.user@example.test" not in caplog.text
+        assert redis.values == {}
+
+    @pytest.mark.asyncio
+    async def test_mapping_save_failure_not_strict_when_dictionary_enabled_but_unmatched(self):
+        guardrail = RuPIIGuardrail(
+            failure_mode="fail_open",
+            dictionary_substitutions_enabled=True,
+            dictionary_substitutions_file="",
+            dictionary_substitutions_failure_mode="fail_closed",
+            dictionary_substitutions_json=_dictionary_substitutions(
+                {
+                    "id": "tbank_to_zetta",
+                    "source": "Т-Банк",
+                    "replacement": "Зетта Групп",
+                    "restore": False,
+                }
+            ),
+        )
+        guardrail._redis = _MemoryRedis()
+        text = "Почта без словарных терминов: qa.user@example.test"
+        email_start = text.index("qa.user@example.test")
+        entities = [
+            {
+                "entity_type": "EMAIL_ADDRESS",
+                "start": email_start,
+                "end": email_start + len("qa.user@example.test"),
+                "score": 0.95,
+            }
+        ]
+        audit_events = []
+        with patch.object(guardrail, "_analyze_text", AsyncMock(return_value=entities)):
+            with patch.object(guardrail, "_save_mapping", AsyncMock(side_effect=RuntimeError("redis down"))):
+                with patch.object(guardrail, "_log_gateway_audit", side_effect=lambda **kw: audit_events.append(kw)):
+                    result = await guardrail.async_pre_call_hook(
+                        user_api_key_dict=MagicMock(),
+                        cache=MagicMock(),
+                        data={"messages": [{"role": "user", "content": text}]},
+                    )
+
+        assert result["messages"][0]["content"] == text
+        assert audit_events[-1]["status"] == "allowed"
+        assert audit_events[-1]["policy_result"] == "fail_open"
+
+    @pytest.mark.asyncio
+    async def test_irreversible_dictionary_only_skips_redis_save_and_succeeds(self):
+        guardrail = RuPIIGuardrail(
+            failure_mode="fail_closed",
+            dictionary_substitutions_enabled=True,
+            dictionary_substitutions_file="",
+            dictionary_substitutions_failure_mode="fail_closed",
+            dictionary_substitutions_json=_dictionary_substitutions(
+                {
+                    "id": "tbank_to_zetta",
+                    "source": "Т-Банк",
+                    "replacement": "Зетта Групп",
+                    "restore": False,
+                }
+            ),
+        )
+        guardrail._redis = _MemoryRedis()
+        save_mock = AsyncMock(side_effect=RuntimeError("redis down"))
+        with patch.object(guardrail, "_analyze_text", AsyncMock(return_value=[])):
+            with patch.object(guardrail, "_save_mapping", save_mock):
+                result = await guardrail.async_pre_call_hook(
+                    user_api_key_dict=MagicMock(),
+                    cache=MagicMock(),
+                    data={"messages": [{"role": "user", "content": "Запрос про Т-Банк"}]},
+                )
+
+        save_mock.assert_not_called()
+        assert result["messages"][0]["content"] == "Запрос про Зетта Групп"
+
+    @pytest.mark.asyncio
+    async def test_mapping_save_failure_both_fail_open_and_healthy_redis_control(self):
+        kwargs = dict(
+            failure_mode="fail_open",
+            dictionary_substitutions_enabled=True,
+            dictionary_substitutions_file="",
+            dictionary_substitutions_failure_mode="fail_open",
+            dictionary_substitutions_json=_dictionary_substitutions(
+                {
+                    "id": "tbank_to_zetta",
+                    "source": "Т-Банк",
+                    "replacement": "Зетта Групп",
+                    "restore": False,
+                }
+            ),
+        )
+        text = "Клиент Т-Банк, почта qa.user@example.test"
+        post_dict_text = "Клиент Зетта Групп, почта qa.user@example.test"
+        email_start = post_dict_text.index("qa.user@example.test")
+        entities = [
+            {
+                "entity_type": "EMAIL_ADDRESS",
+                "start": email_start,
+                "end": email_start + len("qa.user@example.test"),
+                "score": 0.95,
+            }
+        ]
+
+        g_open = RuPIIGuardrail(**kwargs)
+        open_redis = _MemoryRedis()
+        open_redis.setex = AsyncMock(side_effect=RuntimeError("redis down"))
+        g_open._redis = open_redis
+        with patch.object(g_open, "_analyze_text", AsyncMock(return_value=entities)):
+            res_open = await g_open.async_pre_call_hook(
+                user_api_key_dict=MagicMock(),
+                cache=MagicMock(),
+                data={"messages": [{"role": "user", "content": text}]},
+            )
+        assert res_open["messages"][0]["content"] == text
+        assert open_redis.values == {}
+
+        g_ok = RuPIIGuardrail(**kwargs)
+        ok_redis = _MemoryRedis()
+        g_ok._redis = ok_redis
+        with patch.object(g_ok, "_analyze_text", AsyncMock(return_value=entities)):
+            res_ok = await g_ok.async_pre_call_hook(
+                user_api_key_dict=MagicMock(),
+                cache=MagicMock(),
+                data={"messages": [{"role": "user", "content": text}]},
+            )
+        assert res_ok["messages"][0]["content"] == "Клиент Зетта Групп, почта <EMAIL_ADDRESS_1>"
+        assert len(ok_redis.values) == 1
 
     @pytest.mark.asyncio
     async def test_synthetic_allowlist_keeps_exact_value_and_masks_other_pii(self):
