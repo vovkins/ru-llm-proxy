@@ -517,6 +517,65 @@ sum(rate(ru_final_payload_leak_check_blocked_total[5m])) > 0
 `call_type`, `policy_mode`, `policy_result`, `redaction_count`, `entity_counts`,
 а при ошибке — `block_reason`, `error_code` и ограниченные правила/категории.
 
+В поставляемом образе LiteLLM откройте **Logs → запрос → Evaluation Details**
+и раскройте нужную pre-call или post-call карточку `ru-llm-proxy`. При
+`store_prompts_in_spend_logs: true` раздел **Raw Guardrail Response** показывает
+безопасную сводку: например, `pre_egress_policy_blocked`, правило
+`env_secret_assignment` и число его срабатываний; при сбое — код и операцию,
+например `fail_closed` / `mapping_load`. При `store_prompts_in_spend_logs: false`
+LiteLLM заменяет это поле на `REDACTED_BY_LITELM` и в PostgreSQL, и в штатном UI.
+Поля `guardrail_action`, `guardrail_status`, `violation_categories`,
+`masked_entity_count` и `ru_guardrail_report` сохраняются и доступны через Logs
+API и Export Log, но произвольную сводку `ru_guardrail_report` штатный viewer не
+отображает.
+
+Идентификаторы встроенных правил включаются только из фиксированного списка.
+Настраиваемые ID словарных и регулируемых правил в новые записи не входят: для
+словарной политики сохраняются действие и общее число применённых подстановок.
+Прежние строки в PostgreSQL автоматически не переписываются и должны защищаться
+доступом к БД и Logs API.
+
+**Masked Entities** штатная карточка показывает только для фактических замен.
+Счётчики сущностей, обнаруженных перед блокировкой, и состояние анализа остаются
+в `ru_guardrail_report` для Logs API и Export Log. Post-call карточка
+восстановления не повторяет pre-call счётчики.
+
+Эти данные передаются в стандартной записи LiteLLM: `guardrail_action`,
+`guardrail_status`, `violation_categories`, `masked_entity_count` и
+версионированная сводка `ru_guardrail_report`. Маскирование и словарные замены
+получают статус `guardrail_flagged`, поэтому Guardrails Monitor показывает их
+как `flagged`, а не `blocked`; статус `guardrail_intervened` зарезервирован для
+блокирующих решений. Сводка содержит состояние анализа, счётчики обнаруженных
+типов сущностей, разрешённые коды правил и
+диагностику (`error_code`, `failure_operation`, `error_type`) без текста
+исключения. В словарной карточке вместо ID сохраняется
+`dictionary_substitution_count`, включая подстановки с `restore: false`.
+Классификация в `ru_pii_guardrail_pre_calls` и `gateway_guardrail_audit`
+сохраняет прежнюю семантику. При `store_prompts_in_spend_logs: false`
+LiteLLM редактирует `messages`, `response` и `guardrail_response` в
+spend-логе; при `true` эти поля могут сохранять исходные данные и доступ к
+ним необходимо ограничить отдельно. Сводка guardrail не публикует исходные
+значения при обоих вариантах настройки.
+
+Эта гарантия относится **только к карточке guardrail**. Штатное
+`metadata.error_information` spend-лога и журнал процесса LiteLLM могут
+содержать текст ошибки провайдера. Если нужна гарантия очистки этих каналов,
+её следует реализовать и проверить отдельно в PostgreSQL и журнале процесса.
+
+Proxy игнорирует переданный клиентом массив
+`metadata.standard_logging_guardrail_information`: карточки формируются только
+по фактическим серверным решениям. Повторная доставка одного события
+дедуплицируется по имени guardrail и режиму. Все карточки включаются в первую
+штатную spend-запись после завершения цепочки guardrail; отдельный `UPDATE`
+для дозаписи карточек не используется. Если соответствующие success- или
+error-логи отключены настройками LiteLLM, обходной записи не выполняется.
+
+Dashboard LiteLLM не модифицируется. Для сквозной проверки используйте
+`make test-guardrail-ui` (Docker, Node 20+, доступный Node-модуль `playwright`
+и Chromium, либо `CHROME_CHANNEL=chrome`). Тест создаёт отдельный PostgreSQL и
+проверяет БД, Logs API и штатные карточки в браузере на синтетических запросах
+в обоих режимах `store_prompts_in_spend_logs`.
+
 Каждое обращение к Analyzer получает тот же серверный `request_id` и порядковый
 `text_field_index`. Analyzer проверяет формат этих заголовков и не принимает в
 журнал произвольные значения клиента. `presidio_analyzer_request` содержит
@@ -626,7 +685,7 @@ Responses сохраняются выбор инструмента по имен
 
 ## Обновление LiteLLM
 
-Основа LiteLLM закреплена по версии `1.98.0` и SHA-256 в
+Основа LiteLLM закреплена по версии `1.111.0` и SHA-256 в
 `litellm/Dockerfile`; тестовые зависимости и образы используют ту же версию.
 Перед обновлением измените тег и digest в Dockerfile и тестовых Compose-файлах,
 а также версию `litellm` в `tests/requirements-guardrails.txt`. Проверьте

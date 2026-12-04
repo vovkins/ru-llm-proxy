@@ -81,7 +81,7 @@ RESPONSES_MODEL=gpt-6-luna \
 
 Потоковый GLM Responses с `tool_choice={"type":"function","name":"…"}`
 получает HTTP 400 `responses_chat_bridge_named_tool_unsupported` до провайдера
-из-за ограничения LiteLLM 1.98.0. Используйте Chat Completions, непотоковый
+из-за ограничения преобразования в прежних версиях LiteLLM. Используйте Chat Completions, непотоковый
 Responses или `tool_choice="required"` с единственным инструментом.
 Выбор по имени не подменяется автоматически. [Проверки и ограничения](../research/release-040-followups.md#исправление-и-повторная-проверка-моста-glm).
 
