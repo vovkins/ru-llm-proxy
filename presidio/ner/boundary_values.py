@@ -697,6 +697,11 @@ class PersonWindowBudget:
     used: bool = False
 
 
+VALUE_ROLE_TEXT = "text"
+VALUE_ROLE_JSON_KEY = "json_key"
+VALUE_ROLE_JSON_VALUE = "json_value"
+
+
 @dataclass(frozen=True)
 class BoundaryContext:
     values: BoundaryValues
@@ -704,3 +709,4 @@ class BoundaryContext:
     person_window: PersonWindowBudget | None = None
     requested_entities: frozenset[str] | None = None
     field_name: str | None = None
+    value_role: str = VALUE_ROLE_TEXT

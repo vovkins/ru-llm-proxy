@@ -105,6 +105,19 @@ def build_triton_config(
     }
 
 
+def _iter_json_strings(node: object):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(key, str):
+                yield key
+            yield from _iter_json_strings(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_json_strings(item)
+
+
 def build_inference_rules(tokenizer, fixture_cases: list[dict]) -> dict[tuple[int, ...], tuple[str, tuple[int, ...]]]:
     rules: dict[tuple[int, ...], tuple[str, tuple[int, ...]]] = {}
     for case in fixture_cases:
@@ -115,8 +128,7 @@ def build_inference_rules(tokenizer, fixture_cases: list[dict]) -> dict[tuple[in
             raise ValueError(f"Unsupported NER label in fixture: {label!r}")
         candidates = [source]
         parsed = json.loads(source)
-        if isinstance(parsed, dict):
-            candidates.extend(value for value in parsed.values() if isinstance(value, str))
+        candidates.extend(_iter_json_strings(parsed))
         for candidate in candidates:
             if fragment not in candidate:
                 continue

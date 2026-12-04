@@ -1343,3 +1343,341 @@ def test_analyzer_multichunk_token_field_preserves_field_name_and_never_narrows_
     ]
     exp_start = source.index(full_path)
     assert matched == [(exp_start, exp_start + len(full_path), "AUTH_TOKEN", full_path)]
+
+
+@pytest.mark.parametrize(
+    "source,expected_text,expected_json_args",
+    [
+        # JSON key containing cd or workdir= must never trigger shell narrowing.
+        (
+            '{"cd /tmp/example/bravo/file.txt":"ok"}',
+            "cd /tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            '{"workdir=/tmp/example/bravo/file.txt":"ok"}',
+            "workdir=/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        # Secret token field whose string value looks like nested JSON workdir keeps full value.
+        (
+            r'{"token":"{\"workdir\":\"/tmp/example/bravo/file.txt\"}"}',
+            r'{\"workdir\":\"/tmp/example/bravo/file.txt\"}',
+            "/tmp/example/bravo/file.txt",
+        ),
+        # Array elements without a confirmed role must not trigger plain-text shell heuristics.
+        (
+            '{"items":["cd /tmp/example/bravo/file.txt"]}',
+            "cd /tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            '{"items":["workdir=/tmp/example/bravo/file.txt"]}',
+            "workdir=/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        # Real nested JSON object field 'workdir' still narrows cleanly.
+        (
+            '{"outer":{"workdir":"/tmp/example/bravo/file.txt"}}',
+            "bravo",
+            "bravo",
+        ),
+    ],
+)
+@pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
+def test_analyzer_structural_json_role_separated_from_inner_text(
+    monkeypatch, source, expected_text, expected_json_args, input_kind
+):
+    from presidio import analyzer_server as server
+
+    expected = expected_json_args if input_kind == "json_arguments" else expected_text
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    batched = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source, language="ru", score_threshold=0.35, input_kind=input_kind
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], source[ent["start"]:ent["end"]])
+        for ent in batched.entities
+        if ent["entity_type"] == "AUTH_TOKEN"
+    ]
+    exp_start = source.index(expected)
+    assert matched == [(exp_start, exp_start + len(expected), "AUTH_TOKEN", expected)]
+
+    if input_kind == "json_arguments":
+        orig_analyze = recognizer.analyze
+        monkeypatch.setattr(recognizer, "analyze", lambda text, **kw: orig_analyze(text, **kw))
+        sequential = server._analyze_sync(
+            server.AnalyzeRequest(
+                text=source, language="ru", score_threshold=0.35, input_kind="json_arguments"
+            )
+        )
+        assert [(e["start"], e["end"], e["entity_type"]) for e in sequential.entities] == [
+            (e["start"], e["end"], e["entity_type"]) for e in batched.entities
+        ]
+
+
+def test_analyzer_json_arguments_adjacent_roles_and_independent_container_parity(monkeypatch):
+    """Mixed JSON with key-cd, token-nested-JSON, array-item, and adjacent workdir matches batch/seq."""
+    from presidio_analyzer import RecognizerResult
+    from presidio import analyzer_server as server
+    from result_merging import DETECTION_SOURCE_METADATA_KEY, SOURCE_STRUCTURAL
+
+    full_path = "/tmp/example/bravo/file.txt"
+    source = json.dumps(
+        {
+            "workdir": full_path,
+            f"cd {full_path}": "ok",
+            "token": json.dumps({"workdir": full_path}, ensure_ascii=False),
+            "items": [f"cd {full_path}"],
+            "outer": {"workdir": full_path},
+        },
+        ensure_ascii=False,
+    )
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    batched = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source, language="ru", score_threshold=0.35, input_kind="json_arguments"
+        )
+    )
+    orig_analyze = recognizer.analyze
+    monkeypatch.setattr(recognizer, "analyze", lambda text, **kw: orig_analyze(text, **kw))
+    sequential = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source, language="ru", score_threshold=0.35, input_kind="json_arguments"
+        )
+    )
+    monkeypatch.delattr(recognizer, "analyze")
+
+    batched_spans = [(e["start"], e["end"], source[e["start"]:e["end"]]) for e in batched.entities]
+    seq_spans = [(e["start"], e["end"], source[e["start"]:e["end"]]) for e in sequential.entities]
+    assert batched_spans == seq_spans
+    assert [s[2] for s in batched_spans] == [
+        "bravo",       # top-level workdir -> narrowed
+        full_path,     # JSON key "cd ..." -> full path
+        full_path,     # token string with nested JSON -> full path
+        full_path,     # array item without role -> full path
+        "bravo",       # nested object real workdir -> narrowed
+    ]
+
+    # Independent structural finding covering whole nested workdir container must survive.
+    outer_start = source.rindex(full_path)
+
+    def fake_deterministic(text, **_kwargs):
+        pos = text.rfind(full_path)
+        if pos == -1:
+            return []
+        return [
+            RecognizerResult(
+                entity_type="AUTH_TOKEN",
+                start=pos,
+                end=pos + len(full_path),
+                score=0.95,
+                recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_STRUCTURAL},
+            )
+        ]
+
+    monkeypatch.setattr(server.analyzer, "analyze", fake_deterministic)
+    with_structural = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source, language="ru", score_threshold=0.35, input_kind="json_arguments"
+        )
+    )
+    assert any(
+        e["start"] == outer_start and e["end"] == outer_start + len(full_path)
+        for e in with_structural.entities
+    )
+
+
+@pytest.mark.parametrize(
+    "command_value,expected_in_text,expected_in_json_args",
+    [
+        # Positive controls: genuine unquoted shell path assignments.
+        ("workdir=/tmp/example/bravo/file.txt", "bravo", "bravo"),
+        ("export workdir=/tmp/example/bravo/file.txt", "bravo", "bravo"),
+        ("true && workdir=/tmp/example/bravo/file.txt", "bravo", "bravo"),
+        ('workdir="/tmp/example/bravo/file.txt"', 'workdir=\\"/tmp/example/bravo/file.txt\\"', "bravo"),
+        ("workdir='/tmp/example/bravo/file.txt'", "workdir='/tmp/example/bravo/file.txt'", "bravo"),
+        # Negative controls: comment, single/multi-line quote, heredoc, argument to another command.
+        (
+            "# заметка; workdir=/tmp/example/bravo/file.txt",
+            "# заметка; workdir=/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "echo 'workdir=/tmp/example/bravo/file.txt'",
+            "echo 'workdir=/tmp/example/bravo/file.txt'",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "echo 'заметка\nworkdir=/tmp/example/bravo/file.txt'",
+            "echo 'заметка\\nworkdir=/tmp/example/bravo/file.txt'",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            'echo "заметка\nworkdir=/tmp/example/bravo/file.txt"',
+            'echo \\"заметка\\nworkdir=/tmp/example/bravo/file.txt\\"',
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "cat <<EOF\nworkdir=/tmp/example/bravo/file.txt\nEOF",
+            "cat <<EOF\\nworkdir=/tmp/example/bravo/file.txt\\nEOF",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "echo workdir=/tmp/example/bravo/file.txt",
+            "echo workdir=/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+    ],
+)
+@pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
+def test_analyzer_workdir_assignment_positive_and_negative_controls(
+    monkeypatch, command_value, expected_in_text, expected_in_json_args, input_kind
+):
+    from presidio import analyzer_server as server
+
+    source = json.dumps({"command": command_value}, ensure_ascii=False)
+    expected = expected_in_json_args if input_kind == "json_arguments" else expected_in_text
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    batched = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source, language="ru", score_threshold=0.35, input_kind=input_kind
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], source[ent["start"]:ent["end"]])
+        for ent in batched.entities
+        if ent["entity_type"] == "AUTH_TOKEN"
+    ]
+    exp_start = source.index(expected)
+    assert matched == [(exp_start, exp_start + len(expected), "AUTH_TOKEN", expected)]
+
+    if input_kind == "json_arguments":
+        orig_analyze = recognizer.analyze
+        monkeypatch.setattr(recognizer, "analyze", lambda text, **kw: orig_analyze(text, **kw))
+        sequential = server._analyze_sync(
+            server.AnalyzeRequest(
+                text=source, language="ru", score_threshold=0.35, input_kind="json_arguments"
+            )
+        )
+        assert [(e["start"], e["end"], e["entity_type"]) for e in sequential.entities] == [
+            (e["start"], e["end"], e["entity_type"]) for e in batched.entities
+        ]
+
+
+@pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
+def test_analyzer_workdir_assignment_disabled_on_artificial_chunk_start(monkeypatch, input_kind):
+    from presidio import analyzer_server as server
+
+    full_path = "/tmp/example/bravo/file.txt"
+    script = "echo 'заметка\n" + ("обычный текст " * 20) + "\nworkdir=" + full_path + "'"
+    source = (
+        json.dumps({"command": script}, ensure_ascii=False)
+        if input_kind == "json_arguments"
+        else script
+    )
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    orig_plan = server.plan_text_chunks
+    monkeypatch.setattr(
+        server,
+        "plan_text_chunks",
+        lambda text: orig_plan(
+            text, max_chunk_characters=160, overlap_characters=32, boundary_search_characters=24
+        ),
+    )
+    assert len(server.plan_text_chunks(script)) >= 2
+
+    response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source, language="ru", score_threshold=0.35, input_kind=input_kind
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], source[ent["start"]:ent["end"]])
+        for ent in response.entities
+        if ent["entity_type"] == "AUTH_TOKEN"
+    ]
+    exp_start = source.index(full_path)
+    assert matched == [(exp_start, exp_start + len(full_path), "AUTH_TOKEN", full_path)]
+
+
+def test_window_merge_propagates_value_role_without_narrowing_json_key_or_array():
+    """Cut-window expansion must respect value_role so JSON keys/array items keep full path."""
+    from ner.boundary_values import VALUE_ROLE_JSON_KEY, VALUE_ROLE_JSON_VALUE
+    from ner.triton_recognizer import EntityPrediction, TritonNERRecognizer, WindowEntityPrediction
+
+    recognizer = TritonNERRecognizer.__new__(TritonNERRecognizer)
+    recognizer._span_postprocessing = "secrets-contracts"
+
+    text = "cd /tmp/example/bravo/file.txt"
+    bravo_start = text.index("bravo")
+    bravo_end = bravo_start + len("bravo")
+    path_start = text.index("/tmp/")
+    path_end = len(text)
+    predictions = [
+        WindowEntityPrediction(
+            EntityPrediction("AUTH_TOKEN", bravo_start, bravo_start + 3, 0.91),
+            window_index=0,
+            touches_left_boundary=False,
+            touches_right_boundary=True,
+        ),
+        WindowEntityPrediction(
+            EntityPrediction("AUTH_TOKEN", bravo_start + 1, bravo_end, 0.92),
+            window_index=1,
+            touches_left_boundary=True,
+            touches_right_boundary=False,
+        ),
+    ]
+
+    key_merge = recognizer._merge_rechecked_window_predictions(
+        text,
+        predictions,
+        value_role=VALUE_ROLE_JSON_KEY,
+    )
+    assert [(e.start, e.end, text[e.start:e.end]) for e in key_merge.complete] == [
+        (path_start, path_end, "/tmp/example/bravo/file.txt")
+    ]
+
+    array_merge = recognizer._merge_rechecked_window_predictions(
+        text,
+        predictions,
+        value_role=VALUE_ROLE_JSON_VALUE,
+    )
+    assert [(e.start, e.end, text[e.start:e.end]) for e in array_merge.complete] == [
+        (path_start, path_end, "/tmp/example/bravo/file.txt")
+    ]
+
+    cmd_merge = recognizer._merge_rechecked_window_predictions(
+        text,
+        predictions,
+        field_name="command",
+        value_role=VALUE_ROLE_JSON_VALUE,
+    )
+    assert [(e.start, e.end, text[e.start:e.end]) for e in cmd_merge.complete] == [
+        (bravo_start, bravo_end, "bravo")
+    ]

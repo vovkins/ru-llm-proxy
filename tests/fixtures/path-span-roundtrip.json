@@ -118,5 +118,81 @@
       "/tmp/example/",
       "/file.txt"
     ]
+  },
+  {
+    "id": "json-key-with-cd",
+    "source": "{\"cd /tmp/example/bravo/file.txt\":\"ok\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "cd /tmp/example/bravo/file.txt",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "token-string-with-nested-json-workdir",
+    "source": "{\"token\":\"{\\\"workdir\\\":\\\"/tmp/example/bravo/file.txt\\\"}\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "{\\\"workdir\\\":\\\"/tmp/example/bravo/file.txt\\\"}",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "array-item-with-cd",
+    "source": "{\"items\":[\"cd /tmp/example/bravo/file.txt\"]}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "cd /tmp/example/bravo/file.txt",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "nested-object-confirmed-workdir",
+    "source": "{\"outer\":{\"workdir\":\"/tmp/example/bravo/file.txt\"}}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "bravo",
+    "expected_json_arguments": "bravo",
+    "narrowed": true,
+    "safe_segments_preserved": [
+      "/tmp/example/",
+      "/file.txt"
+    ]
+  },
+  {
+    "id": "confirmed-workdir-assignment-in-command",
+    "source": "{\"command\":\"workdir=/tmp/example/bravo/file.txt && ls\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "bravo",
+    "expected_json_arguments": "bravo",
+    "narrowed": true,
+    "safe_segments_preserved": [
+      "workdir=/tmp/example/",
+      "/file.txt && ls"
+    ]
+  },
+  {
+    "id": "comment-semicolon-workdir-assignment",
+    "source": "{\"command\":\"# заметка; workdir=/tmp/example/bravo/file.txt\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "# заметка; workdir=/tmp/example/bravo/file.txt",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "multiline-quoted-workdir-assignment",
+    "source": "{\"command\":\"echo 'заметка\\nworkdir=/tmp/example/bravo/file.txt'\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "echo 'заметка\\nworkdir=/tmp/example/bravo/file.txt'",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
   }
 ]

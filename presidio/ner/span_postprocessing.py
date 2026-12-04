@@ -18,6 +18,11 @@ from model_profiles import (
     SPAN_POSTPROCESSING_SECRETS_CONTRACTS,
     SPAN_POSTPROCESSING_MODES,
 )
+from .boundary_values import (
+    VALUE_ROLE_JSON_KEY,
+    VALUE_ROLE_JSON_VALUE,
+    VALUE_ROLE_TEXT,
+)
 
 Span = tuple[int, int, str, float]
 CREDENTIAL_TYPES = frozenset({"LOGIN", "PASSWORD", "SECRET_KEY", "AUTH_TOKEN"})
@@ -56,6 +61,7 @@ _JSON_KEY_PREFIX_RE = re.compile(r'"([^"\\]{1,64})"\s*:\s*$')
 _CD_COMMAND_ONLY_RE = re.compile(
     r"^\s*(?:builtin\s+)?cd(?:\s+(?:-[LPe@]+|--))*\s+$"
 )
+_ASSIGNMENT_CMD_PREFIX_RE = re.compile(r"^\s*(?:export\s+)?$")
 _PATH_ASSIGNMENT_PREFIX_RE = re.compile(
     r"(?:^|[\s;|&(])([A-Za-z_][A-Za-z0-9_.-]{0,63})=$"
 )
@@ -79,12 +85,6 @@ def _json_key_before(text: str, pos: int) -> str | None:
     return match.group(1) if match else None
 
 
-def _assignment_key_before(text: str, pos: int) -> str | None:
-    prefix_window = text[max(0, pos - 128) : pos]
-    match = _PATH_ASSIGNMENT_PREFIX_RE.search(prefix_window)
-    return match.group(1) if match else None
-
-
 def _is_canonical_standard_base64(value: str) -> bool:
     """Return True if value is a canonical standard Base64 spelling by format only.
 
@@ -105,30 +105,28 @@ def _is_canonical_standard_base64(value: str) -> bool:
     return False
 
 
-def _is_cd_command_prefix(
+def _shell_prefix_state(
     text: str,
     scope_start: int,
-    path_start: int,
+    pos: int,
     *,
     reject_backslashes: bool = False,
-) -> bool:
-    """Return True only when path_start is the direct path argument of an unquoted cd command.
+) -> tuple[int, str | None, int] | None:
+    """Scan [scope_start, pos) for active shell quote, comment, and heredoc state.
 
-    Scans from scope_start so multi-line quotes, heredocs, and shell comments
-    cannot be misread as a new cd command on a later line or after ';'.
+    Returns (cmd_start, quote, quote_pos) when outside comments, trailing escapes,
+    and heredocs/here-strings, or None when shell context cannot be safely proved.
     """
-    if path_start <= scope_start:
-        return False
-    if path_start - scope_start > _MAX_CD_SCAN_CHARS:
-        return False
-    if reject_backslashes and "\\" in text[scope_start:path_start]:
-        return False
+    if pos < scope_start or pos - scope_start > _MAX_CD_SCAN_CHARS:
+        return None
+    if reject_backslashes and "\\" in text[scope_start:pos]:
+        return None
     quote: str | None = None
     quote_pos = -1
     escaped = False
     in_comment = False
     cmd_start = scope_start
-    for idx in range(scope_start, path_start):
+    for idx in range(scope_start, pos):
         ch = text[idx]
         if in_comment:
             if ch == "\n":
@@ -154,9 +152,9 @@ def _is_cd_command_prefix(
         if ch == "#" and (idx == scope_start or text[idx - 1] in " \t\r\n;|&("):
             in_comment = True
             continue
-        if ch == "<" and idx + 1 < path_start and text[idx + 1] == "<":
+        if ch == "<" and idx + 1 < pos and text[idx + 1] == "<":
             # Conservatively reject heredocs/here-strings without a full shell parser.
-            return False
+            return None
         if ch in ("'", '"'):
             quote = ch
             quote_pos = idx
@@ -164,7 +162,26 @@ def _is_cd_command_prefix(
         if ch in ("\n", ";", "&", "|", "("):
             cmd_start = idx + 1
     if escaped or in_comment:
+        return None
+    return cmd_start, quote, quote_pos
+
+
+def _is_cd_command_prefix(
+    text: str,
+    scope_start: int,
+    path_start: int,
+    *,
+    reject_backslashes: bool = False,
+) -> bool:
+    """Return True only when path_start is the direct path argument of an unquoted cd command."""
+    if path_start <= scope_start:
         return False
+    state = _shell_prefix_state(
+        text, scope_start, path_start, reject_backslashes=reject_backslashes
+    )
+    if state is None:
+        return False
+    cmd_start, quote, quote_pos = state
     if quote is not None:
         # Allow a quote only when it wraps the path argument itself (e.g. cd "/path"),
         # never when cd itself sits inside a quoted literal (e.g. echo 'cd /path').
@@ -172,6 +189,46 @@ def _is_cd_command_prefix(
             return False
         return bool(_CD_COMMAND_ONLY_RE.match(text[cmd_start:quote_pos]))
     return bool(_CD_COMMAND_ONLY_RE.match(text[cmd_start:path_start]))
+
+
+def _is_path_assignment_prefix(
+    text: str,
+    scope_start: int,
+    assign_start: int,
+    key_name: str,
+    *,
+    reject_backslashes: bool = False,
+) -> bool:
+    """Return True only when assign_start begins an unquoted shell path assignment."""
+    if not _is_confirmed_path_field_name(key_name):
+        return False
+    state = _shell_prefix_state(
+        text, scope_start, assign_start, reject_backslashes=reject_backslashes
+    )
+    if state is None:
+        return False
+    cmd_start, quote, _quote_pos = state
+    if quote is not None:
+        return False
+    return bool(_ASSIGNMENT_CMD_PREFIX_RE.match(text[cmd_start:assign_start]))
+
+
+def _is_quoted_path_assignment_before(
+    text: str,
+    scope_start: int,
+    literal_start: int,
+    *,
+    reject_backslashes: bool = False,
+) -> bool:
+    """Return True when literal_start is the quoted value of an unquoted shell path assignment."""
+    window_start = max(scope_start, literal_start - 128)
+    match = _PATH_ASSIGNMENT_PREFIX_RE.search(text[window_start:literal_start])
+    if match is None:
+        return False
+    assign_start = window_start + match.start(1)
+    return _is_path_assignment_prefix(
+        text, scope_start, assign_start, match.group(1), reject_backslashes=reject_backslashes
+    )
 
 
 def _narrow_path_segment(
@@ -248,10 +305,15 @@ class _ValueBoundaries:
         *,
         contracts,
         field_name: str | None = None,
+        value_role: str | None = None,
         document_edges: tuple[bool, bool] = (True, True),
     ):
         self.text = text
         self.field_name = field_name
+        if value_role is None:
+            self.value_role = VALUE_ROLE_JSON_VALUE if field_name is not None else VALUE_ROLE_TEXT
+        else:
+            self.value_role = value_role
         self.document_edges = document_edges
         self.strings = StringSpans(text)
         self.scalars = [match.span() for match in _SCALAR.finditer(text)]
@@ -295,24 +357,29 @@ class _ValueBoundaries:
             contract = self._containing(self.contracts, self.contract_starts, start, end)
             if contract is not None:
                 return bounded(*contract)
+        is_plain_text = self.value_role == VALUE_ROLE_TEXT
+        is_json_value = self.value_role == VALUE_ROLE_JSON_VALUE
+        allow_shell_heuristics = self.document_edges[0] and (
+            is_plain_text
+            or (is_json_value and _is_confirmed_command_field_name(self.field_name))
+        )
         literal = self.strings.at(start)
         if literal is not None:
             if literal.content_start <= start < end <= literal.content_end:
-                if label in _PATH_BOUNDED_CREDENTIAL_TYPES:
+                if label in _PATH_BOUNDED_CREDENTIAL_TYPES and self.value_role != VALUE_ROLE_JSON_KEY:
                     is_json_string = self.text[literal.start:literal.content_start] == '"'
-                    json_key = _json_key_before(self.text, literal.start) if is_json_string else None
+                    json_key = (
+                        _json_key_before(self.text, literal.start)
+                        if (is_plain_text and is_json_string)
+                        else None
+                    )
                     whole_literal_confirmed = False
                     if json_key is not None:
                         whole_literal_confirmed = _is_confirmed_path_field_name(json_key)
-                    elif self.field_name is None or _is_confirmed_command_field_name(self.field_name):
+                    elif allow_shell_heuristics:
                         whole_literal_confirmed = (
-                            (
-                                self.document_edges[0]
-                                and _is_cd_command_prefix(self.text, 0, literal.start)
-                            )
-                            or _is_confirmed_path_field_name(
-                                _assignment_key_before(self.text, literal.start)
-                            )
+                            _is_cd_command_prefix(self.text, 0, literal.start)
+                            or _is_quoted_path_assignment_before(self.text, 0, literal.start)
                         )
                     if whole_literal_confirmed:
                         segment = _narrow_path_segment(
@@ -325,7 +392,8 @@ class _ValueBoundaries:
                         if segment is not None:
                             return bounded(*segment)
                     if (
-                        self.document_edges[0]
+                        is_plain_text
+                        and self.document_edges[0]
                         and json_key is not None
                         and _is_confirmed_command_field_name(json_key)
                     ):
@@ -334,22 +402,41 @@ class _ValueBoundaries:
                             inner_scalar is not None
                             and literal.content_start <= inner_scalar[0]
                             and inner_scalar[1] <= literal.content_end
-                            and _is_cd_command_prefix(
+                        ):
+                            narrow_bounds: tuple[int, int] | None = None
+                            if _is_cd_command_prefix(
                                 self.text,
                                 literal.content_start,
                                 inner_scalar[0],
                                 reject_backslashes=True,
-                            )
-                        ):
-                            segment = _narrow_path_segment(
-                                self.text,
-                                inner_scalar[0],
-                                inner_scalar[1],
-                                start,
-                                end,
-                            )
-                            if segment is not None:
-                                return bounded(*segment)
+                            ):
+                                narrow_bounds = (inner_scalar[0], inner_scalar[1])
+                            else:
+                                inner_assignment = _ASSIGNMENT.match(
+                                    self.text, inner_scalar[0], inner_scalar[1]
+                                )
+                                if (
+                                    inner_assignment is not None
+                                    and inner_assignment.end() <= start
+                                    and _is_path_assignment_prefix(
+                                        self.text,
+                                        literal.content_start,
+                                        inner_scalar[0],
+                                        self.text[inner_scalar[0] : inner_assignment.end() - 1],
+                                        reject_backslashes=True,
+                                    )
+                                ):
+                                    narrow_bounds = (inner_assignment.end(), inner_scalar[1])
+                            if narrow_bounds is not None:
+                                segment = _narrow_path_segment(
+                                    self.text,
+                                    narrow_bounds[0],
+                                    narrow_bounds[1],
+                                    start,
+                                    end,
+                                )
+                                if segment is not None:
+                                    return bounded(*segment)
                 return bounded(literal.content_start, literal.content_end)
             return unknown
         scalar = self._containing(self.scalars, self.scalar_starts, start, end)
@@ -382,21 +469,25 @@ class _ValueBoundaries:
                     break
             self.scalar_cache[scalar] = left, right
         left, right = self.scalar_cache[scalar]
-        if label in _PATH_BOUNDED_CREDENTIAL_TYPES and left <= start:
+        if (
+            label in _PATH_BOUNDED_CREDENTIAL_TYPES
+            and left <= start
+            and self.value_role != VALUE_ROLE_JSON_KEY
+        ):
             scalar_confirmed = False
             if (
-                self.field_name is not None
+                is_json_value
                 and all(self.document_edges)
                 and left == 0
                 and right == len(self.text)
             ):
                 scalar_confirmed = _is_confirmed_path_field_name(self.field_name)
-            elif self.field_name is None or _is_confirmed_command_field_name(self.field_name):
+            elif allow_shell_heuristics:
                 if left > scalar[0] and self.text[left - 1] == "=":
-                    scalar_confirmed = _is_confirmed_path_field_name(
-                        self.text[scalar[0] : left - 1]
+                    scalar_confirmed = _is_path_assignment_prefix(
+                        self.text, 0, scalar[0], self.text[scalar[0] : left - 1]
                     )
-                elif left == scalar[0] and self.document_edges[0]:
+                elif left == scalar[0]:
                     scalar_confirmed = _is_cd_command_prefix(self.text, 0, left)
             if scalar_confirmed:
                 segment = _narrow_path_segment(self.text, left, right, start, end)
@@ -411,13 +502,19 @@ def expand_value_spans(
     mode: str,
     *,
     field_name: str | None = None,
+    value_role: str | None = None,
     document_edges: tuple[bool, bool] = (True, True),
 ) -> list[Span]:
     """Preserve input order and duplicates for source-evidence associations."""
     return [
         value.span
         for value in expand_value_spans_with_evidence(
-            text, spans, mode, field_name=field_name, document_edges=document_edges
+            text,
+            spans,
+            mode,
+            field_name=field_name,
+            value_role=value_role,
+            document_edges=document_edges,
         )
     ]
 
@@ -428,6 +525,7 @@ def expand_value_spans_with_evidence(
     mode: str,
     *,
     field_name: str | None = None,
+    value_role: str | None = None,
     document_edges: tuple[bool, bool] = (True, True),
 ) -> list[ValueSpanExpansion]:
     """Use the existing grammar to distinguish bounded values from no-ops."""
@@ -440,6 +538,7 @@ def expand_value_spans_with_evidence(
         text,
         contracts=any(label in CONTRACT_TYPES for _, _, label, _ in spans),
         field_name=field_name,
+        value_role=value_role,
         document_edges=document_edges,
     )
     repaired = []
@@ -454,10 +553,16 @@ def postprocess_spans(
     mode: str,
     *,
     field_name: str | None = None,
+    value_role: str | None = None,
     document_edges: tuple[bool, bool] = (True, True),
 ) -> list[Span]:
     repaired = expand_value_spans(
-        text, spans, mode, field_name=field_name, document_edges=document_edges
+        text,
+        spans,
+        mode,
+        field_name=field_name,
+        value_role=value_role,
+        document_edges=document_edges,
     )
     labels = CREDENTIAL_TYPES | (CONTRACT_TYPES if mode == SPAN_POSTPROCESSING_SECRETS_CONTRACTS else frozenset())
     if mode == SPAN_POSTPROCESSING_NONE or not any(label in labels for _, _, label, _ in spans):

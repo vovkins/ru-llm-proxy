@@ -39,7 +39,7 @@ from .boundary_recheck import (
 from .backend_settings import resolve_backend
 from .work_budget import check_work, remaining_seconds, work_scope
 from .text_processing import TokenWindow, complete_word_edges, normalize_for_ner, plan_token_windows
-from .boundary_values import BoundaryContext, BoundaryValues
+from .boundary_values import BoundaryContext, BoundaryValues, VALUE_ROLE_TEXT
 
 try:
     from model_artifact import (
@@ -763,12 +763,15 @@ class TritonNERRecognizer:
         entities: list[EntityPrediction],
         *,
         field_name: str | None = None,
+        value_role: str = VALUE_ROLE_TEXT,
         document_edges: tuple[bool, bool] = (True, True),
     ) -> list[EntityPrediction]:
         """Repair fragmented or partial spans according to the active profile."""
         pp_kwargs: dict[str, Any] = {}
         if field_name is not None:
             pp_kwargs["field_name"] = field_name
+        if value_role != VALUE_ROLE_TEXT:
+            pp_kwargs["value_role"] = value_role
         if document_edges != (True, True):
             pp_kwargs["document_edges"] = document_edges
         repaired = postprocess_spans(
@@ -1520,6 +1523,7 @@ class TritonNERRecognizer:
                     cancellation_event=cancellation_event, document_edges=document_edges,
                     crosses_json_boolean=crosses_json_boolean,
                     field_name=context.field_name,
+                    value_role=context.value_role,
                 )
                 boundary_results, remaining = self._resolve_boundary_values(
                     normalized, window_merge.cut, context,
@@ -1593,6 +1597,7 @@ class TritonNERRecognizer:
                 normalized.text,
                 entity_predictions,
                 field_name=context.field_name,
+                value_role=context.value_role,
                 document_edges=document_edges,
             )
         except Exception as exc:
@@ -1989,6 +1994,7 @@ class TritonNERRecognizer:
         document_edges: tuple[bool, bool] = (True, True),
         crosses_json_boolean: Callable[[int, int], bool] | None = None,
         field_name: str | None = None,
+        value_role: str = VALUE_ROLE_TEXT,
     ) -> WindowMerge:
         merged = merge_window_predictions(predictions)
         if not merged.cut:
@@ -2003,6 +2009,8 @@ class TritonNERRecognizer:
         expand_kwargs: dict[str, Any] = {}
         if field_name is not None:
             expand_kwargs["field_name"] = field_name
+        if value_role != VALUE_ROLE_TEXT:
+            expand_kwargs["value_role"] = value_role
         if document_edges != (True, True):
             expand_kwargs["document_edges"] = document_edges
         try:

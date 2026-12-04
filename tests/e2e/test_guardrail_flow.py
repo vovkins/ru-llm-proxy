@@ -243,7 +243,7 @@ async def test_path_span_mask_roundtrip_with_provider(
     mapping_id = masked["metadata"]["pii_request_id"]
     mapping = json.loads(store[f"pii_mapping:{mapping_id}"])
     placeholder = f"<{label}_1>"
-    stored_values = mapping["values"] if mapping.get("version") == 3 else mapping
+    stored_values = mapping["values"] if isinstance(mapping.get("values"), dict) else mapping
     assert stored_values == {placeholder: expected_masked}
 
     upstream_text = (

@@ -213,12 +213,25 @@ def check(proxy_url: str, blocked_url: str, capture_url: str, fixture_path: Path
                     else payload["input"][1]
                 )
                 target["arguments"] = source
+                properties = {
+                    key: (
+                        {"type": "object"}
+                        if isinstance(val, dict)
+                        else {"type": "array"}
+                        if isinstance(val, list)
+                        else {"type": "string"}
+                    )
+                    for key, val in expected_obj.items()
+                    if fragment not in key
+                }
+                parameters: dict[str, object] = {"type": "object"}
+                if properties:
+                    parameters["properties"] = properties
+                if len(properties) < len(expected_obj):
+                    parameters["additionalProperties"] = True
                 function = {
                     "name": "inspect",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {key: {"type": "string"} for key in expected_obj},
-                    },
+                    "parameters": parameters,
                 }
                 payload["tools"] = (
                     [{"type": "function", "function": function}]
@@ -246,11 +259,9 @@ def check(proxy_url: str, blocked_url: str, capture_url: str, fixture_path: Path
                     case_id, api, stream, "fragment leaked in JSON arguments", outgoing_args
                 )
                 if narrowed_json:
-                    decoded_values = "\n".join(
-                        v for v in outgoing_args_obj.values() if isinstance(v, str)
-                    )
+                    decoded_blob = json.dumps(outgoing_args_obj, ensure_ascii=False)
                     for segment in safe_segments_json:
-                        assert segment in decoded_values, (
+                        assert segment in decoded_blob, (
                             case_id, api, stream, "safe segment lost in JSON arguments",
                             segment, outgoing_args_obj, outgoing_args,
                         )
