@@ -30,6 +30,7 @@ services:
       UI_USERNAME: smoke
       UI_PASSWORD: smoke-test-only
       STORE_MODEL_IN_DB: "True"
+      PROXY_BATCH_WRITE_AT: "1"
       STORE_PROMPTS_IN_SPEND_LOGS: "${STORE_PROMPTS_IN_SPEND_LOGS:-false}"
       DISABLE_SPEND_LOGS: "${DISABLE_SPEND_LOGS:-false}"
       DISABLE_ERROR_LOGS: "${DISABLE_ERROR_LOGS:-false}"
