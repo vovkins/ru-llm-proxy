@@ -1819,6 +1819,7 @@ def test_analyzer_text_json_key_hardening_comment_non_scalar_and_chunk_boundary(
         # Positive controls: real JSON objects (even with special chars inside prior JSON strings).
         ('{"workdir": "/tmp/example/bravo/file.txt"}', "bravo"),
         ('{"a": "it\'s #1 // /* << (", "workdir": "/tmp/example/bravo/file.txt"}', "bravo"),
+        ('[{"workdir": "/tmp/example/bravo/file.txt"}]', "bravo"),
         ('{"command": "cd /tmp/example/bravo/file.txt"}', "bravo"),
         # Negative controls: JSON examples inside shell/line/block comments, heredoc, or outside {}.
         ('# {"workdir": "/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
@@ -1828,6 +1829,15 @@ def test_analyzer_text_json_key_hardening_comment_non_scalar_and_chunk_boundary(
         ('/* {"workdir": "/tmp/example/bravo/file.txt"} */', "/tmp/example/bravo/file.txt"),
         ('cat <<EOF\n{"workdir": "/tmp/example/bravo/file.txt"}\nEOF', "/tmp/example/bravo/file.txt"),
         ('He said "ok", "workdir": "/tmp/example/bravo/file.txt"', "/tmp/example/bravo/file.txt"),
+        # Negative controls: invalid/pseudo-JSON with braces must keep main coverage.
+        ('{не json, "workdir": "/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
+        ('{ "workdir": "/tmp/example/bravo/file.txt"', "/tmp/example/bravo/file.txt"),
+        ('{a: 1, "workdir": "/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
+        ("{'a': 1, \"workdir\": \"/tmp/example/bravo/file.txt\"}", "/tmp/example/bravo/file.txt"),
+        ('{"workdir": "/tmp/example/bravo/file.txt",}', "/tmp/example/bravo/file.txt"),
+        ('{"x": NaN, "workdir": "/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
+        ('{не json, {"workdir": "/tmp/example/bravo/file.txt"}}', "/tmp/example/bravo/file.txt"),
+        ('{не json, "command": "cd /tmp/example/bravo/file.txt"}', "cd /tmp/example/bravo/file.txt"),
     ],
 )
 def test_analyzer_text_json_object_vs_commented_json_example(monkeypatch, text, expected):

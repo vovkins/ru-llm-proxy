@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass
+import json
 import re
 from urllib.parse import urlsplit
 
@@ -79,16 +80,17 @@ def _is_confirmed_command_field_name(name: str | None) -> bool:
     return bool(name and name.strip().lower() in _CONFIRMED_COMMAND_FIELD_NAMES)
 
 
-def _is_uncommented_json_object_position(text: str, pos: int) -> bool:
-    """Verify pos sits inside an open JSON object, outside comments, heredocs, quotes, and parens."""
+def _enclosing_json_container_start(text: str, pos: int) -> int | None:
+    """Return outermost JSON container start enclosing pos when outside comments/heredocs/quotes/parens."""
     if pos <= 0 or pos > _MAX_CD_SCAN_CHARS:
-        return False
+        return None
     quote: str | None = None
     escaped = False
     line_comment = False
     block_comment = False
     paren_depth = 0
-    brace_depth = 0
+    container_depth = 0
+    outer_start = -1
     idx = 0
     while idx < pos:
         ch = text[idx]
@@ -137,7 +139,7 @@ def _is_uncommented_json_object_position(text: str, pos: int) -> bool:
                 idx += 2
                 continue
         if ch == "`" or (ch == "<" and idx + 1 < pos and text[idx + 1] == "<"):
-            return False
+            return None
         if ch in ("'", '"'):
             quote = ch
         elif ch == "(":
@@ -145,33 +147,33 @@ def _is_uncommented_json_object_position(text: str, pos: int) -> bool:
         elif ch == ")":
             if paren_depth > 0:
                 paren_depth -= 1
-        elif ch == "{":
-            brace_depth += 1
-        elif ch == "}":
-            if brace_depth > 0:
-                brace_depth -= 1
+        elif ch in ("{", "["):
+            if container_depth == 0:
+                outer_start = idx
+            container_depth += 1
+        elif ch in ("}", "]"):
+            if container_depth > 0:
+                container_depth -= 1
+                if container_depth == 0:
+                    outer_start = -1
         idx += 1
-    return (
-        not escaped
-        and quote is None
-        and not line_comment
-        and not block_comment
-        and paren_depth == 0
-        and brace_depth > 0
-    )
+    if (
+        escaped
+        or quote is not None
+        or line_comment
+        or block_comment
+        or paren_depth != 0
+        or container_depth <= 0
+        or outer_start < 0
+    ):
+        return None
+    return outer_start
 
 
-def _json_key_before(text: str, pos: int) -> str | None:
+def _json_key_prefix_before(text: str, pos: int) -> str | None:
     prefix_window = text[max(0, pos - 128) : pos]
     match = _JSON_KEY_PREFIX_RE.search(prefix_window)
-    if match is None:
-        return None
-    key = match.group(1)
-    if not (_is_confirmed_path_field_name(key) or _is_confirmed_command_field_name(key)):
-        return key
-    if not _is_uncommented_json_object_position(text, pos):
-        return None
-    return key
+    return match.group(1) if match else None
 
 
 def _is_canonical_standard_base64(value: str) -> bool:
@@ -420,6 +422,7 @@ class _ValueBoundaries:
         self.scalars = [match.span() for match in _SCALAR.finditer(text)]
         self.scalar_starts = [start for start, _ in self.scalars]
         self.scalar_cache = {}
+        self._json_container_cache: dict[int, tuple[int, dict[tuple[int, int], str | None]] | None] = {}
         self.uri_values, self.uri_owners = _uri_values(text)
         self.uri_starts = [start for start, _ in self.uri_values]
         self.owner_starts = [start for start, _ in self.uri_owners]
@@ -436,6 +439,51 @@ class _ValueBoundaries:
         if index >= 0 and end <= ranges[index][1]:
             return ranges[index]
         return None
+
+    def _structural_json_key_for_literal(self, literal) -> str | None:
+        """Confirm literal's JSON object key using the repository's structural JSON parser."""
+        candidate = _json_key_prefix_before(self.text, literal.start)
+        if candidate is None:
+            return None
+        if not (_is_confirmed_path_field_name(candidate) or _is_confirmed_command_field_name(candidate)):
+            return candidate
+        container_start = _enclosing_json_container_start(self.text, literal.start)
+        if container_start is None:
+            return None
+        parsed = self._json_container_cache.get(container_start, ...)
+        if parsed is ...:
+            from recognizers.json_strings import JsonArgumentView, MAX_JSON_CHARS, _reject_json_constant
+            parsed = None
+            if len(self.text) - container_start <= MAX_JSON_CHARS:
+                try:
+                    value, container_end = json.JSONDecoder(
+                        parse_constant=_reject_json_constant
+                    ).raw_decode(self.text, container_start)
+                except (ValueError, RecursionError):
+                    value = None
+                    container_end = -1
+                if isinstance(value, (dict, list)) and container_end > container_start:
+                    view = JsonArgumentView.parse(
+                        self.text[container_start:container_end], lambda: None
+                    )
+                    if view is not None:
+                        key_map = {
+                            (
+                                container_start + scalar.source_offsets[0],
+                                container_start + scalar.source_offsets[-1],
+                            ): scalar.key
+                            for scalar in view.scalars
+                            if not scalar.is_key and scalar.key is not None
+                        }
+                        parsed = (container_end, key_map)
+            self._json_container_cache[container_start] = parsed
+        if parsed is None:
+            return None
+        container_end, key_map = parsed
+        if literal.end >= container_end:
+            return None
+        confirmed_key = key_map.get((literal.content_start, literal.content_end))
+        return confirmed_key if confirmed_key == candidate else None
 
     def expand(self, span):
         start, end, label, score = span
@@ -470,7 +518,7 @@ class _ValueBoundaries:
                 if label in _PATH_BOUNDED_CREDENTIAL_TYPES and self.value_role != VALUE_ROLE_JSON_KEY:
                     is_json_string = self.text[literal.start:literal.content_start] == '"'
                     json_key = (
-                        _json_key_before(self.text, literal.start)
+                        self._structural_json_key_for_literal(literal)
                         if (is_plain_text and is_json_string and self.document_edges[0])
                         else None
                     )
