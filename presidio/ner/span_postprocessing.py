@@ -57,13 +57,13 @@ _CONFIRMED_COMMAND_FIELD_NAMES = frozenset({
     "shell_command",
     "script",
 })
-_JSON_KEY_PREFIX_RE = re.compile(r'"([^"\\]{1,64})"\s*:\s*$')
+_JSON_KEY_PREFIX_RE = re.compile(r'[{,]\s*"([^"\\]{1,64})"\s*:\s*$')
 _CD_COMMAND_ONLY_RE = re.compile(
     r"^\s*(?:builtin\s+)?cd(?:\s+(?:-[LPe@]+|--))*\s+$"
 )
 _ASSIGNMENT_CMD_PREFIX_RE = re.compile(r"^\s*(?:export\s+)?$")
 _PATH_ASSIGNMENT_PREFIX_RE = re.compile(
-    r"(?:^|[\s;|&(])([A-Za-z_][A-Za-z0-9_.-]{0,63})=$"
+    r"(?:^|[\s;|&])([A-Za-z_][A-Za-z0-9_.-]{0,63})=$"
 )
 _STANDARD_BASE64_ONLY_RE = re.compile(r"^[A-Za-z0-9/]+$")
 _CANONICAL_MOD2_TAIL_CHARS = frozenset("AQgw")
@@ -125,6 +125,7 @@ def _shell_prefix_state(
     quote_pos = -1
     escaped = False
     in_comment = False
+    paren_depth = 0
     cmd_start = scope_start
     for idx in range(scope_start, pos):
         ch = text[idx]
@@ -149,7 +150,7 @@ def _shell_prefix_state(
                 quote = None
                 quote_pos = -1
             continue
-        if ch == "#" and (idx == scope_start or text[idx - 1] in " \t\r\n;|&("):
+        if ch == "#" and (idx == scope_start or text[idx - 1] in " \t\r\n;|&"):
             in_comment = True
             continue
         if ch == "<" and idx + 1 < pos and text[idx + 1] == "<":
@@ -159,9 +160,16 @@ def _shell_prefix_state(
             quote = ch
             quote_pos = idx
             continue
-        if ch in ("\n", ";", "&", "|", "("):
+        if ch == "(":
+            paren_depth += 1
+            continue
+        if ch == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+            continue
+        if paren_depth == 0 and ch in ("\n", ";", "&", "|"):
             cmd_start = idx + 1
-    if escaped or in_comment:
+    if escaped or in_comment or paren_depth > 0:
         return None
     return cmd_start, quote, quote_pos
 
@@ -244,7 +252,7 @@ def _narrow_path_segment(
     value = text[left:right]
     if "/" not in value or "\\" in value or "://" in value or "+" in value or "=" in value:
         return None
-    if any(ch in "\r\n\t" for ch in value):
+    if _SCALAR.fullmatch(value) is None:
         return None
     # Give Base64 ambiguity priority over path narrowing, regardless of length or leading '/'.
     if _is_canonical_standard_base64(value):
@@ -370,7 +378,7 @@ class _ValueBoundaries:
                     is_json_string = self.text[literal.start:literal.content_start] == '"'
                     json_key = (
                         _json_key_before(self.text, literal.start)
-                        if (is_plain_text and is_json_string)
+                        if (is_plain_text and is_json_string and self.document_edges[0])
                         else None
                     )
                     whole_literal_confirmed = False

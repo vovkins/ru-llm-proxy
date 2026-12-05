@@ -374,7 +374,7 @@ fi
 
 PATH_SPAN_PROJECT="${PROJECT_NAME}-path-span"
 export ANALYZER_IMAGE
-NER_PROXY_CANARIES="87180033dc8e40ce866830b6271c144a,__P4P_23625d837eade307c6c5fb11_1__-B,/alpha/bravo/charly/xxxx,alpha/bravo/charly/delta" \
+NER_PROXY_CANARIES="87180033dc8e40ce866830b6271c144a,__P4P_23625d837eade307c6c5fb11_1__-B,/alpha/bravo/charly/xxxx,alpha/bravo/charly/delta,bravo" \
     docker compose -p "$PATH_SPAN_PROJECT" "${PATH_SPAN_COMPOSE_FILES[@]}" up -d
 
 wait_for_http "http://127.0.0.1:${ANALYZER_PORT}/api/v1/health" "Path-span Analyzer" 120

@@ -1508,9 +1508,10 @@ def test_analyzer_json_arguments_adjacent_roles_and_independent_container_parity
         ("workdir=/tmp/example/bravo/file.txt", "bravo", "bravo"),
         ("export workdir=/tmp/example/bravo/file.txt", "bravo", "bravo"),
         ("true && workdir=/tmp/example/bravo/file.txt", "bravo", "bravo"),
+        ("arr=(a b); workdir=/tmp/example/bravo/file.txt", "bravo", "bravo"),
         ('workdir="/tmp/example/bravo/file.txt"', 'workdir=\\"/tmp/example/bravo/file.txt\\"', "bravo"),
         ("workdir='/tmp/example/bravo/file.txt'", "workdir='/tmp/example/bravo/file.txt'", "bravo"),
-        # Negative controls: comment, single/multi-line quote, heredoc, argument to another command.
+        # Negative controls: comment, single/multi-line quote, heredoc, argument, shell array/parens.
         (
             "# заметка; workdir=/tmp/example/bravo/file.txt",
             "# заметка; workdir=/tmp/example/bravo/file.txt",
@@ -1539,6 +1540,31 @@ def test_analyzer_json_arguments_adjacent_roles_and_independent_container_parity
         (
             "echo workdir=/tmp/example/bravo/file.txt",
             "echo workdir=/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "arr=(workdir=/tmp/example/bravo/file.txt)",
+            "arr=(workdir=/tmp/example/bravo/file.txt)",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            'arr=(workdir="/tmp/example/bravo/file.txt")',
+            'arr=(workdir=\\"/tmp/example/bravo/file.txt\\")',
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "arr=(cd /tmp/example/bravo/file.txt)",
+            "arr=(cd /tmp/example/bravo/file.txt)",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "arr=(\n  workdir=/tmp/example/bravo/file.txt\n)",
+            "arr=(\\n  workdir=/tmp/example/bravo/file.txt\\n)",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "func(workdir=/tmp/example/bravo/file.txt)",
+            "func(workdir=/tmp/example/bravo/file.txt)",
             "/tmp/example/bravo/file.txt",
         ),
     ],
@@ -1681,3 +1707,91 @@ def test_window_merge_propagates_value_role_without_narrowing_json_key_or_array(
     assert [(e.start, e.end, text[e.start:e.end]) for e in cmd_merge.complete] == [
         (bravo_start, bravo_end, "bravo")
     ]
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "arr=(workdir=/tmp/example/bravo/file.txt)",
+        'arr=(workdir="/tmp/example/bravo/file.txt")',
+        "arr=(cd /tmp/example/bravo/file.txt)",
+        "arr=(\n  workdir=/tmp/example/bravo/file.txt\n)",
+    ],
+)
+@pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
+def test_analyzer_shell_array_element_preserves_full_path(monkeypatch, script, input_kind):
+    """Shell array elements (single-line or multiline) must not narrow workdir= or cd."""
+    from presidio import analyzer_server as server
+
+    full_path = "/tmp/example/bravo/file.txt"
+    source = (
+        json.dumps({"command": script}, ensure_ascii=False)
+        if input_kind == "json_arguments"
+        else script
+    )
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    response = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source, language="ru", score_threshold=0.35, input_kind=input_kind
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], source[ent["start"]:ent["end"]])
+        for ent in response.entities
+        if ent["entity_type"] == "AUTH_TOKEN"
+    ]
+    exp_start = source.index(full_path)
+    assert matched == [(exp_start, exp_start + len(full_path), "AUTH_TOKEN", full_path)]
+
+
+def test_analyzer_text_json_key_hardening_comment_non_scalar_and_chunk_boundary(monkeypatch):
+    """Text-mode _json_key_before requires JSON object delimiter, scalar value, and real start."""
+    from presidio import analyzer_server as server
+
+    full_path = "/tmp/example/bravo/file.txt"
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    # 1. Comment/prose with bare "workdir": "..." (no JSON '{' or ',') keeps full path.
+    comment_text = f'# заметка "workdir": "{full_path}"'
+    resp_comment = server._analyze_sync(
+        server.AnalyzeRequest(text=comment_text, language="ru", score_threshold=0.35, input_kind="text")
+    )
+    assert [comment_text[e["start"]:e["end"]] for e in resp_comment.entities] == [full_path]
+
+    # 2. Non-scalar workdir string with ';' / whitespace keeps full value in both text & json_arguments.
+    non_scalar = f'{{"workdir":"{full_path}; secret"}}'
+    resp_ns_text = server._analyze_sync(
+        server.AnalyzeRequest(text=non_scalar, language="ru", score_threshold=0.35, input_kind="text")
+    )
+    resp_ns_json = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=non_scalar, language="ru", score_threshold=0.35, input_kind="json_arguments"
+        )
+    )
+    assert [non_scalar[e["start"]:e["end"]] for e in resp_ns_text.entities] == [f"{full_path}; secret"]
+    assert [non_scalar[e["start"]:e["end"]] for e in resp_ns_json.entities] == [full_path]
+
+    # 3. Multiline single-quoted text split across chunks must not narrow "workdir": on chunk 2.
+    orig_plan = server.plan_text_chunks
+    monkeypatch.setattr(
+        server,
+        "plan_text_chunks",
+        lambda text: orig_plan(
+            text, max_chunk_characters=160, overlap_characters=32, boundary_search_characters=24
+        ),
+    )
+    chunked_text = "payload = 'начало\n" + ("обычный текст " * 20) + f'\n{{"workdir": "{full_path}"}}\''
+    assert len(server.plan_text_chunks(chunked_text)) >= 2
+    resp_chunked = server._analyze_sync(
+        server.AnalyzeRequest(text=chunked_text, language="ru", score_threshold=0.35, input_kind="text")
+    )
+    assert [chunked_text[e["start"]:e["end"]] for e in resp_chunked.entities] == [full_path]

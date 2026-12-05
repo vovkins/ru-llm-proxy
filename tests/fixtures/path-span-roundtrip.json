@@ -194,5 +194,15 @@
     "expected_json_arguments": "/tmp/example/bravo/file.txt",
     "narrowed": false,
     "safe_segments_preserved": []
+  },
+  {
+    "id": "shell-array-workdir-assignment",
+    "source": "{\"command\":\"arr=(workdir=/tmp/example/bravo/file.txt)\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "arr=(workdir=/tmp/example/bravo/file.txt)",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
   }
 ]
