@@ -1509,6 +1509,7 @@ def test_analyzer_json_arguments_adjacent_roles_and_independent_container_parity
         ("export workdir=/tmp/example/bravo/file.txt", "bravo", "bravo"),
         ("true && workdir=/tmp/example/bravo/file.txt", "bravo", "bravo"),
         ("arr=(a b); workdir=/tmp/example/bravo/file.txt", "bravo", "bravo"),
+        ('echo "x" >&2 && workdir=/tmp/example/bravo/file.txt', 'echo \\"x\\" >&2 && workdir=/tmp/example/bravo/file.txt', "bravo"),
         ('workdir="/tmp/example/bravo/file.txt"', 'workdir=\\"/tmp/example/bravo/file.txt\\"', "bravo"),
         ("workdir='/tmp/example/bravo/file.txt'", "workdir='/tmp/example/bravo/file.txt'", "bravo"),
         # Negative controls: comment, single/multi-line quote, heredoc, argument, shell array/parens.
@@ -1565,6 +1566,21 @@ def test_analyzer_json_arguments_adjacent_roles_and_independent_container_parity
         (
             "func(workdir=/tmp/example/bravo/file.txt)",
             "func(workdir=/tmp/example/bravo/file.txt)",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "echo `заметка\nworkdir=/tmp/example/bravo/file.txt`",
+            "echo `заметка\\nworkdir=/tmp/example/bravo/file.txt`",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "echo `заметка\ncd /tmp/example/bravo/file.txt`",
+            "echo `заметка\\ncd /tmp/example/bravo/file.txt`",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            'echo "x" >| cd /tmp/example/bravo/file.txt',
+            'echo \\"x\\" >| cd /tmp/example/bravo/file.txt',
             "/tmp/example/bravo/file.txt",
         ),
     ],
@@ -1795,3 +1811,42 @@ def test_analyzer_text_json_key_hardening_comment_non_scalar_and_chunk_boundary(
         server.AnalyzeRequest(text=chunked_text, language="ru", score_threshold=0.35, input_kind="text")
     )
     assert [chunked_text[e["start"]:e["end"]] for e in resp_chunked.entities] == [full_path]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        # Positive controls: real JSON objects (even with special chars inside prior JSON strings).
+        ('{"workdir": "/tmp/example/bravo/file.txt"}', "bravo"),
+        ('{"a": "it\'s #1 // /* << (", "workdir": "/tmp/example/bravo/file.txt"}', "bravo"),
+        ('{"command": "cd /tmp/example/bravo/file.txt"}', "bravo"),
+        # Negative controls: JSON examples inside shell/line/block comments, heredoc, or outside {}.
+        ('# {"workdir": "/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
+        ('# пример {"workdir": "/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
+        ('# {"command": "cd /tmp/example/bravo/file.txt"}', "cd /tmp/example/bravo/file.txt"),
+        ('// {"workdir": "/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
+        ('/* {"workdir": "/tmp/example/bravo/file.txt"} */', "/tmp/example/bravo/file.txt"),
+        ('cat <<EOF\n{"workdir": "/tmp/example/bravo/file.txt"}\nEOF', "/tmp/example/bravo/file.txt"),
+        ('He said "ok", "workdir": "/tmp/example/bravo/file.txt"', "/tmp/example/bravo/file.txt"),
+    ],
+)
+def test_analyzer_text_json_object_vs_commented_json_example(monkeypatch, text, expected):
+    """Real JSON in plain text narrows; JSON examples inside comments/heredoc/prose keep wide mask."""
+    from presidio import analyzer_server as server
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    response = server._analyze_sync(
+        server.AnalyzeRequest(text=text, language="ru", score_threshold=0.35, input_kind="text")
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], text[ent["start"]:ent["end"]])
+        for ent in response.entities
+        if ent["entity_type"] == "AUTH_TOKEN"
+    ]
+    exp_start = text.index(expected)
+    assert matched == [(exp_start, exp_start + len(expected), "AUTH_TOKEN", expected)]

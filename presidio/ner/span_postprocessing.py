@@ -79,10 +79,99 @@ def _is_confirmed_command_field_name(name: str | None) -> bool:
     return bool(name and name.strip().lower() in _CONFIRMED_COMMAND_FIELD_NAMES)
 
 
+def _is_uncommented_json_object_position(text: str, pos: int) -> bool:
+    """Verify pos sits inside an open JSON object, outside comments, heredocs, quotes, and parens."""
+    if pos <= 0 or pos > _MAX_CD_SCAN_CHARS:
+        return False
+    quote: str | None = None
+    escaped = False
+    line_comment = False
+    block_comment = False
+    paren_depth = 0
+    brace_depth = 0
+    idx = 0
+    while idx < pos:
+        ch = text[idx]
+        if line_comment:
+            if ch == "\n":
+                line_comment = False
+            idx += 1
+            continue
+        if block_comment:
+            if ch == "*" and idx + 1 < pos and text[idx + 1] == "/":
+                block_comment = False
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if escaped:
+            escaped = False
+            idx += 1
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            idx += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            idx += 1
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+            idx += 1
+            continue
+        if ch == "#" and (idx == 0 or text[idx - 1] in " \t\r\n;|&"):
+            line_comment = True
+            idx += 1
+            continue
+        if ch == "/" and idx + 1 < pos:
+            nxt = text[idx + 1]
+            if nxt == "/" and (idx == 0 or text[idx - 1] in " \t\r\n;|&"):
+                line_comment = True
+                idx += 2
+                continue
+            if nxt == "*":
+                block_comment = True
+                idx += 2
+                continue
+        if ch == "`" or (ch == "<" and idx + 1 < pos and text[idx + 1] == "<"):
+            return False
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+        idx += 1
+    return (
+        not escaped
+        and quote is None
+        and not line_comment
+        and not block_comment
+        and paren_depth == 0
+        and brace_depth > 0
+    )
+
+
 def _json_key_before(text: str, pos: int) -> str | None:
     prefix_window = text[max(0, pos - 128) : pos]
     match = _JSON_KEY_PREFIX_RE.search(prefix_window)
-    return match.group(1) if match else None
+    if match is None:
+        return None
+    key = match.group(1)
+    if not (_is_confirmed_path_field_name(key) or _is_confirmed_command_field_name(key)):
+        return key
+    if not _is_uncommented_json_object_position(text, pos):
+        return None
+    return key
 
 
 def _is_canonical_standard_base64(value: str) -> bool:
@@ -149,12 +238,14 @@ def _shell_prefix_state(
             if ch == '"':
                 quote = None
                 quote_pos = -1
+            elif ch == "`":
+                return None
             continue
         if ch == "#" and (idx == scope_start or text[idx - 1] in " \t\r\n;|&"):
             in_comment = True
             continue
-        if ch == "<" and idx + 1 < pos and text[idx + 1] == "<":
-            # Conservatively reject heredocs/here-strings without a full shell parser.
+        if ch == "`" or (ch == "<" and idx + 1 < pos and text[idx + 1] == "<"):
+            # Conservatively reject backticks and heredocs/here-strings without a full shell parser.
             return None
         if ch in ("'", '"'):
             quote = ch
@@ -168,6 +259,8 @@ def _shell_prefix_state(
                 paren_depth -= 1
             continue
         if paren_depth == 0 and ch in ("\n", ";", "&", "|"):
+            if ch in ("&", "|") and idx > scope_start and text[idx - 1] in ("<", ">"):
+                continue
             cmd_start = idx + 1
     if escaped or in_comment or paren_depth > 0:
         return None
