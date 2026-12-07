@@ -51,6 +51,10 @@ ECHO_FIRST_PII_PLACEHOLDER = os.getenv(
     "MOCK_ECHO_FIRST_PII_PLACEHOLDER",
     "false",
 ).lower() in {"1", "true", "yes"}
+CAPTURE_PROVIDER_TEXTS = os.getenv(
+    "MOCK_CAPTURE_PROVIDER_TEXTS",
+    "false",
+).lower() in {"1", "true", "yes"}
 RESPONSE_DELAY_SECONDS = float(os.getenv("MOCK_RESPONSE_DELAY_SECONDS", "0"))
 STREAM_HOLD_SECONDS = float(os.getenv("MOCK_STREAM_HOLD_SECONDS", "0"))
 FAILURE_DELAY_SECONDS = float(os.getenv("MOCK_FAILURE_DELAY_SECONDS", "3"))
@@ -80,6 +84,7 @@ CAPTURE = {
     "provider_encrypted_content_sha256": [],
     "provider_saw_e9_raw_phone": False,
     "provider_native_arguments": [],
+    "provider_captured_texts": [],
 }
 CAPTURE_LOCK = threading.Lock()
 CONTROL_PATTERN = re.compile(r"DISCONNECT_CASE_([a-f0-9]{16})")
@@ -297,6 +302,8 @@ def _record_provider_payload(path, payload):
             _text_contains(payload, phone) for phone in (RAW_PHONE, "+79039876543", "+79030000001"))
         if _text_contains(payload, 'JSON_NUMBER_ECHO'):
             CAPTURE['provider_native_arguments'].extend(_native_argument_strings(payload))
+        if CAPTURE_PROVIDER_TEXTS:
+            CAPTURE['provider_captured_texts'].append(json.dumps(payload, ensure_ascii=False))
 
 
 def _failure_mode(payload) -> str | None:

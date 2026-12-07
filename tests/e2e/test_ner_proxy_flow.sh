@@ -35,11 +35,19 @@ export NER_PROXY_BLOCK_PORT="$BLOCK_PORT"
 export NER_PROXY_ANALYZER_PORT="$ANALYZER_PORT"
 export NER_PROXY_CAPTURE_PORT="$CAPTURE_PORT"
 
+PATH_SPAN_PROJECT=""
+PATH_SPAN_COMPOSE_FILES=(-f "$COMPOSE_FILE" -f "$ROOT_DIR/tests/e2e/docker-compose.ner-proxy-path-span.yml")
 tmp_dir="$(mktemp -d)"
 cleanup() {
     local status=$?
     trap - EXIT INT TERM HUP
     local cleaned=true
+    if [ -n "$PATH_SPAN_PROJECT" ]; then
+        if ! docker compose -p "$PATH_SPAN_PROJECT" "${PATH_SPAN_COMPOSE_FILES[@]}" down -v --remove-orphans >/dev/null 2>&1; then
+            cleaned=false
+            status=1
+        fi
+    fi
     if ! docker compose -p "$PROJECT_NAME" "${COMPOSE_FILES[@]}" down -v --remove-orphans >/dev/null 2>&1; then
         cleaned=false
         status=1
@@ -352,6 +360,28 @@ if ! python3 "$ROOT_DIR/tests/e2e/dkb_corpus_checks.py" \
     checks_status=1
 fi
 if ! python3 "$ROOT_DIR/tests/e2e/ner_protocol_checks.py" \
+    --proxy-url "http://127.0.0.1:${MASK_PORT}" \
+    --block-proxy-url "http://127.0.0.1:${BLOCK_PORT}" \
+    --capture-url "http://127.0.0.1:${CAPTURE_PORT}"; then
+    checks_status=1
+fi
+
+# Tear down the real-Triton stack so the mandatory fixed-inference path-span pass
+# can reuse the same ports with the exact same Analyzer, LiteLLM, Redis, and mock provider.
+if ! docker compose -p "$PROJECT_NAME" "${COMPOSE_FILES[@]}" down -v --remove-orphans >/dev/null 2>&1; then
+    checks_status=1
+fi
+
+PATH_SPAN_PROJECT="${PROJECT_NAME}-path-span"
+export ANALYZER_IMAGE
+NER_PROXY_CANARIES="87180033dc8e40ce866830b6271c144a,__P4P_23625d837eade307c6c5fb11_1__-B,/alpha/bravo/charly/xxxx,alpha/bravo/charly/delta,bravo" \
+    docker compose -p "$PATH_SPAN_PROJECT" "${PATH_SPAN_COMPOSE_FILES[@]}" up -d
+
+wait_for_http "http://127.0.0.1:${ANALYZER_PORT}/api/v1/health" "Path-span Analyzer" 120
+wait_for_http "http://127.0.0.1:${MASK_PORT}/health/liveliness" "Path-span mask proxy"
+wait_for_http "http://127.0.0.1:${BLOCK_PORT}/health/liveliness" "Path-span block proxy"
+
+if ! python3 "$ROOT_DIR/tests/e2e/check_path_span_proxy.py" \
     --proxy-url "http://127.0.0.1:${MASK_PORT}" \
     --block-proxy-url "http://127.0.0.1:${BLOCK_PORT}" \
     --capture-url "http://127.0.0.1:${CAPTURE_PORT}"; then
