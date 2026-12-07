@@ -147,14 +147,19 @@ def check(proxy_url: str, blocked_url: str, capture_url: str, fixture_path: Path
         label = case["label"]
         placeholder = f"<{label}_1>"
         expected_text = case["expected_text"]
-        expected_json_args = case["expected_json_arguments"]
+        text_only = bool(case.get("text_only", False))
+        expected_json_args = case.get("expected_json_arguments")
         narrowed = bool(case["narrowed"])
         safe_segments = tuple(case["safe_segments_preserved"])
         narrowed_json = bool(case.get("narrowed_json_arguments", narrowed))
         safe_segments_json = tuple(case.get("safe_segments_preserved_json_arguments", safe_segments))
-        expected_obj = json.loads(source)
         expected_masked_text = source.replace(expected_text, placeholder, 1)
-        expected_masked_json_obj = json.loads(source.replace(expected_json_args, placeholder, 1))
+        expected_obj = None if text_only else json.loads(source)
+        expected_masked_json_obj = (
+            None
+            if text_only
+            else json.loads(source.replace(expected_json_args, placeholder, 1))
+        )
 
         # 1. Plain text messages across chat/completions and responses (non-stream & stream).
         for api in ("chat/completions", "responses"):
@@ -200,6 +205,9 @@ def check(proxy_url: str, blocked_url: str, capture_url: str, fixture_path: Path
                     forbidden=(expected_text, fragment),
                 )
                 counts["text_block"] += 1
+
+        if text_only:
+            continue
 
         # 2. JSON tool-call arguments (input_kind="json_arguments") across chat/completions and responses.
         for api in ("chat/completions", "responses"):

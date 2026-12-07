@@ -1821,7 +1821,12 @@ def test_analyzer_text_json_key_hardening_comment_non_scalar_and_chunk_boundary(
         ('{"a": "it\'s #1 // /* << (", "workdir": "/tmp/example/bravo/file.txt"}', "bravo"),
         ('[{"workdir": "/tmp/example/bravo/file.txt"}]', "bravo"),
         ('{"command": "cd /tmp/example/bravo/file.txt"}', "bravo"),
-        # Negative controls: JSON examples inside shell/line/block comments, heredoc, or outside {}.
+        # Negative controls: JSON examples inside HTML/shell/line/block/SQL/Markdown comments or prose.
+        ('<!-- {"workdir":"/tmp/example/bravo/file.txt"} -->', "/tmp/example/bravo/file.txt"),
+        ('<!-- note --> {"workdir":"/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
+        ('-- {"workdir": "/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
+        ('> {"workdir": "/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
+        ('Пример: {"workdir": "/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
         ('# {"workdir": "/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
         ('# пример {"workdir": "/tmp/example/bravo/file.txt"}', "/tmp/example/bravo/file.txt"),
         ('# {"command": "cd /tmp/example/bravo/file.txt"}', "cd /tmp/example/bravo/file.txt"),
@@ -1860,3 +1865,207 @@ def test_analyzer_text_json_object_vs_commented_json_example(monkeypatch, text, 
     ]
     exp_start = text.index(expected)
     assert matched == [(exp_start, exp_start + len(expected), "AUTH_TOKEN", expected)]
+
+
+@pytest.mark.parametrize(
+    "script,expected_plain,expected_json_args",
+    [
+        # Positive controls: direct cd, closed quoted cd, unambiguous workdir=.
+        ("cd /tmp/example/bravo/file.txt", "bravo", "bravo"),
+        ("cd '/tmp/example/bravo/file.txt'", "bravo", "bravo"),
+        ('cd "/tmp/example/bravo/file.txt" && pwd', "bravo", "bravo"),
+        ("workdir=/tmp/example/bravo/file.txt", "bravo", "bravo"),
+        ("workdir='/tmp/example/bravo/file.txt'", "bravo", "bravo"),
+        # Negative controls: multiline ${...}, $'...', unclosed {...}, truncated quotes, suffix concat.
+        (
+            "echo ${VAR:-\nworkdir=/tmp/example/bravo/file.txt}",
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            'echo "${VAR:-\nworkdir=/tmp/example/bravo/file.txt}"',
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "echo ${VAR:-\ncd /tmp/example/bravo/file.txt}",
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            'echo "${VAR:-\ncd /tmp/example/bravo/file.txt}"',
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "echo $'заметка\nworkdir=/tmp/example/bravo/file.txt'",
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "{ echo a\nworkdir=/tmp/example/bravo/file.txt; }",
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "cd '/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            'cd "/tmp/example/bravo/file.txt',
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "cd '/tmp/example/bravo/file.txt && pwd",
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "workdir='/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "cd '/tmp/example/bravo/file.txt'suffix",
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+    ],
+)
+@pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
+def test_analyzer_param_expansion_and_truncated_quote_preserve_main_coverage(
+    monkeypatch, script, expected_plain, expected_json_args, input_kind
+):
+    """Parameter expansions and truncated/unclosed quotes must keep wide main coverage."""
+    from presidio import analyzer_server as server
+
+    source = (
+        json.dumps({"command": script}, ensure_ascii=False)
+        if input_kind == "json_arguments"
+        else script
+    )
+    expected = expected_json_args if input_kind == "json_arguments" else expected_plain
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    batched = server._analyze_sync(
+        server.AnalyzeRequest(
+            text=source, language="ru", score_threshold=0.35, input_kind=input_kind
+        )
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], source[ent["start"]:ent["end"]])
+        for ent in batched.entities
+        if ent["entity_type"] == "AUTH_TOKEN"
+    ]
+    exp_start = source.index(expected)
+    assert matched == [(exp_start, exp_start + len(expected), "AUTH_TOKEN", expected)]
+
+    if input_kind == "json_arguments":
+        orig_analyze = recognizer.analyze
+        monkeypatch.setattr(recognizer, "analyze", lambda text, **kw: orig_analyze(text, **kw))
+        sequential = server._analyze_sync(
+            server.AnalyzeRequest(
+                text=source, language="ru", score_threshold=0.35, input_kind="json_arguments"
+            )
+        )
+        assert [(e["start"], e["end"], e["entity_type"]) for e in sequential.entities] == [
+            (e["start"], e["end"], e["entity_type"]) for e in batched.entities
+        ]
+
+
+def test_analyzer_json_command_text_mode_truncated_quote_keeps_full_value(monkeypatch):
+    """Standalone JSON command in text mode must reject truncated cd quote and keep full value."""
+    from presidio import analyzer_server as server
+
+    truncated = '{"command":"cd \'/tmp/example/bravo/file.txt"}'
+    closed = '{"command":"cd \'/tmp/example/bravo/file.txt\'"}'
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    resp_trunc = server._analyze_sync(
+        server.AnalyzeRequest(text=truncated, language="ru", score_threshold=0.35, input_kind="text")
+    )
+    resp_closed = server._analyze_sync(
+        server.AnalyzeRequest(text=closed, language="ru", score_threshold=0.35, input_kind="text")
+    )
+    assert [truncated[e["start"]:e["end"]] for e in resp_trunc.entities] == [
+        "cd '/tmp/example/bravo/file.txt"
+    ]
+    assert [closed[e["start"]:e["end"]] for e in resp_closed.entities] == ["bravo"]
+
+
+@pytest.mark.parametrize(
+    "text,document_edges,expected",
+    [
+        # Positive controls with confirmed closing quote / argument end.
+        ("cd '/tmp/example/bravo/file.txt'", (True, True), "bravo"),
+        ("workdir=/tmp/example/bravo/file.txt && ls", (True, False), "bravo"),
+        # Negative controls: ${...}, truncated quote, artificial right chunk boundary.
+        ("echo ${VAR:-\ncd /tmp/example/bravo/file.txt}", (True, True), "/tmp/example/bravo/file.txt"),
+        ("echo ${VAR:-\nworkdir=/tmp/example/bravo/file.txt}", (True, True), "/tmp/example/bravo/file.txt"),
+        ("cd '/tmp/example/bravo/file.txt", (True, True), "/tmp/example/bravo/file.txt"),
+        ("cd /tmp/example/bravo/file.txt", (True, False), "/tmp/example/bravo/file.txt"),
+        ("workdir=/tmp/example/bravo/file.txt", (True, False), "/tmp/example/bravo/file.txt"),
+        ("cd '/tmp/example/bravo/file.txt'", (True, False), "/tmp/example/bravo/file.txt"),
+    ],
+)
+def test_window_merge_and_right_chunk_edge_preserve_wide_mask(text, document_edges, expected):
+    """Cut-window repair must enforce the same substitution, quote-closure, and right-edge rules."""
+    from ner.boundary_values import VALUE_ROLE_JSON_VALUE
+    from ner.triton_recognizer import EntityPrediction, TritonNERRecognizer, WindowEntityPrediction
+
+    recognizer = TritonNERRecognizer.__new__(TritonNERRecognizer)
+    recognizer._span_postprocessing = "secrets-contracts"
+
+    bravo_start = text.index("bravo")
+    bravo_end = bravo_start + len("bravo")
+    predictions = [
+        WindowEntityPrediction(
+            EntityPrediction("AUTH_TOKEN", bravo_start, bravo_start + 3, 0.91),
+            window_index=0,
+            touches_left_boundary=False,
+            touches_right_boundary=True,
+        ),
+        WindowEntityPrediction(
+            EntityPrediction("AUTH_TOKEN", bravo_start + 1, bravo_end, 0.92),
+            window_index=1,
+            touches_left_boundary=True,
+            touches_right_boundary=False,
+        ),
+    ]
+    merged = recognizer._merge_rechecked_window_predictions(
+        text,
+        predictions,
+        field_name="command",
+        value_role=VALUE_ROLE_JSON_VALUE,
+        document_edges=document_edges,
+    )
+    if document_edges[1] or expected == "bravo":
+        exp_start = text.index(expected)
+        assert [(e.start, e.end, text[e.start:e.end]) for e in merged.complete] == [
+            (exp_start, exp_start + len(expected), expected)
+        ]
+    else:
+        # When touching an artificial right chunk boundary, cut repair must not narrow to bravo.
+        assert all(text[e.start:e.end] != "bravo" for e in merged.complete)
+        # And direct expand_value_spans_with_evidence keeps the full path.
+        expanded = expand_value_spans_with_evidence(
+            text,
+            [(bravo_start, bravo_end, "AUTH_TOKEN", 0.92)],
+            "secrets-contracts",
+            field_name="command",
+            value_role=VALUE_ROLE_JSON_VALUE,
+            document_edges=document_edges,
+        )
+        assert [text[item.span[0]:item.span[1]] for item in expanded] == [expected]

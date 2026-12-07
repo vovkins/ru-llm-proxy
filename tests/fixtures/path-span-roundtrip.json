@@ -204,5 +204,46 @@
     "expected_json_arguments": "/tmp/example/bravo/file.txt",
     "narrowed": false,
     "safe_segments_preserved": []
+  },
+  {
+    "id": "param-expansion-multiline-workdir",
+    "source": "{\"command\":\"echo \\\"${VAR:-\\nworkdir=/tmp/example/bravo/file.txt}\\\"\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "echo \\\"${VAR:-\\nworkdir=/tmp/example/bravo/file.txt}\\\"",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "param-expansion-multiline-cd",
+    "source": "{\"command\":\"echo ${VAR:-\\ncd /tmp/example/bravo/file.txt}\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "echo ${VAR:-\\ncd /tmp/example/bravo/file.txt}",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "truncated-quoted-cd-argument",
+    "source": "{\"command\":\"cd '/tmp/example/bravo/file.txt\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "cd '/tmp/example/bravo/file.txt",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "html-comment-workdir-json",
+    "source": "<!-- {\"workdir\":\"/tmp/example/bravo/file.txt\"} -->",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "/tmp/example/bravo/file.txt",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "text_only": true,
+    "narrowed": false,
+    "safe_segments_preserved": []
   }
 ]

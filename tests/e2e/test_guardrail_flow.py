@@ -249,7 +249,15 @@ async def test_path_span_mask_roundtrip_with_provider(
     upstream_text = (
         masked["messages"][0]["content"] if api == "chat" else masked["input"]
     )
-    upstream_output = upstream_text
+    text_only = bool(case.get("text_only", False))
+    upstream_output = (
+        json.dumps({"text": upstream_text}, ensure_ascii=False)
+        if (text_only and output_kind == "arguments")
+        else upstream_text
+    )
+    expected_args_obj = (
+        {"text": source} if text_only else json.loads(source)
+    )
     pieces = [upstream_output[i : i + 5] for i in range(0, len(upstream_output), 5)]
     events = []
     if api == "chat":
@@ -475,7 +483,7 @@ async def test_path_span_mask_roundtrip_with_provider(
                 for choice in event.choices
                 for call in (choice.delta if stream else choice.message).tool_calls or []
             )
-            assert json.loads(output) == json.loads(source)
+            assert json.loads(output) == expected_args_obj
         else:
             output = "".join(
                 (choice.delta if stream else choice.message).content or ""
@@ -497,8 +505,8 @@ async def test_path_span_mask_roundtrip_with_provider(
             )
         )
         if output_kind == "arguments":
-            assert json.loads(output) == json.loads(source)
-            assert json.loads(final_item["arguments"]) == json.loads(source)
+            assert json.loads(output) == expected_args_obj
+            assert json.loads(final_item["arguments"]) == expected_args_obj
         else:
             assert output == source
 

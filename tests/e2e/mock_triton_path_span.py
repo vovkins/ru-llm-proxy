@@ -127,8 +127,12 @@ def build_inference_rules(tokenizer, fixture_cases: list[dict]) -> dict[tuple[in
         if f"B-{label}" not in LABEL_TO_ID or f"I-{label}" not in LABEL_TO_ID:
             raise ValueError(f"Unsupported NER label in fixture: {label!r}")
         candidates = [source]
-        parsed = json.loads(source)
-        candidates.extend(_iter_json_strings(parsed))
+        try:
+            parsed = json.loads(source)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            candidates.extend(_iter_json_strings(parsed))
         for candidate in candidates:
             if fragment not in candidate:
                 continue

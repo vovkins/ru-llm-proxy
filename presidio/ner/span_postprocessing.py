@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass
-import json
 import re
 from urllib.parse import urlsplit
 
@@ -58,7 +57,6 @@ _CONFIRMED_COMMAND_FIELD_NAMES = frozenset({
     "shell_command",
     "script",
 })
-_JSON_KEY_PREFIX_RE = re.compile(r'[{,]\s*"([^"\\]{1,64})"\s*:\s*$')
 _CD_COMMAND_ONLY_RE = re.compile(
     r"^\s*(?:builtin\s+)?cd(?:\s+(?:-[LPe@]+|--))*\s+$"
 )
@@ -70,6 +68,7 @@ _STANDARD_BASE64_ONLY_RE = re.compile(r"^[A-Za-z0-9/]+$")
 _CANONICAL_MOD2_TAIL_CHARS = frozenset("AQgw")
 _CANONICAL_MOD3_TAIL_CHARS = frozenset("AEIMQUYcgkosw048")
 _MAX_CD_SCAN_CHARS = 4096
+_SHELL_ARG_END_DELIMITERS = frozenset(" \t\r\n;|&")
 
 
 def _is_confirmed_path_field_name(name: str | None) -> bool:
@@ -80,100 +79,20 @@ def _is_confirmed_command_field_name(name: str | None) -> bool:
     return bool(name and name.strip().lower() in _CONFIRMED_COMMAND_FIELD_NAMES)
 
 
-def _enclosing_json_container_start(text: str, pos: int) -> int | None:
-    """Return outermost JSON container start enclosing pos when outside comments/heredocs/quotes/parens."""
-    if pos <= 0 or pos > _MAX_CD_SCAN_CHARS:
-        return None
-    quote: str | None = None
-    escaped = False
-    line_comment = False
-    block_comment = False
-    paren_depth = 0
-    container_depth = 0
-    outer_start = -1
-    idx = 0
-    while idx < pos:
-        ch = text[idx]
-        if line_comment:
-            if ch == "\n":
-                line_comment = False
-            idx += 1
-            continue
-        if block_comment:
-            if ch == "*" and idx + 1 < pos and text[idx + 1] == "/":
-                block_comment = False
-                idx += 2
-                continue
-            idx += 1
-            continue
-        if escaped:
-            escaped = False
-            idx += 1
-            continue
-        if quote == "'":
-            if ch == "'":
-                quote = None
-            idx += 1
-            continue
-        if ch == "\\":
-            escaped = True
-            idx += 1
-            continue
-        if quote == '"':
-            if ch == '"':
-                quote = None
-            idx += 1
-            continue
-        if ch == "#" and (idx == 0 or text[idx - 1] in " \t\r\n;|&"):
-            line_comment = True
-            idx += 1
-            continue
-        if ch == "/" and idx + 1 < pos:
-            nxt = text[idx + 1]
-            if nxt == "/" and (idx == 0 or text[idx - 1] in " \t\r\n;|&"):
-                line_comment = True
-                idx += 2
-                continue
-            if nxt == "*":
-                block_comment = True
-                idx += 2
-                continue
-        if ch == "`" or (ch == "<" and idx + 1 < pos and text[idx + 1] == "<"):
-            return None
-        if ch in ("'", '"'):
-            quote = ch
-        elif ch == "(":
-            paren_depth += 1
-        elif ch == ")":
-            if paren_depth > 0:
-                paren_depth -= 1
-        elif ch in ("{", "["):
-            if container_depth == 0:
-                outer_start = idx
-            container_depth += 1
-        elif ch in ("}", "]"):
-            if container_depth > 0:
-                container_depth -= 1
-                if container_depth == 0:
-                    outer_start = -1
-        idx += 1
-    if (
-        escaped
-        or quote is not None
-        or line_comment
-        or block_comment
-        or paren_depth != 0
-        or container_depth <= 0
-        or outer_start < 0
-    ):
-        return None
-    return outer_start
-
-
-def _json_key_prefix_before(text: str, pos: int) -> str | None:
-    prefix_window = text[max(0, pos - 128) : pos]
-    match = _JSON_KEY_PREFIX_RE.search(prefix_window)
-    return match.group(1) if match else None
+def _has_confirmed_shell_arg_end(
+    text: str,
+    end: int,
+    document_edges: tuple[bool, bool],
+    *,
+    scope_end: int | None = None,
+) -> bool:
+    """Confirm the shell argument actually ends at end (never on an artificial cut or suffix)."""
+    limit = len(text) if scope_end is None else scope_end
+    if end < limit:
+        return text[end] in _SHELL_ARG_END_DELIMITERS
+    if end != limit:
+        return False
+    return True if scope_end is not None else document_edges[1]
 
 
 def _is_canonical_standard_base64(value: str) -> bool:
@@ -203,10 +122,11 @@ def _shell_prefix_state(
     *,
     reject_backslashes: bool = False,
 ) -> tuple[int, str | None, int] | None:
-    """Scan [scope_start, pos) for active shell quote, comment, and heredoc state.
+    """Scan [scope_start, pos) for active shell quote, comment, substitution, and grouping state.
 
     Returns (cmd_start, quote, quote_pos) when outside comments, trailing escapes,
-    and heredocs/here-strings, or None when shell context cannot be safely proved.
+    unsupported substitutions (${, $(, $', $", `, <<), and unclosed grouping ((...), {...}),
+    or None when shell context cannot be safely proved.
     """
     if pos < scope_start or pos - scope_start > _MAX_CD_SCAN_CHARS:
         return None
@@ -217,6 +137,7 @@ def _shell_prefix_state(
     escaped = False
     in_comment = False
     paren_depth = 0
+    brace_depth = 0
     cmd_start = scope_start
     for idx in range(scope_start, pos):
         ch = text[idx]
@@ -236,18 +157,22 @@ def _shell_prefix_state(
         if ch == "\\":
             escaped = True
             continue
+        if ch == "`":
+            # Conservatively reject backticks (outside single quotes) without a full shell parser.
+            return None
+        if ch == "$" and idx + 1 < pos and text[idx + 1] in ("{", "(", "'", '"'):
+            # Conservatively reject ${...}, $(...), $'...', $"..." expansions (even inside "...").
+            return None
         if quote == '"':
             if ch == '"':
                 quote = None
                 quote_pos = -1
-            elif ch == "`":
-                return None
             continue
         if ch == "#" and (idx == scope_start or text[idx - 1] in " \t\r\n;|&"):
             in_comment = True
             continue
-        if ch == "`" or (ch == "<" and idx + 1 < pos and text[idx + 1] == "<"):
-            # Conservatively reject backticks and heredocs/here-strings without a full shell parser.
+        if ch == "<" and idx + 1 < pos and text[idx + 1] == "<":
+            # Conservatively reject heredocs/here-strings without a full shell parser.
             return None
         if ch in ("'", '"'):
             quote = ch
@@ -260,13 +185,44 @@ def _shell_prefix_state(
             if paren_depth > 0:
                 paren_depth -= 1
             continue
-        if paren_depth == 0 and ch in ("\n", ";", "&", "|"):
+        if ch == "{":
+            brace_depth += 1
+            continue
+        if ch == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+            continue
+        if paren_depth == 0 and brace_depth == 0 and ch in ("\n", ";", "&", "|"):
             if ch in ("&", "|") and idx > scope_start and text[idx - 1] in ("<", ">"):
                 continue
             cmd_start = idx + 1
-    if escaped or in_comment or paren_depth > 0:
+    if escaped or in_comment or paren_depth > 0 or brace_depth > 0:
         return None
     return cmd_start, quote, quote_pos
+
+
+def _cd_command_quote_before(
+    text: str,
+    scope_start: int,
+    path_start: int,
+    *,
+    reject_backslashes: bool = False,
+    allow_open_quote: bool = False,
+) -> tuple[bool, str | None]:
+    """Return (True, quote_char) only when path_start is a direct argument of an unquoted cd."""
+    if path_start <= scope_start:
+        return False, None
+    state = _shell_prefix_state(
+        text, scope_start, path_start, reject_backslashes=reject_backslashes
+    )
+    if state is None:
+        return False, None
+    cmd_start, quote, quote_pos = state
+    if quote is not None:
+        if not allow_open_quote or quote_pos != path_start - 1:
+            return False, None
+        return bool(_CD_COMMAND_ONLY_RE.match(text[cmd_start:quote_pos])), quote
+    return bool(_CD_COMMAND_ONLY_RE.match(text[cmd_start:path_start])), None
 
 
 def _is_cd_command_prefix(
@@ -276,22 +232,15 @@ def _is_cd_command_prefix(
     *,
     reject_backslashes: bool = False,
 ) -> bool:
-    """Return True only when path_start is the direct path argument of an unquoted cd command."""
-    if path_start <= scope_start:
-        return False
-    state = _shell_prefix_state(
-        text, scope_start, path_start, reject_backslashes=reject_backslashes
+    """Return True only when path_start is preceded by an unquoted cd command with closed quotes."""
+    matched, _quote = _cd_command_quote_before(
+        text,
+        scope_start,
+        path_start,
+        reject_backslashes=reject_backslashes,
+        allow_open_quote=False,
     )
-    if state is None:
-        return False
-    cmd_start, quote, quote_pos = state
-    if quote is not None:
-        # Allow a quote only when it wraps the path argument itself (e.g. cd "/path"),
-        # never when cd itself sits inside a quoted literal (e.g. echo 'cd /path').
-        if quote_pos != path_start - 1:
-            return False
-        return bool(_CD_COMMAND_ONLY_RE.match(text[cmd_start:quote_pos]))
-    return bool(_CD_COMMAND_ONLY_RE.match(text[cmd_start:path_start]))
+    return matched
 
 
 def _is_path_assignment_prefix(
@@ -422,7 +371,7 @@ class _ValueBoundaries:
         self.scalars = [match.span() for match in _SCALAR.finditer(text)]
         self.scalar_starts = [start for start, _ in self.scalars]
         self.scalar_cache = {}
-        self._json_container_cache: dict[int, tuple[int, dict[tuple[int, int], str | None]] | None] = {}
+        self._standalone_json_keys: dict[tuple[int, int], str] | None = None
         self.uri_values, self.uri_owners = _uri_values(text)
         self.uri_starts = [start for start, _ in self.uri_values]
         self.owner_starts = [start for start, _ in self.uri_owners]
@@ -440,50 +389,23 @@ class _ValueBoundaries:
             return ranges[index]
         return None
 
-    def _structural_json_key_for_literal(self, literal) -> str | None:
-        """Confirm literal's JSON object key using the repository's structural JSON parser."""
-        candidate = _json_key_prefix_before(self.text, literal.start)
-        if candidate is None:
+    def _standalone_json_key_for_literal(self, literal) -> str | None:
+        """Confirm literal's JSON key only when the whole text is standalone valid JSON."""
+        if not all(self.document_edges):
             return None
-        if not (_is_confirmed_path_field_name(candidate) or _is_confirmed_command_field_name(candidate)):
-            return candidate
-        container_start = _enclosing_json_container_start(self.text, literal.start)
-        if container_start is None:
-            return None
-        parsed = self._json_container_cache.get(container_start, ...)
-        if parsed is ...:
-            from recognizers.json_strings import JsonArgumentView, MAX_JSON_CHARS, _reject_json_constant
-            parsed = None
-            if len(self.text) - container_start <= MAX_JSON_CHARS:
-                try:
-                    value, container_end = json.JSONDecoder(
-                        parse_constant=_reject_json_constant
-                    ).raw_decode(self.text, container_start)
-                except (ValueError, RecursionError):
-                    value = None
-                    container_end = -1
-                if isinstance(value, (dict, list)) and container_end > container_start:
-                    view = JsonArgumentView.parse(
-                        self.text[container_start:container_end], lambda: None
-                    )
-                    if view is not None:
-                        key_map = {
-                            (
-                                container_start + scalar.source_offsets[0],
-                                container_start + scalar.source_offsets[-1],
-                            ): scalar.key
-                            for scalar in view.scalars
-                            if not scalar.is_key and scalar.key is not None
-                        }
-                        parsed = (container_end, key_map)
-            self._json_container_cache[container_start] = parsed
-        if parsed is None:
-            return None
-        container_end, key_map = parsed
-        if literal.end >= container_end:
-            return None
-        confirmed_key = key_map.get((literal.content_start, literal.content_end))
-        return confirmed_key if confirmed_key == candidate else None
+        if self._standalone_json_keys is None:
+            from recognizers.json_strings import JsonArgumentView, MAX_JSON_CHARS
+            keys: dict[tuple[int, int], str] = {}
+            if len(self.text) <= MAX_JSON_CHARS:
+                view = JsonArgumentView.parse(self.text, lambda: None)
+                if view is not None:
+                    keys = {
+                        (scalar.source_offsets[0], scalar.source_offsets[-1]): scalar.key
+                        for scalar in view.scalars
+                        if not scalar.is_key and scalar.key is not None
+                    }
+            self._standalone_json_keys = keys
+        return self._standalone_json_keys.get((literal.content_start, literal.content_end))
 
     def expand(self, span):
         start, end, label, score = span
@@ -518,14 +440,16 @@ class _ValueBoundaries:
                 if label in _PATH_BOUNDED_CREDENTIAL_TYPES and self.value_role != VALUE_ROLE_JSON_KEY:
                     is_json_string = self.text[literal.start:literal.content_start] == '"'
                     json_key = (
-                        self._structural_json_key_for_literal(literal)
-                        if (is_plain_text and is_json_string and self.document_edges[0])
+                        self._standalone_json_key_for_literal(literal)
+                        if (is_plain_text and is_json_string)
                         else None
                     )
                     whole_literal_confirmed = False
                     if json_key is not None:
                         whole_literal_confirmed = _is_confirmed_path_field_name(json_key)
-                    elif allow_shell_heuristics:
+                    elif allow_shell_heuristics and _has_confirmed_shell_arg_end(
+                        self.text, literal.end, self.document_edges
+                    ):
                         whole_literal_confirmed = (
                             _is_cd_command_prefix(self.text, 0, literal.start)
                             or _is_quoted_path_assignment_before(self.text, 0, literal.start)
@@ -542,7 +466,7 @@ class _ValueBoundaries:
                             return bounded(*segment)
                     if (
                         is_plain_text
-                        and self.document_edges[0]
+                        and all(self.document_edges)
                         and json_key is not None
                         and _is_confirmed_command_field_name(json_key)
                     ):
@@ -553,13 +477,33 @@ class _ValueBoundaries:
                             and inner_scalar[1] <= literal.content_end
                         ):
                             narrow_bounds: tuple[int, int] | None = None
-                            if _is_cd_command_prefix(
+                            cd_matched, cd_quote = _cd_command_quote_before(
                                 self.text,
                                 literal.content_start,
                                 inner_scalar[0],
                                 reject_backslashes=True,
-                            ):
-                                narrow_bounds = (inner_scalar[0], inner_scalar[1])
+                                allow_open_quote=True,
+                            )
+                            if cd_matched:
+                                if cd_quote is not None:
+                                    if (
+                                        inner_scalar[1] < literal.content_end
+                                        and self.text[inner_scalar[1]] == cd_quote
+                                        and _has_confirmed_shell_arg_end(
+                                            self.text,
+                                            inner_scalar[1] + 1,
+                                            self.document_edges,
+                                            scope_end=literal.content_end,
+                                        )
+                                    ):
+                                        narrow_bounds = (inner_scalar[0], inner_scalar[1])
+                                elif _has_confirmed_shell_arg_end(
+                                    self.text,
+                                    inner_scalar[1],
+                                    self.document_edges,
+                                    scope_end=literal.content_end,
+                                ):
+                                    narrow_bounds = (inner_scalar[0], inner_scalar[1])
                             else:
                                 inner_assignment = _ASSIGNMENT.match(
                                     self.text, inner_scalar[0], inner_scalar[1]
@@ -567,6 +511,12 @@ class _ValueBoundaries:
                                 if (
                                     inner_assignment is not None
                                     and inner_assignment.end() <= start
+                                    and _has_confirmed_shell_arg_end(
+                                        self.text,
+                                        inner_scalar[1],
+                                        self.document_edges,
+                                        scope_end=literal.content_end,
+                                    )
                                     and _is_path_assignment_prefix(
                                         self.text,
                                         literal.content_start,
@@ -633,11 +583,28 @@ class _ValueBoundaries:
                 scalar_confirmed = _is_confirmed_path_field_name(self.field_name)
             elif allow_shell_heuristics:
                 if left > scalar[0] and self.text[left - 1] == "=":
-                    scalar_confirmed = _is_path_assignment_prefix(
+                    scalar_confirmed = _has_confirmed_shell_arg_end(
+                        self.text, right, self.document_edges
+                    ) and _is_path_assignment_prefix(
                         self.text, 0, scalar[0], self.text[scalar[0] : left - 1]
                     )
                 elif left == scalar[0]:
-                    scalar_confirmed = _is_cd_command_prefix(self.text, 0, left)
+                    cd_matched, cd_quote = _cd_command_quote_before(
+                        self.text, 0, left, allow_open_quote=True
+                    )
+                    if cd_matched:
+                        if cd_quote is not None:
+                            scalar_confirmed = (
+                                right < len(self.text)
+                                and self.text[right] == cd_quote
+                                and _has_confirmed_shell_arg_end(
+                                    self.text, right + 1, self.document_edges
+                                )
+                            )
+                        else:
+                            scalar_confirmed = _has_confirmed_shell_arg_end(
+                                self.text, right, self.document_edges
+                            )
             if scalar_confirmed:
                 segment = _narrow_path_segment(self.text, left, right, start, end)
                 if segment is not None:
