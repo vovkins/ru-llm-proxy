@@ -138,6 +138,7 @@ def _shell_prefix_state(
     in_comment = False
     paren_depth = 0
     brace_depth = 0
+    bracket_depth = 0
     cmd_start = scope_start
     for idx in range(scope_start, pos):
         ch = text[idx]
@@ -174,6 +175,15 @@ def _shell_prefix_state(
         if ch == "<" and idx + 1 < pos and text[idx + 1] == "<":
             # Conservatively reject heredocs/here-strings without a full shell parser.
             return None
+        if ch == "<" and text[idx : idx + 4] == "<!--":
+            return None
+        if (
+            ch == "/"
+            and idx + 1 < pos
+            and text[idx + 1] == "*"
+            and not text[cmd_start:idx].strip()
+        ):
+            return None
         if ch in ("'", '"'):
             quote = ch
             quote_pos = idx
@@ -182,21 +192,36 @@ def _shell_prefix_state(
             paren_depth += 1
             continue
         if ch == ")":
-            if paren_depth > 0:
-                paren_depth -= 1
+            if paren_depth == 0:
+                return None
+            paren_depth -= 1
             continue
         if ch == "{":
             brace_depth += 1
             continue
         if ch == "}":
-            if brace_depth > 0:
-                brace_depth -= 1
+            if brace_depth == 0:
+                return None
+            brace_depth -= 1
             continue
-        if paren_depth == 0 and brace_depth == 0 and ch in ("\n", ";", "&", "|"):
+        if ch == "[":
+            bracket_depth += 1
+            continue
+        if ch == "]":
+            if bracket_depth == 0:
+                return None
+            bracket_depth -= 1
+            continue
+        if (
+            paren_depth == 0
+            and brace_depth == 0
+            and bracket_depth == 0
+            and ch in ("\n", ";", "&", "|")
+        ):
             if ch in ("&", "|") and idx > scope_start and text[idx - 1] in ("<", ">"):
                 continue
             cmd_start = idx + 1
-    if escaped or in_comment or paren_depth > 0 or brace_depth > 0:
+    if escaped or in_comment or paren_depth > 0 or brace_depth > 0 or bracket_depth > 0:
         return None
     return cmd_start, quote, quote_pos
 

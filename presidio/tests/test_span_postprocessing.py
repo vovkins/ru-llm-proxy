@@ -1932,6 +1932,26 @@ def test_analyzer_text_json_object_vs_commented_json_example(monkeypatch, text, 
             "/tmp/example/bravo/file.txt",
             "/tmp/example/bravo/file.txt",
         ),
+        (
+            "[[ a == b\nworkdir=/tmp/example/bravo/file.txt ]]",
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "<!--\nworkdir=/tmp/example/bravo/file.txt\n-->",
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            "/*\ncd /tmp/example/bravo/file.txt\n*/",
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
+        (
+            ")\nworkdir=/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+            "/tmp/example/bravo/file.txt",
+        ),
     ],
 )
 @pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
