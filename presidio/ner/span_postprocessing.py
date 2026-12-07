@@ -372,7 +372,16 @@ def _narrow_path_segment(
     if start < left or end > right or "/" in text[start:end]:
         return None
     value = text[left:right]
-    if "/" not in value or "\\" in value or "://" in value or "+" in value or "=" in value:
+    if (
+        "/" not in value
+        or "\\" in value
+        or "://" in value
+        or "+" in value
+        or "=" in value
+        or "|" in value
+        or "&" in value
+        or "$" in value
+    ):
         return None
     if _SCALAR.fullmatch(value) is None:
         return None

@@ -2113,7 +2113,11 @@ def test_window_merge_and_right_chunk_edge_preserve_wide_mask(text, document_edg
         ("строка 1\nworkdir=/tmp/example/bravo/file.txt", "/tmp/example/bravo/file.txt"),
         ("строка 1\ncd /tmp/example/bravo/file.txt", "/tmp/example/bravo/file.txt"),
         ("workdir=/tmp/example/bravo/file.txt && ls", "/tmp/example/bravo/file.txt"),
+        ("workdir=/tmp/example/bravo/file.txt&&ls", "/tmp/example/bravo/file.txt&&ls"),
+        ("workdir=/tmp/example/bravo/file.txt|cat", "/tmp/example/bravo/file.txt|cat"),
         ('cd "/tmp/example/bravo/file.txt" && pwd', "/tmp/example/bravo/file.txt"),
+        ("cd /tmp/example/bravo/file.txt&&pwd", "/tmp/example/bravo/file.txt&&pwd"),
+        ("cd /tmp/example/bravo/file.txt|cat", "/tmp/example/bravo/file.txt|cat"),
     ],
 )
 def test_analyzer_plain_text_shell_narrowing_requires_standalone_command(
@@ -2149,6 +2153,8 @@ def test_analyzer_plain_text_shell_narrowing_requires_standalone_command(
         ("run(); /* workdir=/tmp/example/bravo/file.txt */", (True, True), "/tmp/example/bravo/file.txt"),
         ("foo; workdir=/tmp/example/bravo/file.txt", (True, True), "/tmp/example/bravo/file.txt"),
         ("строка 1\nworkdir=/tmp/example/bravo/file.txt", (True, True), "/tmp/example/bravo/file.txt"),
+        ("workdir=/tmp/example/bravo/file.txt&&ls", (True, True), "/tmp/example/bravo/file.txt&&ls"),
+        ("cd /tmp/example/bravo/file.txt|cat", (True, True), "/tmp/example/bravo/file.txt|cat"),
         ("workdir=/tmp/example/bravo/file.txt", (False, True), "/tmp/example/bravo/file.txt"),
         ("workdir=/tmp/example/bravo/file.txt", (True, False), "/tmp/example/bravo/file.txt"),
         ("cd '/tmp/example/bravo/file.txt'", (False, True), "/tmp/example/bravo/file.txt"),
