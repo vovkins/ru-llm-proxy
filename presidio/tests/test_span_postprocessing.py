@@ -203,14 +203,14 @@ def test_disabled_or_unhandled_expansion_keeps_order_and_duplicates(mode, kind):
             "workdir",
         ),
         (
-            "cd /Users/dev/Documents/projects/development/__P4P_23625d837eade307c6c5fb11_1__-B || exit",
+            "cd /Users/dev/Documents/projects/development/__P4P_23625d837eade307c6c5fb11_1__-B",
             "d837eade307c6c5fb11",
             "AUTH_TOKEN",
             "__P4P_23625d837eade307c6c5fb11_1__-B",
             None,
         ),
         (
-            'cd "/Users/dev/Documents/projects/__P4P_23625d837eade307c6c5fb11_1__-B" && pwd',
+            'cd "/Users/dev/Documents/projects/__P4P_23625d837eade307c6c5fb11_1__-B"',
             "d837eade307c6c5fb11",
             "AUTH_TOKEN",
             "__P4P_23625d837eade307c6c5fb11_1__-B",
@@ -1873,9 +1873,11 @@ def test_analyzer_text_json_object_vs_commented_json_example(monkeypatch, text, 
         # Positive controls: direct cd, closed quoted cd, unambiguous workdir=.
         ("cd /tmp/example/bravo/file.txt", "bravo", "bravo"),
         ("cd '/tmp/example/bravo/file.txt'", "bravo", "bravo"),
-        ('cd "/tmp/example/bravo/file.txt" && pwd', "bravo", "bravo"),
+        ('cd "/tmp/example/bravo/file.txt"', "bravo", "bravo"),
+        ('cd "/tmp/example/bravo/file.txt" && pwd', "/tmp/example/bravo/file.txt", "bravo"),
         ("workdir=/tmp/example/bravo/file.txt", "bravo", "bravo"),
         ("workdir='/tmp/example/bravo/file.txt'", "bravo", "bravo"),
+        ("  export workdir=/tmp/example/bravo/file.txt  ", "bravo", "bravo"),
         # Negative controls: multiline ${...}, $'...', unclosed {...}, truncated quotes, suffix concat.
         (
             "echo ${VAR:-\nworkdir=/tmp/example/bravo/file.txt}",
@@ -2086,6 +2088,117 @@ def test_window_merge_and_right_chunk_edge_preserve_wide_mask(text, document_edg
             "secrets-contracts",
             field_name="command",
             value_role=VALUE_ROLE_JSON_VALUE,
+            document_edges=document_edges,
+        )
+        assert [text[item.span[0]:item.span[1]] for item in expanded] == [expected]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        # Positive controls: standalone plain-text cd / workdir= (outer spaces allowed).
+        ("cd /tmp/example/bravo/file.txt", "bravo"),
+        ("  builtin cd -- '/tmp/example/bravo/file.txt'  ", "bravo"),
+        ('  cd "/tmp/example/bravo/file.txt"  ', "bravo"),
+        ("workdir=/tmp/example/bravo/file.txt", "bravo"),
+        ('  export workdir="/tmp/example/bravo/file.txt"  ', "bravo"),
+        ("workdir='/tmp/example/bravo/file.txt'", "bravo"),
+        # Negative controls: code comments, arbitrary text with ';', newlines, compound commands.
+        ("// заметка; workdir=/tmp/example/bravo/file.txt", "/tmp/example/bravo/file.txt"),
+        ("// заметка; cd /tmp/example/bravo/file.txt", "/tmp/example/bravo/file.txt"),
+        ("run(); /* workdir=/tmp/example/bravo/file.txt */", "/tmp/example/bravo/file.txt"),
+        ("run(); /* cd /tmp/example/bravo/file.txt */", "/tmp/example/bravo/file.txt"),
+        ("foo; workdir=/tmp/example/bravo/file.txt", "/tmp/example/bravo/file.txt"),
+        ("foo; cd /tmp/example/bravo/file.txt", "/tmp/example/bravo/file.txt"),
+        ("строка 1\nworkdir=/tmp/example/bravo/file.txt", "/tmp/example/bravo/file.txt"),
+        ("строка 1\ncd /tmp/example/bravo/file.txt", "/tmp/example/bravo/file.txt"),
+        ("workdir=/tmp/example/bravo/file.txt && ls", "/tmp/example/bravo/file.txt"),
+        ('cd "/tmp/example/bravo/file.txt" && pwd', "/tmp/example/bravo/file.txt"),
+    ],
+)
+def test_analyzer_plain_text_shell_narrowing_requires_standalone_command(
+    monkeypatch, text, expected
+):
+    """Plain text narrows shell cd/workdir= only when the entire text is a single standalone command."""
+    from presidio import analyzer_server as server
+
+    recognizer = _make_fixed_inference_recognizer(monkeypatch, "bravo", "AUTH_TOKEN")
+    monkeypatch.setattr(server, "ner_recognizer", recognizer)
+    monkeypatch.setattr(server.analyzer, "analyze", lambda **_: [])
+    monkeypatch.setattr(server, "_analyze_document_base64", lambda _: [])
+    monkeypatch.setattr(server.nlp_engine, "get_supported_languages", lambda: [])
+
+    response = server._analyze_sync(
+        server.AnalyzeRequest(text=text, language="ru", score_threshold=0.35, input_kind="text")
+    )
+    matched = [
+        (ent["start"], ent["end"], ent["entity_type"], text[ent["start"]:ent["end"]])
+        for ent in response.entities
+        if ent["entity_type"] == "AUTH_TOKEN"
+    ]
+    exp_start = text.index(expected)
+    assert matched == [(exp_start, exp_start + len(expected), "AUTH_TOKEN", expected)]
+
+
+@pytest.mark.parametrize(
+    "text,document_edges,expected",
+    [
+        ("cd '/tmp/example/bravo/file.txt'", (True, True), "bravo"),
+        ("workdir=/tmp/example/bravo/file.txt", (True, True), "bravo"),
+        ("// заметка; workdir=/tmp/example/bravo/file.txt", (True, True), "/tmp/example/bravo/file.txt"),
+        ("run(); /* workdir=/tmp/example/bravo/file.txt */", (True, True), "/tmp/example/bravo/file.txt"),
+        ("foo; workdir=/tmp/example/bravo/file.txt", (True, True), "/tmp/example/bravo/file.txt"),
+        ("строка 1\nworkdir=/tmp/example/bravo/file.txt", (True, True), "/tmp/example/bravo/file.txt"),
+        ("workdir=/tmp/example/bravo/file.txt", (False, True), "/tmp/example/bravo/file.txt"),
+        ("workdir=/tmp/example/bravo/file.txt", (True, False), "/tmp/example/bravo/file.txt"),
+        ("cd '/tmp/example/bravo/file.txt'", (False, True), "/tmp/example/bravo/file.txt"),
+        ("cd '/tmp/example/bravo/file.txt'", (True, False), "/tmp/example/bravo/file.txt"),
+    ],
+)
+def test_window_merge_plain_text_requires_whole_standalone_command(
+    text, document_edges, expected
+):
+    """Cut-window repair in plain text uses the exact same standalone whole-text shell rule."""
+    from ner.boundary_values import VALUE_ROLE_TEXT
+    from ner.triton_recognizer import EntityPrediction, TritonNERRecognizer, WindowEntityPrediction
+
+    recognizer = TritonNERRecognizer.__new__(TritonNERRecognizer)
+    recognizer._span_postprocessing = "secrets-contracts"
+
+    bravo_start = text.index("bravo")
+    bravo_end = bravo_start + len("bravo")
+    predictions = [
+        WindowEntityPrediction(
+            EntityPrediction("AUTH_TOKEN", bravo_start, bravo_start + 3, 0.91),
+            window_index=0,
+            touches_left_boundary=False,
+            touches_right_boundary=True,
+        ),
+        WindowEntityPrediction(
+            EntityPrediction("AUTH_TOKEN", bravo_start + 1, bravo_end, 0.92),
+            window_index=1,
+            touches_left_boundary=True,
+            touches_right_boundary=False,
+        ),
+    ]
+    merged = recognizer._merge_rechecked_window_predictions(
+        text,
+        predictions,
+        value_role=VALUE_ROLE_TEXT,
+        document_edges=document_edges,
+    )
+    if all(document_edges):
+        exp_start = text.index(expected)
+        assert [(e.start, e.end, text[e.start:e.end]) for e in merged.complete] == [
+            (exp_start, exp_start + len(expected), expected)
+        ]
+    else:
+        assert all(text[e.start:e.end] != "bravo" for e in merged.complete)
+        expanded = expand_value_spans_with_evidence(
+            text,
+            [(bravo_start, bravo_end, "AUTH_TOKEN", 0.92)],
+            "secrets-contracts",
+            value_role=VALUE_ROLE_TEXT,
             document_edges=document_edges,
         )
         assert [text[item.span[0]:item.span[1]] for item in expanded] == [expected]

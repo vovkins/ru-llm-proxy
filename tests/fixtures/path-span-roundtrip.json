@@ -271,5 +271,55 @@
     "text_only": true,
     "narrowed": false,
     "safe_segments_preserved": []
+  },
+  {
+    "id": "standalone-plain-workdir-assignment",
+    "source": "workdir=/tmp/example/bravo/file.txt",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "bravo",
+    "expected_json_arguments": "bravo",
+    "text_only": true,
+    "narrowed": true,
+    "safe_segments_preserved": [
+      "workdir=/tmp/example/",
+      "/file.txt"
+    ]
+  },
+  {
+    "id": "code-comment-line-workdir",
+    "source": "// заметка; workdir=/tmp/example/bravo/file.txt",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "/tmp/example/bravo/file.txt",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "text_only": true,
+    "narrowed": false,
+    "safe_segments_preserved": []
+  },
+  {
+    "id": "standalone-plain-quoted-cd",
+    "source": "cd '/tmp/example/bravo/file.txt'",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "bravo",
+    "expected_json_arguments": "bravo",
+    "text_only": true,
+    "narrowed": true,
+    "safe_segments_preserved": [
+      "cd '/tmp/example/",
+      "/file.txt'"
+    ]
+  },
+  {
+    "id": "code-inline-block-comment-workdir",
+    "source": "run(); /* workdir=/tmp/example/bravo/file.txt */",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "/tmp/example/bravo/file.txt",
+    "expected_json_arguments": "/tmp/example/bravo/file.txt",
+    "text_only": true,
+    "narrowed": false,
+    "safe_segments_preserved": []
   }
 ]

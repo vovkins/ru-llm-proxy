@@ -64,6 +64,13 @@ _ASSIGNMENT_CMD_PREFIX_RE = re.compile(r"^\s*(?:export\s+)?$")
 _PATH_ASSIGNMENT_PREFIX_RE = re.compile(
     r"(?:^|[\s;|&])([A-Za-z_][A-Za-z0-9_.-]{0,63})=$"
 )
+_STANDALONE_CD_PREFIX_RE = re.compile(
+    r"^[ \t]*(?:builtin[ \t]+)?cd(?:[ \t]+(?:-[LPe@]+|--))*[ \t]+$"
+)
+_STANDALONE_ASSIGN_PREFIX_RE = re.compile(
+    r"^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]{0,63})=$"
+)
+_TRAILING_SPACES_RE = re.compile(r"^[ \t]*$")
 _STANDARD_BASE64_ONLY_RE = re.compile(r"^[A-Za-z0-9/]+$")
 _CANONICAL_MOD2_TAIL_CHARS = frozenset("AQgw")
 _CANONICAL_MOD3_TAIL_CHARS = frozenset("AEIMQUYcgkosw048")
@@ -93,6 +100,52 @@ def _has_confirmed_shell_arg_end(
     if end != limit:
         return False
     return True if scope_end is not None else document_edges[1]
+
+
+def _is_standalone_plain_text_quoted_path(
+    text: str,
+    literal_start: int,
+    literal_end: int,
+    document_edges: tuple[bool, bool],
+) -> bool:
+    """Confirm the entire text (ignoring outer spaces) is a single quoted cd or path assignment."""
+    if not all(document_edges) or _TRAILING_SPACES_RE.match(text[literal_end:]) is None:
+        return False
+    prefix = text[:literal_start]
+    if _STANDALONE_CD_PREFIX_RE.match(prefix):
+        return True
+    match = _STANDALONE_ASSIGN_PREFIX_RE.match(prefix)
+    return bool(match and _is_confirmed_path_field_name(match.group(1)))
+
+
+def _is_standalone_plain_text_scalar_path(
+    text: str,
+    scalar_start: int,
+    left: int,
+    right: int,
+    document_edges: tuple[bool, bool],
+) -> bool:
+    """Confirm the entire text (ignoring outer spaces) is a single cd or path assignment."""
+    if not all(document_edges):
+        return False
+    if left > scalar_start and text[left - 1] == "=":
+        if _TRAILING_SPACES_RE.match(text[right:]) is None:
+            return False
+        match = _STANDALONE_ASSIGN_PREFIX_RE.match(text[:left])
+        return bool(match and _is_confirmed_path_field_name(match.group(1)))
+    if left == scalar_start:
+        if _TRAILING_SPACES_RE.match(text[right:]) is not None:
+            if _STANDALONE_CD_PREFIX_RE.match(text[:left]):
+                return True
+        if (
+            left >= 1
+            and right < len(text)
+            and text[left - 1] in ("'", '"')
+            and text[right] == text[left - 1]
+            and _TRAILING_SPACES_RE.match(text[right + 1 :]) is not None
+        ):
+            return bool(_STANDALONE_CD_PREFIX_RE.match(text[: left - 1]))
+    return False
 
 
 def _is_canonical_standard_base64(value: str) -> bool:
@@ -455,9 +508,10 @@ class _ValueBoundaries:
                 return bounded(*contract)
         is_plain_text = self.value_role == VALUE_ROLE_TEXT
         is_json_value = self.value_role == VALUE_ROLE_JSON_VALUE
-        allow_shell_heuristics = self.document_edges[0] and (
-            is_plain_text
-            or (is_json_value and _is_confirmed_command_field_name(self.field_name))
+        is_confirmed_command = (
+            is_json_value
+            and self.document_edges[0]
+            and _is_confirmed_command_field_name(self.field_name)
         )
         literal = self.strings.at(start)
         if literal is not None:
@@ -472,7 +526,11 @@ class _ValueBoundaries:
                     whole_literal_confirmed = False
                     if json_key is not None:
                         whole_literal_confirmed = _is_confirmed_path_field_name(json_key)
-                    elif allow_shell_heuristics and _has_confirmed_shell_arg_end(
+                    elif is_plain_text:
+                        whole_literal_confirmed = _is_standalone_plain_text_quoted_path(
+                            self.text, literal.start, literal.end, self.document_edges
+                        )
+                    elif is_confirmed_command and _has_confirmed_shell_arg_end(
                         self.text, literal.end, self.document_edges
                     ):
                         whole_literal_confirmed = (
@@ -606,7 +664,11 @@ class _ValueBoundaries:
                 and right == len(self.text)
             ):
                 scalar_confirmed = _is_confirmed_path_field_name(self.field_name)
-            elif allow_shell_heuristics:
+            elif is_plain_text:
+                scalar_confirmed = _is_standalone_plain_text_scalar_path(
+                    self.text, scalar[0], left, right, self.document_edges
+                )
+            elif is_confirmed_command:
                 if left > scalar[0] and self.text[left - 1] == "=":
                     scalar_confirmed = _has_confirmed_shell_arg_end(
                         self.text, right, self.document_edges
