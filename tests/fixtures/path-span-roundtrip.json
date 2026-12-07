@@ -226,6 +226,19 @@
     "safe_segments_preserved": []
   },
   {
+    "id": "confirmed-quoted-cd-command",
+    "source": "{\"command\":\"cd '/tmp/example/bravo/file.txt'\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "bravo",
+    "expected_json_arguments": "bravo",
+    "narrowed": true,
+    "safe_segments_preserved": [
+      "cd '/tmp/example/",
+      "/file.txt'"
+    ]
+  },
+  {
     "id": "truncated-quoted-cd-argument",
     "source": "{\"command\":\"cd '/tmp/example/bravo/file.txt\"}",
     "fragment": "bravo",
@@ -234,6 +247,19 @@
     "expected_json_arguments": "/tmp/example/bravo/file.txt",
     "narrowed": false,
     "safe_segments_preserved": []
+  },
+  {
+    "id": "standalone-workdir-json",
+    "source": "{\"workdir\":\"/tmp/example/bravo/file.txt\"}",
+    "fragment": "bravo",
+    "label": "AUTH_TOKEN",
+    "expected_text": "bravo",
+    "expected_json_arguments": "bravo",
+    "narrowed": true,
+    "safe_segments_preserved": [
+      "/tmp/example/",
+      "/file.txt"
+    ]
   },
   {
     "id": "html-comment-workdir-json",
