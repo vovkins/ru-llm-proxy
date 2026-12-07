@@ -76,6 +76,7 @@ _CANONICAL_MOD2_TAIL_CHARS = frozenset("AQgw")
 _CANONICAL_MOD3_TAIL_CHARS = frozenset("AEIMQUYcgkosw048")
 _MAX_CD_SCAN_CHARS = 4096
 _SHELL_ARG_END_DELIMITERS = frozenset(" \t\r\n;|&")
+_UNQUOTED_SHELL_OPERATORS = frozenset("|&$")
 
 
 def _is_confirmed_path_field_name(name: str | None) -> bool:
@@ -129,12 +130,17 @@ def _is_standalone_plain_text_scalar_path(
     if not all(document_edges):
         return False
     if left > scalar_start and text[left - 1] == "=":
+        if any(ch in _UNQUOTED_SHELL_OPERATORS for ch in text[left:right]):
+            return False
         if _TRAILING_SPACES_RE.match(text[right:]) is None:
             return False
         match = _STANDALONE_ASSIGN_PREFIX_RE.match(text[:left])
         return bool(match and _is_confirmed_path_field_name(match.group(1)))
     if left == scalar_start:
-        if _TRAILING_SPACES_RE.match(text[right:]) is not None:
+        if (
+            not any(ch in _UNQUOTED_SHELL_OPERATORS for ch in text[left:right])
+            and _TRAILING_SPACES_RE.match(text[right:]) is not None
+        ):
             if _STANDALONE_CD_PREFIX_RE.match(text[:left]):
                 return True
         if (
@@ -372,16 +378,7 @@ def _narrow_path_segment(
     if start < left or end > right or "/" in text[start:end]:
         return None
     value = text[left:right]
-    if (
-        "/" not in value
-        or "\\" in value
-        or "://" in value
-        or "+" in value
-        or "=" in value
-        or "|" in value
-        or "&" in value
-        or "$" in value
-    ):
+    if "/" not in value or "\\" in value or "://" in value or "+" in value or "=" in value:
         return None
     if _SCALAR.fullmatch(value) is None:
         return None
@@ -589,11 +586,17 @@ class _ValueBoundaries:
                                         )
                                     ):
                                         narrow_bounds = (inner_scalar[0], inner_scalar[1])
-                                elif _has_confirmed_shell_arg_end(
-                                    self.text,
-                                    inner_scalar[1],
-                                    self.document_edges,
-                                    scope_end=literal.content_end,
+                                elif (
+                                    not any(
+                                        ch in _UNQUOTED_SHELL_OPERATORS
+                                        for ch in self.text[inner_scalar[0] : inner_scalar[1]]
+                                    )
+                                    and _has_confirmed_shell_arg_end(
+                                        self.text,
+                                        inner_scalar[1],
+                                        self.document_edges,
+                                        scope_end=literal.content_end,
+                                    )
                                 ):
                                     narrow_bounds = (inner_scalar[0], inner_scalar[1])
                             else:
@@ -603,6 +606,10 @@ class _ValueBoundaries:
                                 if (
                                     inner_assignment is not None
                                     and inner_assignment.end() <= start
+                                    and not any(
+                                        ch in _UNQUOTED_SHELL_OPERATORS
+                                        for ch in self.text[inner_assignment.end() : inner_scalar[1]]
+                                    )
                                     and _has_confirmed_shell_arg_end(
                                         self.text,
                                         inner_scalar[1],
@@ -679,10 +686,12 @@ class _ValueBoundaries:
                 )
             elif is_confirmed_command:
                 if left > scalar[0] and self.text[left - 1] == "=":
-                    scalar_confirmed = _has_confirmed_shell_arg_end(
-                        self.text, right, self.document_edges
-                    ) and _is_path_assignment_prefix(
-                        self.text, 0, scalar[0], self.text[scalar[0] : left - 1]
+                    scalar_confirmed = (
+                        not any(ch in _UNQUOTED_SHELL_OPERATORS for ch in self.text[left:right])
+                        and _has_confirmed_shell_arg_end(self.text, right, self.document_edges)
+                        and _is_path_assignment_prefix(
+                            self.text, 0, scalar[0], self.text[scalar[0] : left - 1]
+                        )
                     )
                 elif left == scalar[0]:
                     cd_matched, cd_quote = _cd_command_quote_before(
@@ -698,8 +707,13 @@ class _ValueBoundaries:
                                 )
                             )
                         else:
-                            scalar_confirmed = _has_confirmed_shell_arg_end(
-                                self.text, right, self.document_edges
+                            scalar_confirmed = (
+                                not any(
+                                    ch in _UNQUOTED_SHELL_OPERATORS for ch in self.text[left:right]
+                                )
+                                and _has_confirmed_shell_arg_end(
+                                    self.text, right, self.document_edges
+                                )
                             )
             if scalar_confirmed:
                 segment = _narrow_path_segment(self.text, left, right, start, end)

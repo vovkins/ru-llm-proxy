@@ -1382,6 +1382,16 @@ def test_analyzer_multichunk_token_field_preserves_field_name_and_never_narrows_
             "bravo",
             "bravo",
         ),
+        (
+            '{"workdir":"/tmp/R&D/bravo/file.txt"}',
+            "bravo",
+            "bravo",
+        ),
+        (
+            '{"command":"cd \'/tmp/R&D/bravo/file.txt\'"}',
+            "bravo",
+            "bravo",
+        ),
     ],
 )
 @pytest.mark.parametrize("input_kind", ["text", "json_arguments"])
@@ -2103,6 +2113,10 @@ def test_window_merge_and_right_chunk_edge_preserve_wide_mask(text, document_edg
         ("workdir=/tmp/example/bravo/file.txt", "bravo"),
         ('  export workdir="/tmp/example/bravo/file.txt"  ', "bravo"),
         ("workdir='/tmp/example/bravo/file.txt'", "bravo"),
+        # Positive controls with literal '&' (e.g. R&D) in JSON workdir and single-quoted shell args.
+        ('{"workdir":"/tmp/R&D/bravo/file.txt"}', "bravo"),
+        ("cd '/tmp/R&D/bravo/file.txt'", "bravo"),
+        ("workdir='/tmp/R&D/bravo/file.txt'", "bravo"),
         # Negative controls: code comments, arbitrary text with ';', newlines, compound commands.
         ("// заметка; workdir=/tmp/example/bravo/file.txt", "/tmp/example/bravo/file.txt"),
         ("// заметка; cd /tmp/example/bravo/file.txt", "/tmp/example/bravo/file.txt"),
