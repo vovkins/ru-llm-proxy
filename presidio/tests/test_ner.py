@@ -57,6 +57,22 @@ def test_name_support_filter_retains_only_complete_login_within_explicit_value()
     ) == predictions[:1]
 
 
+def test_org_field_support_filter_retains_complete_location_only_when_org_requested():
+    predictions = [
+        WindowEntityPrediction(EntityPrediction("LOCATION", 24, 37, 0.9), 0, False, False),
+        WindowEntityPrediction(EntityPrediction("LOCATION", 24, 37, 0.9), 0, False, True),
+        WindowEntityPrediction(EntityPrediction("LOCATION", 40, 48, 0.9), 0, False, False),
+    ]
+    assert _filter_window_predictions(
+        predictions, score_threshold=0.35, requested_entities={"ORGANIZATION", "PERSON"},
+        supporting_org_location_spans=((22, 37),),
+    ) == predictions[:1]
+    assert _filter_window_predictions(
+        predictions, score_threshold=0.35, requested_entities={"PERSON"},
+        supporting_org_location_spans=(),
+    ) == []
+
+
 def test_name_support_does_not_change_requested_boundary_or_empty_filter_semantics():
     prediction = WindowEntityPrediction(EntityPrediction("LOGIN", 5, 9, 0.8), 0, False, True)
     for requested in (None, {"LOGIN"}):

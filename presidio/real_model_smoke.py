@@ -77,6 +77,7 @@ def main() -> None:
                 "revision": MODEL_REVISION,
                 "state": recognizer.state(),
                 "warmed_up": recognizer.is_warmed_up(),
+                "dynamic_padding": recognizer.runtime_info()["dynamic_padding"],
                 "result_counts": result_counts,
                 "entity_types": entity_types,
             },

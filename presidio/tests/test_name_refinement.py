@@ -375,6 +375,43 @@ def test_explicit_org_context_refines_person_type(prefix):
         )
 
 
+def test_explicit_org_field_refines_ner_location_without_affecting_prose_or_legal():
+    text = "Название организации: СЕВЕРНЫЙ КОНТУР."
+    for requested, expected in (
+        (None, [("ORGANIZATION", "СЕВЕРНЫЙ КОНТУР", 0.9)]),
+        (["ORGANIZATION"], [("ORGANIZATION", "СЕВЕРНЫЙ КОНТУР", 0.9)]),
+        (["ORGANIZATION", "PERSON"], [("ORGANIZATION", "СЕВЕРНЫЙ КОНТУР", 0.9)]),
+        (["LOCATION"], []),
+    ):
+        outcome = merge_results(
+            text, [result(text, "СЕВЕРНЫЙ КОНТУР", "LOCATION", 0.9)], requested_entities=requested
+        )
+        assert summary(text, outcome) == expected
+
+    # Incomplete NER LOCATION inside the field must not invent uncovered words.
+    partial = merge_results(
+        text, [result(text, "СЕВЕРНЫЙ", "LOCATION", 0.9)], requested_entities=["ORGANIZATION"]
+    )
+    assert summary(text, partial) == []
+
+    # Competing structural detection still vetoes retyping.
+    competing = merge_results(
+        text,
+        [
+            result(text, "СЕВЕРНЫЙ КОНТУР", "LOCATION", 0.9),
+            result(text, "СЕВЕРНЫЙ КОНТУР", "LOCATION", 0.85, source="structural"),
+        ],
+    )
+    assert "name_explicit_value" not in [d.reason for d in competing.decisions]
+
+    # Plain prose ("Компания ...") does not retype NER LOCATION.
+    prose = "Компания СЕВЕРНЫЙ КОНТУР."
+    prose_outcome = merge_results(
+        prose, [result(prose, "СЕВЕРНЫЙ КОНТУР", "LOCATION", 0.9)]
+    )
+    assert summary(prose, prose_outcome) == [("LOCATION", "СЕВЕРНЫЙ КОНТУР", 0.9)]
+
+
 @pytest.mark.parametrize("prefix", [
     "Сотрудник компании ", "Для компании работает ", "Клиент ",
     "Контакт компании ", "В компании ",

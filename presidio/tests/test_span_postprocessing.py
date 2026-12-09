@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from presidio.ner.span_postprocessing import (
-    expand_value_spans, expand_value_spans_with_evidence, postprocess_spans,
+    ValueSpanExpansion, expand_value_spans, expand_value_spans_with_evidence, postprocess_spans,
 )
 
 PATH_SPAN_FIXTURE = (
@@ -2245,6 +2245,12 @@ def test_split_word_left_repair_recovers_leading_wordpiece_subword(text, span, e
         ("SELECT 'Молоко'", (12, 14, "PERSON", 0.7), (True, True)),
         # camelCase code identifier is not expanded across case transition.
         ("const userIvanov = 1;", (10, 16, "PERSON", 0.8), (True, True)),
+        # Acronym prefix glued to TitleCase word is not expanded.
+        ("CEOJohn", (3, 7, "PERSON", 0.8), (True, True)),
+        # JSON escape letter before lowercase word must not be absorbed.
+        (r'{"name":"\nиванов иван"}', (11, 22, "PERSON", 0.85), (True, True)),
+        # Mixed script prefix must not be absorbed into Cyrillic name.
+        ("fooиванов иван", (3, 14, "PERSON", 0.85), (True, True)),
         # snake_case identifier bordering '_' is not expanded.
         ("my_ivanov_data", (5, 9, "PERSON", 0.8), (True, True)),
         # Digit prefix bordering identifier is not expanded.
@@ -2258,3 +2264,18 @@ def test_split_word_left_repair_skips_code_noise_and_chunk_edges(text, span, doc
         text, [span], "secrets-contracts", document_edges=document_edges
     )
     assert repaired == [span]
+
+
+@pytest.mark.parametrize(
+    "text,span",
+    [
+        ("Ф.И.О. = МАРИЯ ИВАНОВА.", (11, 22, "PERSON", 0.91)),
+        ("Название организации: СЕВЕРНЫЙ КОНТУР.", (24, 37, "LOCATION", 0.90)),
+        ("Название организации: СЕВЕРНЫЙ КОНТУР.", (24, 37, "ORGANIZATION", 0.90)),
+    ],
+)
+def test_expand_value_spans_with_evidence_preserves_strict_window_edge_contract(text, span):
+    """Window-cut recovery uses expand_value_spans_with_evidence and must not heal PII splits."""
+    expanded = expand_value_spans_with_evidence(text, [span], "secrets-contracts")
+    assert expanded == [ValueSpanExpansion(span)]
+    assert expand_value_spans(text, [span], "secrets-contracts") == [span]

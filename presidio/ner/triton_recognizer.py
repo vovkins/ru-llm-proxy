@@ -415,6 +415,7 @@ def _filter_window_predictions(
     score_threshold: float,
     requested_entities: Optional[set[str]],
     supporting_name_spans: tuple[tuple[int, int], ...] = (),
+    supporting_org_location_spans: tuple[tuple[int, int], ...] = (),
 ) -> list[WindowEntityPrediction]:
     return [
         prediction
@@ -429,6 +430,14 @@ def _filter_window_predictions(
                 and any(
                     start <= prediction.entity.start < prediction.entity.end <= end
                     for start, end in supporting_name_spans
+                )
+            )
+            or (
+                prediction.entity.entity_type == "LOCATION"
+                and not prediction.touches_internal_boundary
+                and any(
+                    start <= prediction.entity.start < prediction.entity.end <= end
+                    for start, end in supporting_org_location_spans
                 )
             )
         )
@@ -1473,9 +1482,19 @@ class TritonNERRecognizer:
         document_edges: tuple[bool, bool],
     ) -> tuple[list[RecognizerResult], int]:
         _raise_if_cancelled(cancellation_event)
-        supporting_name_spans = (
-            tuple((ctx.start, ctx.end) for ctx in name_context_evidence(normalized.text))
+        name_contexts = (
+            name_context_evidence(normalized.text)
             if requested_entities and requested_entities & {"PERSON", "ORGANIZATION"}
+            else ()
+        )
+        supporting_name_spans = tuple((ctx.start, ctx.end) for ctx in name_contexts)
+        supporting_org_location_spans = (
+            tuple(
+                (ctx.start, ctx.end)
+                for ctx in name_contexts
+                if ctx.explicit_organization_field
+            )
+            if requested_entities and "ORGANIZATION" in requested_entities
             else ()
         )
         filtered_predictions = _filter_window_predictions(
@@ -1483,6 +1502,7 @@ class TritonNERRecognizer:
             score_threshold=score_threshold,
             requested_entities=requested_entities,
             supporting_name_spans=supporting_name_spans,
+            supporting_org_location_spans=supporting_org_location_spans,
         )
         boundary_results = []
         try:
@@ -1517,6 +1537,7 @@ class TritonNERRecognizer:
                 score_threshold=score_threshold,
                 requested_entities=requested_entities,
                 supporting_name_spans=supporting_name_spans,
+                supporting_org_location_spans=supporting_org_location_spans,
             )
             try:
                 def crosses_json_boolean(left, right):

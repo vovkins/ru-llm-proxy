@@ -281,6 +281,7 @@ class NameContext:
     start: int
     end: int
     legal_form_end: int | None = None
+    explicit_organization_field: bool = False
 
 
 def name_context_evidence(text: str) -> tuple[NameContext, ...]:
@@ -292,6 +293,7 @@ def name_context_evidence(text: str) -> tuple[NameContext, ...]:
             tail = text[end : end + 18]
             if re.match(r"[ \t\u00a0]{1,16}[А-ЯЁ]", tail):
                 continue
+            explicit_org_field = False
             if pattern is _COMPANY_NAME_RE:
                 prefix = text[max(0, match.start() - 64) : match.start()].rstrip(" \t\u00a0")
                 if not prefix and match.start() > 64:
@@ -302,6 +304,7 @@ def name_context_evidence(text: str) -> tuple[NameContext, ...]:
                 legal_end = None
             else:
                 entity_type = "PERSON" if match.group("person") else "ORGANIZATION"
+                explicit_org_field = bool(match.group("organization"))
                 legal_end = match.end("legal") if match.group("legal") else None
                 if entity_type == "PERSON" and any(
                     _LEGAL_FORM_RE.fullmatch(word) for word in text[start:end].split()
@@ -310,7 +313,9 @@ def name_context_evidence(text: str) -> tuple[NameContext, ...]:
                 if legal_end is not None:
                     start = match.start("legal")
             if end - start <= 128:
-                contexts.append(NameContext(entity_type, start, end, legal_end))
+                contexts.append(
+                    NameContext(entity_type, start, end, legal_end, explicit_org_field)
+                )
     return tuple(dict.fromkeys(contexts))
 
 
@@ -1408,7 +1413,8 @@ def _refine_explicit_name_values(
 ) -> tuple[list[RecognizerResult], list[MergeDecision]]:
     decisions = []
     if not any(
-        detection_source(r) == SOURCE_NER and r.entity_type in _NAME_FRAGMENT_TYPES
+        detection_source(r) == SOURCE_NER
+        and (r.entity_type in _NAME_FRAGMENT_TYPES or r.entity_type == "LOCATION")
         for r in results
     ):
         return results, decisions
@@ -1445,16 +1451,25 @@ def _refine_explicit_name_values(
             ]
             if _spans_overlap(context.start, context.end, r.start, r.end)
         ]
+        allowed_fragment_types = (
+            _NAME_FRAGMENT_TYPES | {"LOCATION"}
+            if context.explicit_organization_field
+            else _NAME_FRAGMENT_TYPES
+        )
         fragments = [
             r for r in overlapping
             if detection_source(r) == SOURCE_NER
-            and r.entity_type in _NAME_FRAGMENT_TYPES
+            and r.entity_type in allowed_fragment_types
             and r.score >= score_threshold
             and context.start <= r.start < r.end <= context.end
         ]
         if not fragments or not (
             context.entity_type == "PERSON"
             or any(r.entity_type in _NAME_TYPES for r in fragments)
+            or (
+                context.explicit_organization_field
+                and any(r.entity_type == "LOCATION" for r in fragments)
+            )
         ):
             continue
         legal_prefix = [

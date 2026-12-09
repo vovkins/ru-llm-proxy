@@ -113,6 +113,7 @@ def serve():
         if server.ner_recognizer.runtime_info().get('backend') != 'triton':
             raise HTTPException(422, detail={'error_type': 'not_triton'})
         import numpy as np
+        from model_contract import SEQUENCE_LENGTH
         batch = payload.get('batch_size', 1)
         if type(batch) is not int or not 1 <= batch <= 32:
             raise HTTPException(422, detail={'error_type': 'invalid_batch'})
@@ -125,10 +126,10 @@ def serve():
         tokenizer = recognizer._tokenizer
         values = tokenizer.build_inputs_with_special_tokens(content)
         length = len(values)
-        values += [tokenizer.pad_token_id] * (386 - length)
+        values += [tokenizer.pad_token_id] * (SEQUENCE_LENGTH - length)
         inputs = {'input_ids': np.asarray([values] * batch, dtype=np.int64),
-                  'attention_mask': np.asarray([[1] * length + [0] * (386 - length)] * batch, dtype=np.int64),
-                  'token_type_ids': np.zeros((batch, 386), dtype=np.int64)}
+                  'attention_mask': np.asarray([[1] * length + [0] * (SEQUENCE_LENGTH - length)] * batch, dtype=np.int64),
+                  'token_type_ids': np.zeros((batch, SEQUENCE_LENGTH), dtype=np.int64)}
         # Measure the server, not the adapter's intentional Analyzer admission limit.
         metadata = {'inputs': [{'name': name, 'shape': list(value.shape), 'datatype': 'INT64',
                                  'parameters': {'binary_data_size': value.nbytes}}
@@ -143,10 +144,10 @@ def serve():
             size = int(response.headers['Inference-Header-Content-Length'])
             if not 0 < size <= 65536:
                 raise ValueError('Invalid research response header size')
-            expected = batch * 386 * 17 * 4
+            expected = batch * SEQUENCE_LENGTH * 17 * 4
             data = response.read(size + expected + 1)
         output = json.loads(data[:size])['outputs'][0]
-        if len(data) != size + expected or output['shape'] != [batch, 386, 17]:
+        if len(data) != size + expected or output['shape'] != [batch, SEQUENCE_LENGTH, 17]:
             raise ValueError('Unexpected research tensor shape/size')
         return {'batch': batch, 'content_tokens_per_window': len(content),
                 'logits_shape': output['shape'], 'model_http_seconds': time.perf_counter() - started}

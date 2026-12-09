@@ -727,6 +727,14 @@ _MAX_SPLIT_WORD_PREFIX = 4
 _MIN_SPLIT_WORD_SPAN = 4
 
 
+def _is_cyrillic_letter(ch: str) -> bool:
+    return ("А" <= ch <= "я") or ch in "Ёё"
+
+
+def _is_ascii_letter(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
 def _expand_split_word_left(
     text: str,
     span: Span,
@@ -751,13 +759,24 @@ def _expand_split_word_left(
     if new_start == 0:
         if not document_edges[0]:
             return span
-    elif text[new_start - 1].isalnum() or text[new_start - 1] == "_":
+    elif (
+        text[new_start - 1].isalnum()
+        or text[new_start - 1] in "_\\"
+    ):
         return span
-    word_part = text[new_start : start + 1]
+    word_end = start
+    while word_end < end and text[word_end].isalpha():
+        word_end += 1
+    full_word = text[new_start:word_end]
     if not (
-        word_part.isupper()
-        or (word_part[0].isupper() and word_part[1:].islower())
-        or word_part.islower()
+        all(_is_cyrillic_letter(ch) for ch in full_word)
+        or all(_is_ascii_letter(ch) for ch in full_word)
+    ):
+        return span
+    if not (
+        full_word.isupper()
+        or (full_word[0].isupper() and full_word[1:].islower())
+        or full_word.islower()
     ):
         return span
     return (new_start, end, label, score)
@@ -801,30 +820,19 @@ def expand_value_spans_with_evidence(
     if mode == SPAN_POSTPROCESSING_NONE:
         return [ValueSpanExpansion(span) for span in spans]
     labels = CREDENTIAL_TYPES | (CONTRACT_TYPES if mode == SPAN_POSTPROCESSING_SECRETS_CONTRACTS else frozenset())
-    has_value_spans = any(label in labels for _, _, label, _ in spans)
-    has_pii_spans = any(label in _PII_SPLIT_WORD_TYPES for _, _, label, _ in spans)
-    if not has_value_spans and not has_pii_spans:
+    if not any(label in labels for _, _, label, _ in spans):
         return [ValueSpanExpansion(span) for span in spans]
-    boundaries = (
-        _ValueBoundaries(
-            text,
-            contracts=any(label in CONTRACT_TYPES for _, _, label, _ in spans),
-            field_name=field_name,
-            value_role=value_role,
-            document_edges=document_edges,
-        )
-        if has_value_spans
-        else None
+    boundaries = _ValueBoundaries(
+        text,
+        contracts=any(label in CONTRACT_TYPES for _, _, label, _ in spans),
+        field_name=field_name,
+        value_role=value_role,
+        document_edges=document_edges,
     )
-    repaired = []
-    for span in spans:
-        if boundaries is not None and span[2] in labels:
-            repaired.append(boundaries.expand(span))
-        elif span[2] in _PII_SPLIT_WORD_TYPES:
-            repaired.append(ValueSpanExpansion(_expand_split_word_left(text, span, document_edges)))
-        else:
-            repaired.append(ValueSpanExpansion(span))
-    return repaired
+    return [
+        boundaries.expand(span) if span[2] in labels else ValueSpanExpansion(span)
+        for span in spans
+    ]
 
 
 def postprocess_spans(
@@ -844,10 +852,17 @@ def postprocess_spans(
         value_role=value_role,
         document_edges=document_edges,
     )
+    if mode == SPAN_POSTPROCESSING_NONE:
+        return repaired
+    if any(label in _PII_SPLIT_WORD_TYPES for _, _, label, _ in repaired):
+        repaired = [
+            _expand_split_word_left(text, span, document_edges)
+            if span[2] in _PII_SPLIT_WORD_TYPES
+            else span
+            for span in repaired
+        ]
     labels = CREDENTIAL_TYPES | (CONTRACT_TYPES if mode == SPAN_POSTPROCESSING_SECRETS_CONTRACTS else frozenset())
-    if mode == SPAN_POSTPROCESSING_NONE or (
-        not any(label in labels for _, _, label, _ in spans) and repaired == spans
-    ):
+    if not any(label in labels for _, _, label, _ in spans) and repaired == spans:
         return repaired
     # Only exact duplicates are redundant; scores/types and overlaps survive.
     return sorted(set(repaired))
