@@ -547,7 +547,9 @@ API и Export Log, но произвольную сводку `ru_guardrail_repo
 как `flagged`, а не `blocked`; статус `guardrail_intervened` зарезервирован для
 блокирующих решений. Сводка содержит состояние анализа, счётчики обнаруженных
 типов сущностей, разрешённые коды правил и
-диагностику (`error_code`, `failure_operation`, `error_type`) без текста
+диагностику (`error_code`, `failure_operation`, `error_type`) из фиксированных
+значений. Известные метки SSE приводятся к публичным типам ошибок proxy, а
+неизвестные сохраняются как `upstream_error`, без исходной метки и текста
 исключения. В словарной карточке вместо ID сохраняется
 `dictionary_substitution_count`, включая подстановки с `restore: false`.
 Классификация в `ru_pii_guardrail_pre_calls` и `gateway_guardrail_audit`
@@ -573,8 +575,8 @@ error-логи отключены настройками LiteLLM, обходно
 Dashboard LiteLLM не модифицируется. Для сквозной проверки используйте
 `make test-guardrail-ui` (Docker, Node 20+, доступный Node-модуль `playwright`
 и Chromium, либо `CHROME_CHANNEL=chrome`). Тест создаёт отдельный PostgreSQL и
-проверяет БД, Logs API и штатные карточки в браузере на синтетических запросах
-в обоих режимах `store_prompts_in_spend_logs`.
+проверяет БД, Logs API, штатные карточки и JSON-экспорт в обоих режимах
+`store_prompts_in_spend_logs`.
 
 Каждое обращение к Analyzer получает тот же серверный `request_id` и порядковый
 `text_field_index`. Analyzer проверяет формат этих заголовков и не принимает в

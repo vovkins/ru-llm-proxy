@@ -5160,10 +5160,10 @@ class RuPIIGuardrail(CustomGuardrail):
                                        and (restorer is None or not mapping)):
                     payload = self._get_container_field(event, "error")
                     error_type = (self._get_container_field(payload, "type")
-                                  if payload is not None else self._get_container_field(event, "code"))
-                    error_type = error_type if isinstance(error_type, str) else None
+                                  or self._get_container_field(payload, "code")
+                                  or self._get_container_field(event, "code"))
                     reporting.stream_failure(decision, "upstream_failure", "upstream_protocol",
-                                             error_type=error_type or "upstream_error")
+                                             error_type=reporting.upstream_error_type(error_type))
                 event = normalizer.prepare(event)
                 if anthropic.accepts(event, expected=messages_route):
                     return anthropic.process(event)

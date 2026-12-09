@@ -426,7 +426,9 @@ async def test_typed_text_and_arguments_match_nonstream_in_native_messages():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('failure', ['eof', 'wrong_delta', 'empty', 'provider_error'])
+@pytest.mark.parametrize('failure', [
+    'eof', 'wrong_delta', 'empty', 'provider_error', 'unknown_provider_error', 'provider_code',
+])
 @pytest.mark.parametrize('transport', ['objects', 'bytes'])
 async def test_messages_terminal_error_uses_stock_http_sse_serializer(failure, transport):
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -435,13 +437,17 @@ async def test_messages_terminal_error_uses_stock_http_sse_serializer(failure, t
     g.guardrail_name = 'ru-post'
     request = {'stream': True, 'metadata': {'pii_request_id': 'local'},
                'litellm_metadata': {'endpoint': 'http://proxy/v1/messages'}}
-    provider_error = {'type': 'error', 'error': {'type': 'overloaded_error', 'message': 'Busy'}}
+    provider_label = 'PrivateProviderLabel' if failure == 'unknown_provider_error' else 'overloaded_error'
+    provider_error = {'type': 'error', 'error': {'type': provider_label, 'message': 'Synthetic exception message'}}
+    if failure == 'provider_code':
+        provider_error['error'] = {'code': 'rate_limit_exceeded', 'message': 'Synthetic exception message'}
+    upstream_failure = failure.endswith('provider_error') or failure == 'provider_code'
     frames = events('ordinary', {'content': 'ordinary'}, split=100)
     if failure == 'eof':
         frames.pop()
     elif failure == 'empty':
         frames = []
-    elif failure == 'provider_error':
+    elif upstream_failure:
         frames = [provider_error]
     else:
         bad = next(e for e in frames if e['type'] == 'content_block_delta' and e['index'] == 1)
@@ -462,14 +468,20 @@ async def test_messages_terminal_error_uses_stock_http_sse_serializer(failure, t
     assert [item['type'] for item in decoded].count('error') == 1
     assert decoded[-1]['type'] == 'error'
     assert not any(item['type'] == 'message_stop' for item in decoded)
-    if failure == 'provider_error':
+    if upstream_failure:
         assert decoded[-1] == provider_error
         card, = request['litellm_metadata']['standard_logging_guardrail_information']
         assert card['guardrail_action'] == 'upstream_failure'
         assert card['guardrail_status'] == 'guardrail_failed_to_respond'
         assert card['ru_guardrail_report']['failure_operation'] == 'upstream_protocol'
-        assert card['ru_guardrail_report']['error_type'] == 'overloaded_error'
-        assert 'Busy' not in json.dumps(card)
+        expected = {'unknown_provider_error': 'upstream_error', 'provider_code': 'rate_limit_error'}.get(
+            failure, 'overloaded_error',
+        )
+        assert card['ru_guardrail_report']['error_type'] == expected
+        assert card['guardrail_response']['error_type'] == expected
+        assert 'PrivateProviderLabel' not in json.dumps(card)
+        assert 'rate_limit_exceeded' not in json.dumps(card)
+        assert 'Synthetic exception message' not in json.dumps(card)
     else:
         assert 'event: error\n' in output
         assert decoded[-1]['error']['type'] == 'api_error'

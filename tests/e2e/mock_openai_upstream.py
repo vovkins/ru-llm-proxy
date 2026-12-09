@@ -905,6 +905,18 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/v1/messages":
             _record_provider_payload(self.path, payload)
+            if payload.get("stream") and _text_contains(payload, "UI_DIAGNOSTIC_SSE"):
+                label = ("overloaded_error" if _text_contains(payload, "UI_DIAGNOSTIC_SSE_KNOWN")
+                         else "synthetic_stream_error")
+                self._write_sse([
+                    ("message_start", {"type": "message_start", "message": {
+                        "id": f"msg_{uuid.uuid4().hex}", "type": "message", "role": "assistant",
+                        "model": "mock-claude", "content": [], "stop_reason": None, "stop_sequence": None,
+                        "usage": {"input_tokens": 1, "output_tokens": 0},
+                    }}),
+                    ("error", {"type": "error", "error": {"type": label, "message": "Synthetic SSE failure."}}),
+                ])
+                return
             self._write_json(
                 200,
                 {

@@ -536,7 +536,7 @@ def test_untrusted_rule_labels_and_exception_messages_are_not_serialized():
             "pre_egress_policy_blocked",
             rules=["env_secret_assignment", "safe_rule", "raw@example.test", "SECRET=" + "x" * 100],
             rule_counts={"env_secret_assignment": 1, "safe_rule": 1, "raw@example.test": 2},
-            error_type="ValueError\nSECRET_VALUE",
+            error_type="PrivateExceptionLabel", error_code="private_error_code",
         )
     finally:
         pii_guardrail._STANDARD_LOGGING_DECISION.reset(token)
@@ -548,6 +548,7 @@ def test_untrusted_rule_labels_and_exception_messages_are_not_serialized():
         "policy_result": "pre_egress_policy_blocked",
         "rules": ["env_secret_assignment"],
         "rule_counts": {"env_secret_assignment": 1},
+        "error_type": "internal_error",
     }
 
 

@@ -1,7 +1,6 @@
 """Per-execution decisions and their content-free LiteLLM spend-log projection."""
 from contextvars import ContextVar
 import logging
-import re
 import time
 from typing import Literal, TypedDict
 
@@ -21,8 +20,6 @@ class Decision(TypedDict, total=False):
 
 
 current: ContextVar[Decision | None] = ContextVar("ru_guardrail_decision", default=None)
-LABEL = re.compile(r"[a-z][a-z0-9_:-]{0,79}|[A-Z][A-Z0-9_]{0,63}")
-ERROR_TYPE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}")
 SUCCESS = {
     "clean", "skipped", "history_inherited", "no_mapping", "no_placeholders",
     "restored", "unsupported_response",
@@ -37,6 +34,42 @@ INTERVENTION = {
 }
 FLAGGED = "guardrail_flagged"
 FAILED = "guardrail_failed_to_respond"
+INTERVENED = "guardrail_intervened"
+PUBLIC_STATUSES = {"success", FLAGGED, FAILED, INTERVENED}
+STATE_ERRORS = {
+    "pii_history_ambiguous", "pii_history_processing_failed", "pii_history_storage_unavailable",
+    "pii_history_too_large", "pii_history_unavailable",
+}
+PUBLIC_RESULTS = SUCCESS | MASKING | INTERVENTION | STATE_ERRORS | {
+    "analyzer_overloaded", "analyzer_unavailable", "attachment_dlp_unavailable", "cancelled",
+    "client_disconnected", "fail_closed", "fail_open", "guardrail_error", "incomplete",
+    "post_call_failure", "preprocessing_timeout", "upstream_failure",
+}
+PUBLIC_ERROR_CODES = INTERVENTION | STATE_ERRORS | {
+    "analyzer_overloaded", "attachment_dlp_unavailable", "dictionary_substitution_ambiguous",
+    "guardrail_dependency_unavailable", "guardrail_fail_closed", "guardrail_fail_open",
+    "pii_preprocessing_timeout", "required_ner_unavailable",
+}
+PUBLIC_OPERATIONS = {
+    "analyzer", "attachment_dlp", "dictionary_substitution", "mapping_delete", "mapping_load",
+    "mapping_save", "masking", "preprocessing", "response_restoration", "responses_state",
+    "stream_close", "stream_consumption", "stream_mapping_load", "stream_restoration",
+    "upstream_protocol", "upstream_read",
+}
+# The keys are wire labels; the values are the proxy's public vocabulary.
+UPSTREAM_ERROR_TYPES = {
+    "overloaded_error": "overloaded_error",
+    "rate_limit_error": "rate_limit_error",
+    "rate_limit_exceeded": "rate_limit_error",
+    "api_error": "upstream_error",
+    "server_error": "upstream_error",
+}
+PUBLIC_ERROR_TYPES = set(UPSTREAM_ERROR_TYPES.values()) | {
+    "upstream_error", "internal_error", "AnalyzerOverloadedError", "AnalyzerUnavailableError",
+    "ConnectError", "ConnectionError", "DictionaryPolicyAmbiguousRequestError", "DictionaryOutputCollisionError",
+    "HTTPStatusError", "IncompleteUpstreamStream", "ReadError", "RestorationKeyCollision",
+    "ReadTimeout", "RuntimeError", "TimeoutError", "ValueError",
+}
 # Public Analyzer types; custom recognizers still contribute to the PII total.
 ENTITY_TYPES = frozenset("""
     PHONE_NUMBER EMAIL_ADDRESS RU_INN RU_KPP RU_OGRN RU_OGRNIP RU_BIK RU_SETTLEMENT_ACCOUNT
@@ -57,12 +90,12 @@ PUBLIC_RULES = frozenset({
 })
 
 
-def _label(value, pattern=LABEL):
-    return value if isinstance(value, str) and pattern.fullmatch(value) else None
+def upstream_error_type(value):
+    return UPSTREAM_ERROR_TYPES.get(value, "upstream_error") if isinstance(value, str) else "upstream_error"
 
 
-def _counts(values):
-    return {k: v for k, v in (values or {}).items() if _label(k) and type(v) is int and v > 0}
+def _public_label(value, allowed, default=None):
+    return value if isinstance(value, str) and value in allowed else default
 
 
 def _safe_entity_counts(values):
@@ -98,16 +131,16 @@ def set_decision(policy_result, *, decision=None, status=None, rules=None, rule_
     if status is None:
         status = ("success" if policy_result in SUCCESS else
                   FLAGGED if policy_result in MASKING else
-                  "guardrail_intervened" if policy_result in INTERVENTION else FAILED)
+                   INTERVENED if policy_result in INTERVENTION else FAILED)
     decision.update(
         policy_result=policy_result, status=status,
         rules=sorted({r for r in rules or () if r in PUBLIC_RULES})
         if policy_result != "regulated_topic_policy_blocked" else [],
-        rule_counts={k: v for k, v in _counts(rule_counts).items() if k in PUBLIC_RULES}
+        rule_counts={k: v for k, v in (rule_counts or {}).items()
+                     if k in PUBLIC_RULES and type(v) is int and v > 0}
         if policy_result != "regulated_topic_policy_blocked" else {},
         entity_counts=_safe_entity_counts(entity_counts),
-        error_code=_label(error_code), failure_operation=_label(failure_operation),
-        error_type=_label(error_type, ERROR_TYPE),
+        error_code=error_code, failure_operation=failure_operation, error_type=error_type,
     )
     if type(dictionary_substitution_count) is int and dictionary_substitution_count > 0:
         decision["dictionary_substitution_count"] = dictionary_substitution_count
@@ -115,7 +148,7 @@ def set_decision(policy_result, *, decision=None, status=None, rules=None, rule_
 
 def stream_failure(decision, result, operation, error=None, *, error_type=None):
     """Cleanup and exception translation must preserve the first diagnosed failure."""
-    if decision is not None and decision.get("status") not in {FAILED, "guardrail_intervened"}:
+    if decision is not None and decision.get("status") not in {FAILED, INTERVENED}:
         set_decision(result, decision=decision, status=FAILED, failure_operation=operation,
                      error_type=error_type if error is None else type(error).__name__)
 
@@ -214,27 +247,40 @@ def write_information(guardrail, data, mode, decision: Decision, started_wall, s
                 cards[:] = [entry for entry in cards if not matches(entry)]
 
         if should_write:
-            result = decision.get("policy_result", "guardrail_error")
-            details = {k: decision[k] for k in (
-                "rules", "rule_counts", "dictionary_substitution_count",
-                "error_code", "failure_operation", "error_type"
-            ) if decision.get(k)}
-            masked = decision.get("entity_counts", {})
-            detected = decision.get("detected_entity_count", {})
+            result = _public_label(decision.get("policy_result"), PUBLIC_RESULTS, "guardrail_error")
+            rules = sorted(PUBLIC_RULES.intersection(decision.get("rules", ())))
+            details = {
+                "rules": rules,
+                "rule_counts": {k: v for k, v in decision.get("rule_counts", {}).items()
+                                if k in PUBLIC_RULES and type(v) is int and v > 0},
+            }
+            count = decision.get("dictionary_substitution_count")
+            if type(count) is int and count > 0:
+                details["dictionary_substitution_count"] = count
+            details["error_code"] = _public_label(decision.get("error_code"), PUBLIC_ERROR_CODES)
+            details["failure_operation"] = _public_label(decision.get("failure_operation"), PUBLIC_OPERATIONS)
+            if error_type := decision.get("error_type"):
+                fallback = "upstream_error" if result == "upstream_failure" else "internal_error"
+                details["error_type"] = _public_label(error_type, PUBLIC_ERROR_TYPES, fallback)
+            details = {key: value for key, value in details.items() if value}
+            masked = _safe_entity_counts(decision.get("entity_counts"))
+            detected = _safe_entity_counts(decision.get("detected_entity_count"))
             guardrail.add_standard_logging_guardrail_information_to_request_data(
                 guardrail_json_response={"policy_result": result, **details},
                 request_data=data, guardrail_provider="ru-llm-proxy", event_type=mode,
-                guardrail_status=decision.get("status", FAILED),
+                guardrail_status=_public_label(decision.get("status"), PUBLIC_STATUSES, FAILED),
                 start_time=started_wall, end_time=time.time(),
                 duration=max(0., time.perf_counter() - started_perf),
                 masked_entity_count=masked,
                 tracing_detail={
                     "guardrail_action": result,
-                    "violation_categories": sorted(set(decision.get("rules", ())) | masked.keys() | detected.keys()),
+                    "violation_categories": sorted(set(rules) | masked.keys() | detected.keys()),
                     # LiteLLM copies tracing_detail into the spend entry before independently
                     # redacting guardrail_response. Never copy the request/exception here.
                     "ru_guardrail_report": {
-                        "version": 1, "analysis": decision.get("analysis", "not_started"),
+                        "version": 1,
+                        "analysis": _public_label(decision.get("analysis"), ("not_started", "partial", "complete"),
+                                                  "not_started"),
                         "detected_entity_count": detected, **details,
                     },
                 },

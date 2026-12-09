@@ -29,12 +29,17 @@ def get(url):
 
 
 def invoke(base, api, stream, guardrails, content, *, metadata=None):
-    path = "/v1/chat/completions" if api == "chat" else "/v1/responses"
+    path, model = {
+        "chat": ("/v1/chat/completions", "mock-chat"),
+        "responses": ("/v1/responses", "mock-responses"),
+        "messages": ("/v1/messages", "mock-claude"),
+    }[api]
     if isinstance(guardrails, str):
         guardrails = [guardrails]
-    data = {"model": "mock-chat" if api == "chat" else "mock-responses",
-            "guardrails": guardrails, "stream": stream}
-    data.update({"messages": [{"role": "user", "content": content}]} if api == "chat" else {"input": content})
+    data = {"model": model, "guardrails": guardrails, "stream": stream}
+    data.update({"input": content} if api == "responses" else {"messages": [{"role": "user", "content": content}]})
+    if api == "messages":
+        data["max_tokens"] = 20
     if metadata is not None:
         data["metadata"] = metadata
     request = urllib.request.Request(base + path, data=json.dumps(data).encode(), headers=HEADERS)
@@ -222,7 +227,8 @@ def assert_safe_log(db, api_row, cards, call_id, expected_status=None):
         assert all(isinstance(card["guardrail_response"], dict) for card in cards)
     else:
         assert all(card["guardrail_response"] == "REDACTED_BY_LITELM" for card in cards)
-    assert not re.search(r"UI_FIXTURE_|ui_private_value", json.dumps(cards))
+    assert not re.search(r"UI_FIXTURE_|ui_private_value|ui_private_rule_id|synthetic_stream_error|Synthetic SSE failure",
+                         json.dumps(cards))
 
 
 def check_dictionary_card(base, compose, query):
@@ -241,7 +247,7 @@ def check_dictionary_card(base, compose, query):
     assert pre["ru_guardrail_report"]["dictionary_substitution_count"] == 1
     assert "rules" not in pre["ru_guardrail_report"]
     assert post["guardrail_action"] == "skipped"
-    print("PASS dictionary ID matches source under both spend redaction modes", call_id, flush=True)
+    print("PASS dictionary source and rule ID stay out of the card", call_id, flush=True)
 
 
 def check_forged_metadata(base, compose, query):
@@ -710,6 +716,21 @@ def check_core(base, compose, query):
                 print("PASS", api, "stream" if stream else "plain", pre_action, call_id, flush=True)
 
 
+def check_upstream_error_cards(base, compose, query):
+    for marker, error_type in (("UI_DIAGNOSTIC_SSE_KNOWN", "overloaded_error"),
+                               ("UI_DIAGNOSTIC_SSE", "upstream_error")):
+        status, call_id, body = invoke(base, "messages", True, "test-mask", marker)
+        assert status == 200 and "Synthetic SSE failure" in body
+        db, api_row, cards = wait_for_cards(base, compose, query, call_id, 2, marker)
+        assert_safe_log(db, api_row, cards, call_id)
+        post, = [card for card in cards if card["guardrail_mode"] == "post_call"]
+        assert post["guardrail_action"] == "upstream_failure"
+        assert post["guardrail_status"] == "guardrail_failed_to_respond"
+        assert post["ru_guardrail_report"]["failure_operation"] == "upstream_protocol"
+        assert post["ru_guardrail_report"]["error_type"] == error_type
+        print("PASS sanitized upstream error in first INSERT and Logs API", error_type, call_id, flush=True)
+
+
 def check(base, compose, scenario=None):
     start = (datetime.datetime.now(datetime.timezone.utc) -
              datetime.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
@@ -720,6 +741,8 @@ def check(base, compose, scenario=None):
         check_writer_independence(base, compose, query)
     if scenario in (None, "core"):
         check_core(base, compose, query)
+    if scenario in (None, "upstream-error"):
+        check_upstream_error_cards(base, compose, query)
     if scenario in (None, "dictionary"):
         check_dictionary_card(base, compose, query)
     if scenario in (None, "forged"):
@@ -748,7 +771,7 @@ def check(base, compose, scenario=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--scenario", choices=(
-        "core", "dictionary", "forged", "multiple-pre", "multiple-post",
+        "core", "upstream-error", "dictionary", "forged", "multiple-pre", "multiple-post",
         "interrupted", "disconnect-chat", "disconnect-responses", "mapping-failure",
         "writer-independence", "spend-disabled", "error-disabled",
     ))

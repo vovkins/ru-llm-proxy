@@ -13,6 +13,11 @@ model_list:
       api_key: os.environ/OPENAI_API_KEY
       input_cost_per_token: 0.000001
       output_cost_per_token: 0.000002
+  - model_name: mock-claude
+    litellm_params:
+      model: anthropic/mock-claude
+      api_base: http://mock-upstream:8080
+      api_key: os.environ/ANTHROPIC_API_KEY
 guardrails:
   - guardrail_name: test-mask
     litellm_params:
@@ -31,7 +36,7 @@ guardrails:
       pii_mode: mask
       dictionary_substitutions_enabled: true
       dictionary_substitutions_json: >-
-        {"substitutions":[{"id":"ui_private_value","source":"ui_private_value","replacement":"NeutralCorp","restore":false}]}
+        {"substitutions":[{"id":"ui_private_rule_id","source":"ui_private_value","replacement":"NeutralCorp","restore":false}]}
   - guardrail_name: test-post
     litellm_params:
       guardrail: litellm_guardrails.pii_guardrail.RuPIIGuardrail
