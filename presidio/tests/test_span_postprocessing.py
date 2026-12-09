@@ -2222,3 +2222,39 @@ def test_window_merge_plain_text_requires_whole_standalone_command(
             document_edges=document_edges,
         )
         assert [text[item.span[0]:item.span[1]] for item in expanded] == [expected]
+
+
+@pytest.mark.parametrize(
+    "text,span,expected",
+    [
+        ("Ф.И.О. = МАРИЯ ИВАНОВА.", (11, 22, "PERSON", 0.91), "МАРИЯ ИВАНОВА"),
+        ("Ф.И.О. = ИВАН ПЕТРОВ.", (11, 20, "PERSON", 0.91), "ИВАН ПЕТРОВ"),
+        ("Название организации: СЕВЕРНЫЙ КОНТУР.", (24, 37, "LOCATION", 0.90), "СЕВЕРНЫЙ КОНТУР"),
+        ("Сотрудник Иванов зашел", (12, 16, "PERSON", 0.88), "Иванов"),
+    ],
+)
+def test_split_word_left_repair_recovers_leading_wordpiece_subword(text, span, expected):
+    repaired = postprocess_spans(text, [span], "secrets-contracts")
+    assert [(text[s:e], lbl) for s, e, lbl, _ in repaired] == [(expected, span[2])]
+
+
+@pytest.mark.parametrize(
+    "text,span,document_edges",
+    [
+        # Short 2-char subword noise inside an ordinary word is not expanded.
+        ("SELECT 'Молоко'", (12, 14, "PERSON", 0.7), (True, True)),
+        # camelCase code identifier is not expanded across case transition.
+        ("const userIvanov = 1;", (10, 16, "PERSON", 0.8), (True, True)),
+        # snake_case identifier bordering '_' is not expanded.
+        ("my_ivanov_data", (5, 9, "PERSON", 0.8), (True, True)),
+        # Digit prefix bordering identifier is not expanded.
+        ("id99ivanov", (6, 10, "PERSON", 0.8), (True, True)),
+        # Artificial chunk start without left document edge is not expanded.
+        ("МАРИЯ ИВАНОВА", (2, 13, "PERSON", 0.9), (False, True)),
+    ],
+)
+def test_split_word_left_repair_skips_code_noise_and_chunk_edges(text, span, document_edges):
+    repaired = postprocess_spans(
+        text, [span], "secrets-contracts", document_edges=document_edges
+    )
+    assert repaired == [span]
