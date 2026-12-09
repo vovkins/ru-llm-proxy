@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from export_triton_model import parity_cases, validate_components
 from model_artifact import MODEL_DIRECTORY, file_sha256, load_and_verify_embedded_manifest
-from model_contract import INPUT_NAMES, parse_dynamic_padding
+from model_contract import INPUT_NAMES, SEQUENCE_LENGTH, parse_dynamic_padding
 from onnx_artifact import load_export_manifest
 
 
@@ -20,11 +20,11 @@ def invalid_tensor_cases(*, dynamic_sequence=False):
             (1, 32, "INT32"),
         )
     return (
-        (0, 386, "INT64"),
-        (33, 386, "INT64"),
-        (1, 385, "INT64"),
-        (1, 387, "INT64"),
-        (1, 386, "INT32"),
+        (0, SEQUENCE_LENGTH, "INT64"),
+        (33, SEQUENCE_LENGTH, "INT64"),
+        (1, SEQUENCE_LENGTH - 1, "INT64"),
+        (1, SEQUENCE_LENGTH + 1, "INT64"),
+        (1, SEQUENCE_LENGTH, "INT32"),
     )
 
 
