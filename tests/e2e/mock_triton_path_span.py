@@ -179,7 +179,7 @@ class MockTritonPathSpanBackend:
             source_model_sha256=files["model.safetensors"],
             tokenizer_sha256=files["tokenizer.json"],
             onnx_sha256=export_manifest["onnx_sha256"],
-            dynamic_sequence=parse_dynamic_padding(),
+            dynamic_sequence=bool(export_manifest.get("dynamic_sequence", False)),
         )
         tokenizer = ContentTokenizer(model_dir)
         rules = build_inference_rules(tokenizer, fixture_cases)
