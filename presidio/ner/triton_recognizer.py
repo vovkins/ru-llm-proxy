@@ -811,12 +811,12 @@ class TritonNERRecognizer:
         try:
             tokenizer = ContentTokenizer(self.model_directory)
             config = json.loads((self.model_directory / "config.json").read_text())
-            if self._dynamic_padding:
-                model = TritonModel(
-                    self._backend_settings, manifest, config, dynamic_padding=True
-                )
-            else:
-                model = TritonModel(self._backend_settings, manifest, config)
+            model = TritonModel(
+                self._backend_settings,
+                manifest,
+                config,
+                dynamic_padding=self._dynamic_padding,
+            )
             self._validate_runtime_components(tokenizer, model)
             if len(tokenizer) != config["vocab_size"]:
                 raise NERConfigurationError("Tokenizer vocabulary does not match model config")

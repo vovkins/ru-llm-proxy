@@ -1079,7 +1079,7 @@ def _mock_runtime(monkeypatch, tmp_path, tokenizer=None, model=None):
     model = model or FakeModel([0, 0, 0])
     monkeypatch.setattr("presidio.ner.triton_recognizer.load_and_verify_runtime_artifact", lambda _p: _manifest())
     monkeypatch.setattr("presidio.ner.tokenization.ContentTokenizer", lambda _p: tokenizer)
-    monkeypatch.setattr("presidio.ner.triton_model.TritonModel", lambda *_a: model)
+    monkeypatch.setattr("presidio.ner.triton_model.TritonModel", lambda *_a, **_kw: model)
     (tmp_path / "config.json").write_text('{"vocab_size":3}')
     return model
 

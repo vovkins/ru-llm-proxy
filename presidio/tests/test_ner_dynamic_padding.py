@@ -417,3 +417,57 @@ def test_analysis_signature_matches_for_unset_and_zero_and_differs_for_one(monke
 
     assert sig_unset == sig_zero
     assert sig_one != sig_zero
+
+
+@pytest.mark.parametrize("dynamic_padding", [False, True])
+@pytest.mark.parametrize("bad_shape", [(), (32,), (1, 32, 1)])
+def test_triton_model_rejects_non_2d_tensor_before_indexing_shape(
+    dynamic_padding, bad_shape
+):
+    triton_model, _ = _dynamic_fixture_model(
+        dynamic_padding=dynamic_padding,
+        dynamic_export=dynamic_padding,
+        dynamic_dims=dynamic_padding,
+    )
+    with pytest.raises(NERConfigurationError, match="Triton input shape"):
+        triton_model(
+            **{name: np.zeros(bad_shape, dtype=np.int64) for name in INPUT_NAMES}
+        )
+
+
+def test_loader_passes_explicit_false_dynamic_padding_overriding_env(
+    monkeypatch, tmp_path
+):
+    from presidio.ner import triton_recognizer as module
+
+    monkeypatch.setenv(DYNAMIC_PADDING_ENV, "1")
+    captured: dict = {}
+    fixture, _ = _dynamic_fixture_model(
+        dynamic_padding=False, dynamic_export=False, dynamic_dims=False
+    )
+
+    def _capture_triton_model(*args, **kwargs):
+        captured["kwargs"] = kwargs
+        return fixture
+
+    monkeypatch.setattr("presidio.ner.triton_model.TritonModel", _capture_triton_model)
+    (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 3}))
+    monkeypatch.setattr(
+        module,
+        "load_and_verify_runtime_artifact",
+        lambda _path: SimpleNamespace(
+            model_id=PROFILES["tiny2"].model_id,
+            revision=PROFILES["tiny2"].revision,
+            architecture="BertForTokenClassification",
+        ),
+    )
+    monkeypatch.setattr(
+        "presidio.ner.tokenization.ContentTokenizer",
+        lambda _p: FakeTokenizer([(0, 4)]),
+    )
+
+    recognizer = TritonNERRecognizer(model_directory=tmp_path, dynamic_padding=False)
+    recognizer.load_model()
+
+    assert captured["kwargs"]["dynamic_padding"] is False
+    assert recognizer.runtime_info()["dynamic_padding"] is False

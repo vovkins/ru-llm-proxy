@@ -226,13 +226,16 @@ class TritonModel:
         arrays = {name: np.ascontiguousarray(value, dtype='<i8')
                   for name, value in inputs.items()}
         shape = arrays['input_ids'].shape
-        valid_sequence = (
-            1 <= shape[1] <= SEQUENCE_LENGTH
-            if self._dynamic_padding
-            else shape[1] == SEQUENCE_LENGTH
-        )
-        if (len(shape) != 2 or not 1 <= shape[0] <= self.max_batch_size or
-            not valid_sequence or any(item.shape != shape for item in arrays.values())):
+        if (
+            len(shape) != 2
+            or not 1 <= shape[0] <= self.max_batch_size
+            or not (
+                1 <= shape[1] <= SEQUENCE_LENGTH
+                if self._dynamic_padding
+                else shape[1] == SEQUENCE_LENGTH
+            )
+            or any(item.shape != shape for item in arrays.values())
+        ):
             raise NERConfigurationError(
                 f'Triton input shape must be batch x1..{SEQUENCE_LENGTH}'
                 if self._dynamic_padding
