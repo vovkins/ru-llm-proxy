@@ -87,6 +87,18 @@ def run_requests(url, path, *, units, requests, concurrency, raw_batch=None, fre
     return result
 
 
+def _target_sequence_length(length: int, *, dynamic_padding: bool, max_sequence_length: int) -> int:
+    try:
+        from model_contract import bucket_sequence_length
+    except ImportError:
+        from presidio.model_contract import bucket_sequence_length
+    return (
+        bucket_sequence_length(length, max_sequence_length)
+        if dynamic_padding
+        else max_sequence_length
+    )
+
+
 def serve():
     import analyzer_server as server
     from fastapi import HTTPException
@@ -126,10 +138,14 @@ def serve():
         tokenizer = recognizer._tokenizer
         values = tokenizer.build_inputs_with_special_tokens(content)
         length = len(values)
-        values += [tokenizer.pad_token_id] * (SEQUENCE_LENGTH - length)
+        dynamic_padding = bool(recognizer.runtime_info().get('dynamic_padding', False))
+        target_length = _target_sequence_length(
+            length, dynamic_padding=dynamic_padding, max_sequence_length=SEQUENCE_LENGTH
+        )
+        values += [tokenizer.pad_token_id] * (target_length - length)
         inputs = {'input_ids': np.asarray([values] * batch, dtype=np.int64),
-                  'attention_mask': np.asarray([[1] * length + [0] * (SEQUENCE_LENGTH - length)] * batch, dtype=np.int64),
-                  'token_type_ids': np.zeros((batch, SEQUENCE_LENGTH), dtype=np.int64)}
+                  'attention_mask': np.asarray([[1] * length + [0] * (target_length - length)] * batch, dtype=np.int64),
+                  'token_type_ids': np.zeros((batch, target_length), dtype=np.int64)}
         # Measure the server, not the adapter's intentional Analyzer admission limit.
         metadata = {'inputs': [{'name': name, 'shape': list(value.shape), 'datatype': 'INT64',
                                  'parameters': {'binary_data_size': value.nbytes}}
@@ -144,12 +160,13 @@ def serve():
             size = int(response.headers['Inference-Header-Content-Length'])
             if not 0 < size <= 65536:
                 raise ValueError('Invalid research response header size')
-            expected = batch * SEQUENCE_LENGTH * 17 * 4
+            expected = batch * target_length * 17 * 4
             data = response.read(size + expected + 1)
         output = json.loads(data[:size])['outputs'][0]
-        if len(data) != size + expected or output['shape'] != [batch, SEQUENCE_LENGTH, 17]:
+        if len(data) != size + expected or output['shape'] != [batch, target_length, 17]:
             raise ValueError('Unexpected research tensor shape/size')
         return {'batch': batch, 'content_tokens_per_window': len(content),
+                'dynamic_padding': dynamic_padding, 'padded_sequence_length': target_length,
                 'logits_shape': output['shape'], 'model_http_seconds': time.perf_counter() - started}
 
     # Only a disposable, network-isolated test process exposes these routes.
