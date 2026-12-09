@@ -7,9 +7,9 @@
 
 ## Запуск
 
-Сборка автоматически получает шесть файлов
-[`Katerina-Bir/rubert-tiny2-secret-detection`](https://huggingface.co/Katerina-Bir/rubert-tiny2-secret-detection/tree/4137142e79d52b0b69370e0e3dceb2d6ad82591d)
-на ревизии `4137142e79d52b0b69370e0e3dceb2d6ad82591d`.
+Сборка автоматически получает семь файлов
+[`Katerina-Bir/rubert-tiny2-secret-detection`](https://huggingface.co/Katerina-Bir/rubert-tiny2-secret-detection/tree/bab931a08b416c1d9bf12fcb404fb3697150aaa7)
+на ревизии `bab931a08b416c1d9bf12fcb404fb3697150aaa7`.
 Размеры и SHA-256 закреплены в `presidio/model_manifest.json`; ручного варианта
 поставки и выбора модели нет. CA и прокси сборки сохраняются. Новых ключей LLM
 для проверки экспорта не требуется.

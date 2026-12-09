@@ -3,8 +3,7 @@
 import os
 
 MODEL_ID = "Katerina-Bir/rubert-tiny2-secret-detection"
-# TODO(hf-upload): replace with exact 40-hex HuggingFace commit SHA after uploading hf_release_tiny2_v25/
-MODEL_REVISION = "1111111111111111111111111111111111111111"
+MODEL_REVISION = "bab931a08b416c1d9bf12fcb404fb3697150aaa7"
 MODEL_VARIANT = "tiny2-v2.5-fp32-w512-20261209"
 MODEL_ARCHITECTURE = "BertForTokenClassification"
 TRITON_URL = "http://nginx:8000"

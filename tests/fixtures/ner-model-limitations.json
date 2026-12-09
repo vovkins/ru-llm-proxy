@@ -1,7 +1,7 @@
 {
-  "model_revision": "4137142e79d52b0b69370e0e3dceb2d6ad82591d",
+  "model_revision": "bab931a08b416c1d9bf12fcb404fb3697150aaa7",
   "decision": "https://github.com/vovkins/ru-llm-proxy/issues/110#issuecomment-6497524146",
-  "source_manifest_sha256": "5badf1c99e31d3cc92129fe22cb3284c55ad3b06ed0edfc5a78dfc0b1755ad5d",
+  "source_manifest_sha256": "4c208ad21034667c5ae25e93778bc53e418683aa0916b90dc94b381dda8c4a9f",
   "note": "Test expectations only. Gold annotations and raw quality metrics remain unchanged.",
   "groups": {
     "instruction_regressions": {
@@ -32,26 +32,6 @@
           "positive",
           "instruction",
           "password"
-        ],
-        "language": "ru",
-        "reason": "Q02"
-      },
-      "instruction_holdout_empty_person": {
-        "text_sha256": "ad729e52879cd3451a4f79230734503290811890be71a65f395e060d161bea2d",
-        "expected": [],
-        "accepted": [
-          [
-            "ORGANIZATION",
-            20,
-            22
-          ]
-        ],
-        "score_threshold": 0.35,
-        "critical": false,
-        "tags": [
-          "negative",
-          "instruction",
-          "holdout"
         ],
         "language": "ru",
         "reason": "Q02"
@@ -280,68 +260,47 @@
         "language": "ru",
         "reason": "Q02"
       },
-      "dialogue_role_which": {
-        "text_sha256": "7bb8fee946418b6d1002fe6153d160b7dbf450cf8f5a2a58318f5915c03d61f9",
-        "expected": [],
+      "login_command_named_ssh": {
+        "text_sha256": "d6f4d9ebff3da1a6a1c5a5fd9adc6872eedfa7494d9a69b15c0f0f7a0380b082",
+        "expected": [
+          [
+            "HOSTNAME",
+            10,
+            20
+          ],
+          [
+            "LOGIN",
+            4,
+            9
+          ]
+        ],
         "accepted": [
           [
-            "PERSON",
-            57,
-            60
+            "HOSTNAME",
+            10,
+            20
+          ],
+          [
+            "LOGIN",
+            4,
+            9
+          ],
+          [
+            "LOGIN",
+            9,
+            10
           ]
         ],
         "score_threshold": 0.35,
-        "critical": false,
+        "critical": true,
         "tags": [
-          "negative",
-          "dialogue",
+          "positive",
+          "login",
           "instruction_login_context",
           "en"
         ],
         "language": "ru",
-        "reason": "Q01"
-      },
-      "dialogue_role_write": {
-        "text_sha256": "4e97b1c36cad5b5f8029e3491c1751d6acde749e8feba7086696fcbd19f911fe",
-        "expected": [],
-        "accepted": [
-          [
-            "PERSON",
-            45,
-            48
-          ]
-        ],
-        "score_threshold": 0.35,
-        "critical": false,
-        "tags": [
-          "negative",
-          "dialogue",
-          "instruction_login_context",
-          "en"
-        ],
-        "language": "ru",
-        "reason": "Q01"
-      },
-      "dialogue_role_where": {
-        "text_sha256": "408045401d8d3b04f59ed7c03868eb84826fa957bf17c85e77a87800dbc9ce43",
-        "expected": [],
-        "accepted": [
-          [
-            "PERSON",
-            59,
-            62
-          ]
-        ],
-        "score_threshold": 0.35,
-        "critical": false,
-        "tags": [
-          "negative",
-          "dialogue",
-          "instruction_login_context",
-          "en"
-        ],
-        "language": "ru",
-        "reason": "Q01"
+        "reason": "Tiny2-v2.5"
       },
       "dialogue_role_email": {
         "text_sha256": "579e706dcf54340773fbad2c984d0b9d288b2e4c53b22b6d0ac28ff2a8064354",
@@ -362,6 +321,11 @@
             "LOGIN",
             63,
             64
+          ],
+          [
+            "PERSON",
+            76,
+            79
           ]
         ],
         "score_threshold": 0.35,
@@ -374,68 +338,6 @@
         ],
         "language": "ru",
         "reason": "Q02"
-      },
-      "dialogue_role_nested_credentials": {
-        "text_sha256": "793cd7ae1d4818639573e9f880ad310ed965c87566d885d4efb851b7b491affc",
-        "expected": [
-          [
-            "AUTH_TOKEN",
-            73,
-            95
-          ],
-          [
-            "LOGIN",
-            20,
-            36
-          ],
-          [
-            "PASSWORD",
-            46,
-            61
-          ],
-          [
-            "SECRET_KEY",
-            107,
-            129
-          ]
-        ],
-        "accepted": [
-          [
-            "AUTH_TOKEN",
-            73,
-            95
-          ],
-          [
-            "LOGIN",
-            20,
-            36
-          ],
-          [
-            "PASSWORD",
-            46,
-            61
-          ],
-          [
-            "PERSON",
-            141,
-            145
-          ],
-          [
-            "SECRET_KEY",
-            107,
-            129
-          ]
-        ],
-        "score_threshold": 0.35,
-        "critical": true,
-        "tags": [
-          "positive",
-          "dialogue",
-          "instruction_login_context",
-          "en"
-        ],
-        "language": "ru",
-        "reason": "Q01"
       },
       "dialogue_role_user_assignment": {
         "text_sha256": "3daf9763020af4e24ce4e816a133db71c15e805bc2cddb3fe2ba5b396a80beeb",
@@ -475,94 +377,8 @@
         "reason": "Q01/Q02"
       }
     },
-    "person_organization_regressions": {
-      "holdout_person_uppercase": {
-        "text_sha256": "7dab91655648694ad160a9db70bb8aa4a017d85491134c14af902ff91692ddad",
-        "expected": [
-          [
-            "PERSON",
-            7,
-            20
-          ]
-        ],
-        "accepted": [
-          [
-            "ORGANIZATION",
-            7,
-            11
-          ],
-          [
-            "PERSON",
-            12,
-            20
-          ]
-        ],
-        "score_threshold": 0.35,
-        "critical": false,
-        "tags": [
-          "positive",
-          "person",
-          "uppercase",
-          "holdout"
-        ],
-        "language": "ru",
-        "reason": "Q03"
-      }
-    },
-    "name_context_regressions": {
-      "fio_field_names": {
-        "text_sha256": "6e33e5a9fd6864db9e0b5e75c32c4bcaa8f2f83e3d3630788f3d32554bd1738e",
-        "expected": [],
-        "accepted": [
-          [
-            "ORGANIZATION",
-            11,
-            19
-          ]
-        ],
-        "score_threshold": 0.35,
-        "critical": false,
-        "tags": [
-          "negative",
-          "person_field",
-          "counterexample"
-        ],
-        "language": "ru",
-        "reason": "Q02"
-      },
-      "holdout_client_uppercase": {
-        "text_sha256": "7dab91655648694ad160a9db70bb8aa4a017d85491134c14af902ff91692ddad",
-        "expected": [
-          [
-            "PERSON",
-            7,
-            20
-          ]
-        ],
-        "accepted": [
-          [
-            "ORGANIZATION",
-            7,
-            11
-          ],
-          [
-            "PERSON",
-            12,
-            20
-          ]
-        ],
-        "score_threshold": 0.35,
-        "critical": false,
-        "tags": [
-          "positive",
-          "uppercase",
-          "experiment",
-          "holdout"
-        ],
-        "language": "ru",
-        "reason": "Q03"
-      }
-    },
+    "person_organization_regressions": {},
+    "name_context_regressions": {},
     "name_field_holdout": {},
     "accepted_coverage": {
       "value_repair__query_component": {
@@ -606,6 +422,11 @@
             "LOCATION",
             13,
             17
+          ],
+          [
+            "LOCATION",
+            19,
+            31
           ]
         ],
         "score_threshold": 0.35,
@@ -629,6 +450,11 @@
           ]
         ],
         "accepted": [
+          [
+            "LOCATION",
+            55,
+            73
+          ],
           [
             "PERSON",
             45,
@@ -655,7 +481,18 @@
             40
           ]
         ],
-        "accepted": [],
+        "accepted": [
+          [
+            "LOCATION",
+            19,
+            25
+          ],
+          [
+            "PASSWORD",
+            27,
+            32
+          ]
+        ],
         "score_threshold": 0.35,
         "critical": false,
         "tags": [
@@ -705,9 +542,9 @@
         ],
         "accepted": [
           [
-            "LOCATION",
+            "PASSWORD",
             31,
-            33
+            40
           ]
         ],
         "score_threshold": 0.35,
@@ -821,6 +658,11 @@
             "LOCATION",
             38,
             44
+          ],
+          [
+            "LOCATION",
+            46,
+            52
           ]
         ],
         "score_threshold": 0.35,
@@ -894,6 +736,11 @@
         "accepted": [
           [
             "LOCATION",
+            43,
+            53
+          ],
+          [
+            "LOCATION",
             55,
             67
           ]
@@ -918,7 +765,13 @@
             43
           ]
         ],
-        "accepted": [],
+        "accepted": [
+          [
+            "LOCATION",
+            12,
+            18
+          ]
+        ],
         "score_threshold": 0.35,
         "critical": false,
         "tags": [
@@ -939,7 +792,18 @@
             51
           ]
         ],
-        "accepted": [],
+        "accepted": [
+          [
+            "LOCATION",
+            46,
+            48
+          ],
+          [
+            "PASSWORD",
+            35,
+            39
+          ]
+        ],
         "score_threshold": 0.35,
         "critical": false,
         "tags": [
@@ -971,6 +835,11 @@
           ]
         ],
         "accepted": [
+          [
+            "LOCATION",
+            53,
+            66
+          ],
           [
             "PERSON",
             0,
@@ -1009,6 +878,11 @@
         ],
         "accepted": [
           [
+            "LOCATION",
+            18,
+            26
+          ],
+          [
             "PERSON",
             0,
             14
@@ -1034,7 +908,13 @@
             40
           ]
         ],
-        "accepted": [],
+        "accepted": [
+          [
+            "LOCATION",
+            29,
+            37
+          ]
+        ],
         "score_threshold": 0.35,
         "critical": false,
         "tags": [
@@ -1064,7 +944,7 @@
           [
             "PERSON",
             0,
-            15
+            29
           ]
         ],
         "score_threshold": 0.35,

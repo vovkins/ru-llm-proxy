@@ -73,7 +73,7 @@ def test_project_manifest_pins_only_runtime_model_files():
     manifest = load_manifest(manifest_path)
 
     assert manifest.model_id == "Katerina-Bir/rubert-tiny2-secret-detection"
-    assert manifest.revision == "1111111111111111111111111111111111111111"
+    assert manifest.revision == "bab931a08b416c1d9bf12fcb404fb3697150aaa7"
     assert manifest.architecture == "BertForTokenClassification"
     assert {model_file.path for model_file in manifest.files} == EXPECTED_MODEL_FILES
     weights = next(item for item in manifest.files if item.path == "model.safetensors")

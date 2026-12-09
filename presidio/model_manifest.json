@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "model_id": "Katerina-Bir/rubert-tiny2-secret-detection",
-  "revision": "1111111111111111111111111111111111111111",
+  "revision": "bab931a08b416c1d9bf12fcb404fb3697150aaa7",
   "architecture": "BertForTokenClassification",
   "license": "mit",
   "base_model": "cointegrated/rubert-tiny2",

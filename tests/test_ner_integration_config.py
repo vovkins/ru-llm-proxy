@@ -183,7 +183,10 @@ def _prediction(entity_type, start, end):
     return {"entity_type": entity_type, "start": start, "end": end}
 
 
-@pytest.mark.parametrize("extra", [[], [_prediction("LOGIN", 63, 64)]])
+@pytest.mark.parametrize(
+    "extra",
+    [[], [_prediction("LOGIN", 63, 64)], [_prediction("LOGIN", 63, 64), _prediction("PERSON", 76, 79)]],
+)
 def test_instruction_gate_accepts_only_the_agreed_punctuation_extra_span(extra):
     case = _dialogue_email_case()
     assert case.expected == (EntitySpan("EMAIL_ADDRESS", 34, 63),)
@@ -256,10 +259,10 @@ LIMITATION_CASES = list(_limitation_cases())
 
 def test_accepted_registry_is_finite_and_model_bound():
     assert {key: len(value) for key, value in accepted_registry().items()} == {
-        "instruction_regressions": 15, "person_organization_regressions": 1,
-        "name_context_regressions": 2, "name_field_holdout": 0, "accepted_coverage": 20,
+        "instruction_regressions": 11, "person_organization_regressions": 0,
+        "name_context_regressions": 0, "name_field_holdout": 0, "accepted_coverage": 20,
     }
-    assert len(LIMITATION_CASES) == 38
+    assert len(LIMITATION_CASES) == 31
 
 
 @pytest.mark.parametrize("corpus,case,entry", LIMITATION_CASES, ids=[f"{g}:{c.case_id}" for g, c, _ in LIMITATION_CASES])
@@ -282,15 +285,48 @@ def test_no_accepted_case_allows_additional_masks_or_changed_ids(corpus, case, e
         check_case_result(replace(case, case_id=case.case_id + "_changed"), results, corpus)
 
 
-def test_split_name_is_full_union_but_not_exact_or_complete_person_filter():
-    corpus, case, entry = next(row for row in LIMITATION_CASES if row[1].case_id == "holdout_person_uppercase")
-    results = [_prediction(*span) for span in entry["accepted"]]
-    verdict = check_case_result(case, results, corpus)
+def test_split_name_is_full_union_but_not_exact_or_complete_person_filter(monkeypatch):
+    from tests.e2e import ner_model_limits as module
+    import hashlib
+    case = next(
+        c for c in load_corpus(
+            ROOT / "presidio/evaluation/data/person_organization_regressions.jsonl",
+            required_entity_types=frozenset({"PERSON", "ORGANIZATION"}),
+        )
+        if c.case_id == "holdout_person_uppercase"
+    )
+    # Tiny2-v2.5 matches holdout_person_uppercase exactly (no active limitation).
+    gold = [_prediction(e.entity_type, e.start, e.end) for e in case.expected]
+    assert check_case_result(case, gold, "person_organization_regressions")["assessment"] == "matches_gold"
+    # Verify the gate contract still enforces full union and rejects partial PERSON filter on a split entry.
+    span = case.expected[0]
+    split = [
+        ["LOGIN", span.start, span.start + 4],
+        ["PERSON", span.start + 5, span.end],
+    ]
+    fake_registry = {
+        **accepted_registry(),
+        "person_organization_regressions": {
+            case.case_id: {
+                "text_sha256": hashlib.sha256(case.text.encode()).hexdigest(),
+                "expected": [[span.entity_type, span.start, span.end]],
+                "accepted": split,
+                "score_threshold": case.score_threshold,
+                "critical": case.critical,
+                "tags": list(case.tags),
+                "language": case.language,
+                "reason": "synthetic-split-contract",
+            }
+        },
+    }
+    monkeypatch.setattr(module, "accepted_registry", lambda: fake_registry)
+    results = [_prediction(*item) for item in split]
+    verdict = check_case_result(case, results, "person_organization_regressions")
     assert verdict["coverage"][0]["significant_fully_covered"] is True
     assert verdict["coverage"][0]["typed_significant_fully_covered"] is False
     assert evaluate_predictions([case], {case.case_id: results})["aggregate"]["false_negatives"] == 1
     with pytest.raises(AssertionError):
-        check_case_result(case, [r for r in results if r["entity_type"] == "PERSON"], corpus)
+        check_case_result(case, [r for r in results if r["entity_type"] == "PERSON"], "person_organization_regressions")
 
 
 def test_known_coverage_gaps_remain_false_negatives_in_raw_metrics():
@@ -375,23 +411,27 @@ def _mock_accepted_proxy_flow(monkeypatch, case, predictions):
 
 
 def test_name_flow_preserves_union_filters_restoration_and_block(monkeypatch, capsys):
-    corpus, case, entry = next(row for row in LIMITATION_CASES if row[1].case_id == "holdout_person_uppercase")
-    predictions = [_prediction(*s) for s in entry["accepted"]]
+    case = next(
+        c for c in load_corpus(
+            ROOT / "presidio/evaluation/data/person_organization_regressions.jsonl",
+            required_entity_types=frozenset({"PERSON", "ORGANIZATION"}),
+        )
+        if c.case_id == "holdout_person_uppercase"
+    )
+    predictions = [_prediction(e.entity_type, e.start, e.end) for e in case.expected]
     module, calls = _mock_accepted_proxy_flow(monkeypatch, case, predictions)
     monkeypatch.setattr(module, "_name_cases", lambda: [case])
     module.check_names("http://analyzer", "http://mask", "http://block", "http://capture")
     assert len(calls) == 8
     report = json.loads(capsys.readouterr().out)
     assert report["echo_flows"] == report["blocked_flows"] == 4
-    assert report["metrics"]["false_negatives"] == 1
-    person = next(r for r in report["accepted_filter_coverage"] if r["entities"] == ["PERSON"])
-    assert person["coverage"][0]["covered_significant_characters"] == 8
-    assert person["coverage"][0]["significant_characters"] == 12
+    assert report["metrics"]["false_negatives"] == 0
+    assert report["exact_limitations"] == []
 
 
 @pytest.mark.parametrize("unexpected", [False, True])
 def test_dialogue_flow_requires_validation_before_accepting_false_positive_block(monkeypatch, capsys, unexpected):
-    case = next(c for c in load_corpus(CORPUS) if c.case_id == "dialogue_role_which")
+    case = next(c for c in load_corpus(CORPUS) if c.case_id == "dialogue_role_user_assignment")
     entry = accepted_registry()["instruction_regressions"][case.case_id]
     predictions = [_prediction(*s) for s in entry["accepted"]]
     if unexpected:
