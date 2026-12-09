@@ -312,6 +312,15 @@ def test_verify_triton_export_invalid_tensor_cases_and_compose_wiring():
     assert "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-1}" in ci_analyzer_env
     assert ci_triton_env["PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING"] == "${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-1}"
 
+    workflow = yaml.safe_load((root / ".github/workflows/ner-model-integration.yml").read_text())
+    steps = workflow["jobs"]["ner-suites"]["steps"]
+    fixed_fallback = [
+        s for s in steps
+        if s.get("env", {}).get("PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING") == "0"
+        and s.get("run") == "make test-hf-model-run"
+    ]
+    assert len(fixed_fallback) == 1
+
 
 def test_dynamic_padding_still_enforces_max_sequence_length():
     model = _RecordingDynamicModel()
