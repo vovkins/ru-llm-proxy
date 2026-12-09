@@ -286,6 +286,8 @@ def _check_mask_chat(mask_url: str, capture_url: str, text: str, values: tuple[s
     if status != 200:
         raise RuntimeError(f"MASK chat request expected 200, got {status}")
     restored = body["choices"][0]["message"]["content"]
+    if restored != text:
+        raise RuntimeError("MASK chat response did not restore exact original text")
     missing = [val for val in values if val not in restored]
     if missing:
         raise RuntimeError("MASK chat response did not restore all protected values")

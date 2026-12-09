@@ -1353,12 +1353,22 @@ def test_ner_ci_suites_are_independent_without_relaxing_either_gate():
         assert steps[name]["run"] == command
         assert not steps[name].get("continue-on-error")
     for build_name in (
+        "Build static Analyzer image",
+        "Build static Triton image",
+        "Build static export validator image",
+    ):
+        assert steps[build_name]["if"] == "matrix.variant == 'dynamic-padding'"
+        assert "NER_DYNAMIC_SEQUENCE=0" in steps[build_name]["with"]["build-args"]
+    for build_name in (
         "Build dynamic Analyzer image",
         "Build dynamic Triton image",
         "Build dynamic export validator image",
     ):
         assert steps[build_name]["if"] == "matrix.variant == 'dynamic-padding'"
         assert "NER_DYNAMIC_SEQUENCE=1" in steps[build_name]["with"]["build-args"]
+    run_env = steps["Run three-mode dynamic padding integration"]["env"]
+    assert run_env["ANALYZER_IMAGE"] == "ru-llm-proxy-ner-tests:analyzer-static"
+    assert run_env["NER_TEST_TRITON_IMAGE"] == "ru-llm-proxy-ner-tests:triton-static"
     report = steps["Save bounded test reports without credentials"]
     assert report["if"] == "always()"
     assert "${{ matrix.variant }}" in report["with"]["name"]
@@ -1450,6 +1460,41 @@ def test_dynamic_padding_matrix_checks_enforce_all_invariants():
     )
     with pytest.raises(AssertionError, match="Entity parity mismatch"):
         dpc.verify_mode_matrix(bad_parity)
+
+
+def test_dynamic_padding_mask_chat_requires_exact_text_restoration(monkeypatch):
+    import dynamic_padding_checks as dpc
+
+    source_text = "Клиент Олег Волков, договор OV-2026/81."
+    values = ("Олег Волков", "OV-2026/81")
+    monkeypatch.setattr(dpc, "_reset_capture", lambda _url: None)
+    monkeypatch.setattr(
+        dpc,
+        "_read_capture",
+        lambda _url: {
+            "provider_requests": 1,
+            "provider_saw_canary": False,
+            "provider_saw_pii_placeholder": True,
+        },
+    )
+
+    # Exact match passes.
+    monkeypatch.setattr(
+        dpc,
+        "_http_json",
+        lambda *_a, **_k: (200, {"choices": [{"message": {"content": source_text}}]}),
+    )
+    dpc._check_mask_chat("http://mask", "http://cap", source_text, values)
+
+    # Mutated surrounding text must fail even when protected values are present.
+    corrupted = "Клиент Олег Волков, дог. OV-2026/81."
+    monkeypatch.setattr(
+        dpc,
+        "_http_json",
+        lambda *_a, **_k: (200, {"choices": [{"message": {"content": corrupted}}]}),
+    )
+    with pytest.raises(RuntimeError, match="exact original text"):
+        dpc._check_mask_chat("http://mask", "http://cap", source_text, values)
 
 
 @pytest.mark.parametrize("status,expected", [
