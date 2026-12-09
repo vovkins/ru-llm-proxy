@@ -52,7 +52,8 @@ class TritonModel:
         self._dynamic_padding = parse_dynamic_padding(dynamic_padding)
         trusted = (load_export_manifest(source_manifest=manifest) if export_manifest is None
                    else validate_export_manifest(export_manifest, manifest))
-        if self._dynamic_padding and not trusted.get('dynamic_sequence', False):
+        self._dynamic_sequence = bool(trusted.get('dynamic_sequence', False))
+        if self._dynamic_padding and not self._dynamic_sequence:
             raise NERConfigurationError('Dynamic padding requires an ONNX export with dynamic sequence axis')
         concurrency = load_capacity_settings().concurrency_limit
         self.client = client if client is not None else httpx.Client(
@@ -200,7 +201,7 @@ class TritonModel:
         from .triton_recognizer import NERConfigurationError
         try:
             maximum = validate_triton_config(
-                config, self.expected, dynamic_sequence=self._dynamic_padding
+                config, self.expected, dynamic_sequence=self._dynamic_sequence
             )
         except ValueError as error:
             raise NERConfigurationError(str(error)) from None

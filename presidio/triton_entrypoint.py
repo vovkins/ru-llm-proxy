@@ -20,8 +20,9 @@ def configure(root=Path('/models')):
             digest.update(block)
     if digest.hexdigest() != manifest.get('onnx_sha256'):
         raise ValueError('ONNX checksum mismatch')
+    dynamic_sequence = bool(manifest.get('dynamic_sequence', False))
     dynamic_padding = parse_dynamic_padding()
-    if dynamic_padding and not manifest.get('dynamic_sequence', False):
+    if dynamic_padding and not dynamic_sequence:
         raise ValueError('Dynamic padding requires an ONNX export with dynamic sequence axis')
     instances = int(os.getenv('TRITON_MODEL_INSTANCES', '2'))
     if not 1 <= instances <= 32:
@@ -34,7 +35,9 @@ def configure(root=Path('/models')):
         parameters.append(f'parameters {{ key: "{key}" value: {{ string_value: "{value}" }} }}')
     parameters += ['parameters { key: "precision" value: { string_value: "fp32" } }',
                    'parameters { key: "model_profile" value: { string_value: "tiny2" } }']
-    seq_dim = -1 if dynamic_padding else SEQUENCE_LENGTH
+    # Match the exported ONNX graph's sequence axis: a dynamic-axis graph requires
+    # dims: [-1] in config.pbtxt and serves both dynamic buckets and fixed-length fallback.
+    seq_dim = -1 if dynamic_sequence else SEQUENCE_LENGTH
     # With dims: [-1], Triton dynamic_batching groups only requests sharing the
     # same sequence length and dispatches mismatched lengths in separate batches.
     config = f'''name: "tiny2"

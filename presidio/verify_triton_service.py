@@ -6,11 +6,11 @@ import urllib.request
 
 try:
     from .model_artifact import load_manifest
-    from .model_contract import MODEL_ID, MODEL_REVISION, parse_dynamic_padding, validate_triton_config
+    from .model_contract import MODEL_ID, MODEL_REVISION, validate_triton_config
     from .onnx_artifact import load_export_manifest
 except ImportError:
     from model_artifact import load_manifest
-    from model_contract import MODEL_ID, MODEL_REVISION, parse_dynamic_padding, validate_triton_config
+    from model_contract import MODEL_ID, MODEL_REVISION, validate_triton_config
     from onnx_artifact import load_export_manifest
 
 MODEL_DIRECTORY = Path("/models/tiny2")
@@ -41,7 +41,9 @@ def check_service(directory=MODEL_DIRECTORY, url="http://127.0.0.1:8000"):
                 "source_model_sha256", "tokenizer_sha256", "label_contract_sha256", "onnx_sha256")}
             expected.update(precision="fp32", model_profile="tiny2")
             validate_triton_config(
-                json.loads(body), expected, dynamic_sequence=parse_dynamic_padding()
+                json.loads(body),
+                expected,
+                dynamic_sequence=bool(artifact.get("dynamic_sequence", False)),
             )
     return identity
 

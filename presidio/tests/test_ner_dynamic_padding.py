@@ -353,7 +353,15 @@ def test_triton_entrypoint_dynamic_sequence_config_and_fail_closed(tmp_path, mon
     (directory / "1/model.onnx").write_bytes(b"synthetic-graph")
     (directory / "export-manifest.json").write_text(json.dumps(metadata))
 
+    # Static export manifest writes fixed SEQUENCE_LENGTH when env is 0
+    monkeypatch.setenv(DYNAMIC_PADDING_ENV, "0")
+    configure(tmp_path)
+    fixed_text = (directory / "config.pbtxt").read_text()
+    assert fixed_text.count(f"dims: [{SEQUENCE_LENGTH}]") == 3
+    assert f"dims: [{SEQUENCE_LENGTH}, 17]" in fixed_text
+
     # Fail-closed if env enables dynamic padding for static export manifest
+    (directory / "config.pbtxt").unlink()
     monkeypatch.setenv(DYNAMIC_PADDING_ENV, "1")
     with pytest.raises(ValueError, match="dynamic sequence"):
         configure(tmp_path)
@@ -367,12 +375,29 @@ def test_triton_entrypoint_dynamic_sequence_config_and_fail_closed(tmp_path, mon
     assert config_text.count("dims: [-1]") == 3
     assert "dims: [-1, 17]" in config_text
 
-    # And when env is 0, even dynamic-capable manifest stays on fixed 386
+    # When env is 0 on a dynamic-axis export, Triton config must still keep dims: [-1]
+    # so Triton loads the dynamic ONNX graph and serves fixed-length fallback requests.
     monkeypatch.setenv(DYNAMIC_PADDING_ENV, "0")
     configure(tmp_path)
-    fixed_text = (directory / "config.pbtxt").read_text()
-    assert fixed_text.count("dims: [386]") == 3
-    assert "dims: [386, 17]" in fixed_text
+    fallback_text = (directory / "config.pbtxt").read_text()
+    assert fallback_text.count("dims: [-1]") == 3
+    assert "dims: [-1, 17]" in fallback_text
+
+
+def test_fixed_padding_fallback_works_against_dynamic_export_and_enforces_fixed_shape():
+    triton_model, state = _dynamic_fixture_model(
+        dynamic_padding=False, dynamic_export=True, dynamic_dims=True
+    )
+    out = triton_model(
+        **{name: np.zeros((1, SEQUENCE_LENGTH), dtype=np.int64) for name in INPUT_NAMES}
+    )
+    assert out.logits.shape == (1, SEQUENCE_LENGTH, 17)
+    assert state["all_shapes"] == [(1, SEQUENCE_LENGTH)]
+    # In fixed-padding mode, short dynamic tensors must still be rejected client-side.
+    with pytest.raises(NERConfigurationError, match=f"batch x{SEQUENCE_LENGTH}"):
+        triton_model(
+            **{name: np.zeros((1, 32), dtype=np.int64) for name in INPUT_NAMES}
+        )
 
 
 def test_validate_triton_config_distinguishes_fixed_and_dynamic_dims():
