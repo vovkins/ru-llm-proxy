@@ -55,3 +55,9 @@ def test_transport_failure_is_unavailable_not_model_miss(monkeypatch):
     assert value['successful'] == 0 and value['latency_ms']['p95'] is None
     assert value['samples'][0]['error_type'] == 'TimeoutError'
     assert 'sensitive body' not in str(value)
+
+
+def test_triton_probe_target_length_respects_dynamic_padding_mode():
+    assert probe._target_sequence_length(20, dynamic_padding=True, max_sequence_length=514) == 32
+    assert probe._target_sequence_length(400, dynamic_padding=True, max_sequence_length=514) == 514
+    assert probe._target_sequence_length(20, dynamic_padding=False, max_sequence_length=514) == 514

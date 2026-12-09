@@ -5,6 +5,14 @@ import re
 from typing import Any, Callable
 from .text_processing import NormalizedText
 
+try:
+    from model_contract import SEQUENCE_LENGTH
+except ImportError:
+    from presidio.model_contract import SEQUENCE_LENGTH
+
+_RECHECK_WINDOW_TOKENS = SEQUENCE_LENGTH - 2
+_RECHECK_HALF_WINDOW_TOKENS = _RECHECK_WINDOW_TOKENS // 2
+
 RECHECK_OFF = "off"
 RECHECK_SHELL_PROMPT = "shell-prompt"
 PROMPT = re.compile(
@@ -87,21 +95,21 @@ def confirmed_prompt_edges(
                 continue
             checked += 1
             indices = [i for i, (a, b) in enumerate(offsets) if a < end and start < b]
-            if not indices or len(input_ids) <= 384:
+            if not indices or len(input_ids) <= _RECHECK_WINDOW_TOKENS:
                 continue
             center = (indices[0] + indices[-1]) // 2
-            starts = sorted({min(max(0, center - 192 + shift), len(input_ids) - 384)
+            starts = sorted({min(max(0, center - _RECHECK_HALF_WINDOW_TOKENS + shift), len(input_ids) - _RECHECK_WINDOW_TOKENS)
                              for shift in (-32, 32)})
             if len(starts) != 2 or any(
-                indices[0] - a < 64 or a + 384 - indices[-1] - 1 < 64 for a in starts
+                indices[0] - a < 64 or a + _RECHECK_WINDOW_TOKENS - indices[-1] - 1 < 64 for a in starts
             ):
                 continue
         except Exception:
             continue
         check_cancelled()
         try:
-            predictions = infer([input_ids[a:a + 384] for a in starts],
-                                [offsets[a:a + 384] for a in starts])
+            predictions = infer([input_ids[a:a + _RECHECK_WINDOW_TOKENS] for a in starts],
+                                [offsets[a:a + _RECHECK_WINDOW_TOKENS] for a in starts])
         except Exception:
             check_cancelled()
             continue

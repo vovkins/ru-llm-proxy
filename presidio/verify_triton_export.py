@@ -58,7 +58,7 @@ def verify(model_directory, export_root, url, *, dynamic_sequence=None):
         actual = content_tokenizer(text)
         if (expected["input_ids"] != actual["input_ids"] or expected["offset_mapping"] != actual["offset_mapping"]):
             raise ValueError("Content tokenization differs from the reference")
-        ids = actual["input_ids"][:384]
+        ids = actual["input_ids"][:SEQUENCE_LENGTH - 2]
         if (tokenizer.build_inputs_with_special_tokens(ids) != content_tokenizer.build_inputs_with_special_tokens(ids)
             or tokenizer.create_token_type_ids_from_sequences(ids) != content_tokenizer.create_token_type_ids_from_sequences(ids)):
             raise ValueError("Special tokens differ from the reference")

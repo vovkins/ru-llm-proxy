@@ -1,6 +1,7 @@
 """Implementation of the existing model smoke target, with no external network."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -24,7 +25,15 @@ def run(analyzer_image, triton_image=None, report_path=None):
     nginx_image = context.model["services"]["nginx"]["image"]
     prefix = "ru-ner-smoke-" + uuid.uuid4().hex[:12]
     network, nginx, triton, analyzer = prefix, prefix + "-nginx", prefix + "-triton", prefix + "-analyzer"
+    dynamic_padding_env = os.environ.get("PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING")
+    dynamic_env_args = (
+        ["-e", f"PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING={dynamic_padding_env}"]
+        if dynamic_padding_env is not None
+        else []
+    )
     report = {"status": "running", "images": images, "phase": "artifact"}
+    if dynamic_padding_env is not None:
+        report["dynamic_padding_env"] = dynamic_padding_env
     try:
         report["model"] = identities(images)
         offline_probe(images["presidio-analyzer"], "python", "verify_cpu_runtime.py")
@@ -35,7 +44,7 @@ def run(analyzer_image, triton_image=None, report_path=None):
                nginx_image, stdout=subprocess.DEVNULL)
         docker("exec", nginx, "nginx", "-t")
         docker("run", "-d", "--name", triton, "--network", network, "--network-alias", "ner-triton",
-               images["ner-triton"], stdout=subprocess.DEVNULL)
+               *dynamic_env_args, images["ner-triton"], stdout=subprocess.DEVNULL)
         report["phase"] = "readiness"
 
         def ready():
@@ -51,7 +60,7 @@ def run(analyzer_image, triton_image=None, report_path=None):
         wait_ready(ready, context.start_timeout)
         report["phase"] = "inference"
         result = docker("run", "--rm", "--name", analyzer, "--network", network,
-                        images["presidio-analyzer"], "python", "real_model_smoke.py",
+                        *dynamic_env_args, images["presidio-analyzer"], "python", "real_model_smoke.py",
                         timeout=180, capture_output=True, text=True)
         report["inference"] = json.loads(result.stdout.strip().splitlines()[-1])
         assert report["inference"]["status"] == "ok"

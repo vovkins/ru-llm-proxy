@@ -722,6 +722,66 @@ class _ValueBoundaries:
         return bounded(left, right) if left <= start else bounded(start, right, confirm_left=False)
 
 
+_PII_SPLIT_WORD_TYPES = frozenset({"PERSON", "ORGANIZATION", "LOCATION"})
+_MAX_SPLIT_WORD_PREFIX = 4
+_MIN_SPLIT_WORD_SPAN = 4
+
+
+def _is_cyrillic_letter(ch: str) -> bool:
+    return ("А" <= ch <= "я") or ch in "Ёё"
+
+
+def _is_ascii_letter(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
+def _expand_split_word_left(
+    text: str,
+    span: Span,
+    document_edges: tuple[bool, bool],
+) -> Span:
+    """Recover a WordPiece leading subword (1..4 letters) when a PII span starts mid-word."""
+    start, end, label, score = span
+    if (
+        label not in _PII_SPLIT_WORD_TYPES
+        or start <= 0
+        or end > len(text)
+        or (end - start) < _MIN_SPLIT_WORD_SPAN
+        or not text[start].isalpha()
+        or not text[start - 1].isalpha()
+    ):
+        return span
+    new_start = start
+    while new_start > 0 and text[new_start - 1].isalpha():
+        new_start -= 1
+    if not 1 <= (start - new_start) <= _MAX_SPLIT_WORD_PREFIX:
+        return span
+    if new_start == 0:
+        if not document_edges[0]:
+            return span
+    elif (
+        text[new_start - 1].isalnum()
+        or text[new_start - 1] in "_\\"
+    ):
+        return span
+    word_end = start
+    while word_end < end and text[word_end].isalpha():
+        word_end += 1
+    full_word = text[new_start:word_end]
+    if not (
+        all(_is_cyrillic_letter(ch) for ch in full_word)
+        or all(_is_ascii_letter(ch) for ch in full_word)
+    ):
+        return span
+    if not (
+        full_word.isupper()
+        or (full_word[0].isupper() and full_word[1:].islower())
+        or full_word.islower()
+    ):
+        return span
+    return (new_start, end, label, score)
+
+
 def expand_value_spans(
     text: str,
     spans: list[Span],
@@ -757,8 +817,10 @@ def expand_value_spans_with_evidence(
     """Use the existing grammar to distinguish bounded values from no-ops."""
     if mode not in SPAN_POSTPROCESSING_MODES:
         raise ValueError(f"unknown span post-processing mode: {mode}")
+    if mode == SPAN_POSTPROCESSING_NONE:
+        return [ValueSpanExpansion(span) for span in spans]
     labels = CREDENTIAL_TYPES | (CONTRACT_TYPES if mode == SPAN_POSTPROCESSING_SECRETS_CONTRACTS else frozenset())
-    if mode == SPAN_POSTPROCESSING_NONE or not any(label in labels for _, _, label, _ in spans):
+    if not any(label in labels for _, _, label, _ in spans):
         return [ValueSpanExpansion(span) for span in spans]
     boundaries = _ValueBoundaries(
         text,
@@ -767,10 +829,10 @@ def expand_value_spans_with_evidence(
         value_role=value_role,
         document_edges=document_edges,
     )
-    repaired = []
-    for span in spans:
-        repaired.append(boundaries.expand(span) if span[2] in labels else ValueSpanExpansion(span))
-    return repaired
+    return [
+        boundaries.expand(span) if span[2] in labels else ValueSpanExpansion(span)
+        for span in spans
+    ]
 
 
 def postprocess_spans(
@@ -790,8 +852,17 @@ def postprocess_spans(
         value_role=value_role,
         document_edges=document_edges,
     )
+    if mode == SPAN_POSTPROCESSING_NONE:
+        return repaired
+    if any(label in _PII_SPLIT_WORD_TYPES for _, _, label, _ in repaired):
+        repaired = [
+            _expand_split_word_left(text, span, document_edges)
+            if span[2] in _PII_SPLIT_WORD_TYPES
+            else span
+            for span in repaired
+        ]
     labels = CREDENTIAL_TYPES | (CONTRACT_TYPES if mode == SPAN_POSTPROCESSING_SECRETS_CONTRACTS else frozenset())
-    if mode == SPAN_POSTPROCESSING_NONE or not any(label in labels for _, _, label, _ in spans):
+    if not any(label in labels for _, _, label, _ in spans) and repaired == spans:
         return repaired
     # Only exact duplicates are redundant; scores/types and overlaps survive.
     return sorted(set(repaired))

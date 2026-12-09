@@ -20,41 +20,41 @@ BOUNDARY_TEXT = "Абонент Максим Лебедев, Новосибир�
 CONTEXT_TEXT = "Адрес: москва, проспект вернадского 30"
 EMAIL_TEXT = "марина.кузнецова@inbox.ru"
 PASSPORT_FRAGMENT_TEXT = "Номер паспорта: 847291"
-# The missing ')' leaves the candidate open. Keep the token count at 385
-# so the unclosed case still reaches a cut Tiny2 boundary.
-WINDOW_NUMBERED_INSERT = ("сведения " * 279 + "Сводка [12] о задании. "
+# The missing ')' leaves the candidate open. Keep the token count at 513
+# so the unclosed case still reaches a cut Tiny2 (W=512) boundary.
+WINDOW_NUMBERED_INSERT = ("сведения " * 407 + "Сводка [12] о задании. "
                           + ("пример " * 54).rstrip() + ".\n"
                           "1: Начало.\n2:\n"
                           "3: Уточнение через `demo/tool`: (раздел Я. Полевой\n"
                           "4: Примеры: `demo.md`, `report.txt`)")
 WINDOW_NUMBERED_UNCLOSED = "сведения " + WINDOW_NUMBERED_INSERT.removesuffix(")")
-# Generated examples have 385–387 Tiny2 content tokens and require source
+# Generated examples have 513–515 Tiny2 content tokens and require source
 # bounds after ordinary and shifted prediction merging.
 WINDOW_PROSE_CASES = (
-    ("window_parenthetical", "сведения " * 309
+    ("window_parenthetical", "сведения " * 437
      + "Сводка [12] по делу (К. Кратко, запись 407); "
      + ("пример " * 54).rstrip() + ". Проверка завершена."),
-    ("window_wrapped", "сведения " * 285 + "Сводка [12] о задании. "
+    ("window_wrapped", "сведения " * 413 + "Сводка [12] о задании. "
      + ("пример " * 54).rstrip() + ".\n"
      "8: Уточнение через `demo/tool` (раздел Я. Полевой\n"
      "9: Примеры: `demo.md`, `report.txt`)."),
-    ("window_list", "сведения " * 289 + "Сводка по задаче.\n"
+    ("window_list", "сведения " * 417 + "Сводка по задаче.\n"
      "8: - **Начало.** Проверить инструкцию.\n"
      "9: - **Итог.** К. Кратко: " + ("пример " * 58).rstrip() + ". Проверка завершена."),
     ("window_numbered_paragraph", WINDOW_NUMBERED_INSERT + "\n5:\n"),
     ("window_numbered_parenthetical", WINDOW_NUMBERED_INSERT),
 )
 
-# Both independently authored texts reproduce an unresolved PERSON on v0.7.1.
+# Both independently authored texts place the candidate across the W=512 window edge.
 WINDOW_PERSON_CONTROL_CASES = (
-    ("window_person_inventory", "Морозов", "сведения " * 361
+    ("window_person_inventory", "Морозов", "сведения " * 489
      + "[вложение]\n- Лист проверки (помета Морозов\n- см. `demo.txt` [черновик]\n"
      + "данные " * 150),
-    ("window_person_agent", "Mira Meadow", "[agent]\n" + "сведения " * 375
+    ("window_person_agent", "Mira Meadow", "[agent]\n" + "сведения " * 503
      + "\nЗапись Mira Meadow\n[source]\n`artifact.md` " + "данные " * 150),
 )
 # Here the control window supplies no positive confirmation.
-WINDOW_PERSON_CONTROL_UNCONFIRMED = ("[agent]\n" + "пример " * 376
+WINDOW_PERSON_CONTROL_UNCONFIRMED = ("[agent]\n" + "пример " * 505
                                      + "\nЗапись Коммит\n[source]\n`artifact.md` " + "данные " * 150)
 
 

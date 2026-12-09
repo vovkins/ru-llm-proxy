@@ -35,6 +35,7 @@ def run(suite, build_model=False, analyzer_image=IMAGE_TAGS["presidio-analyzer"]
     reject_removed_settings(os.environ)
     report = {"status": "running", "suite": suite, "phase": "images"}
     destination = Path(report_dir) if report_dir else None
+    report_suffix = "-fixed" if os.environ.get("PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING") == "0" else ""
     try:
         with tempfile.TemporaryDirectory(prefix="ru-ner-integration-") as directory:
             if build_model:
@@ -45,7 +46,7 @@ def run(suite, build_model=False, analyzer_image=IMAGE_TAGS["presidio-analyzer"]
             if suite in {"model", "all"}:
                 report["phase"] = "real-model"
                 model_smoke(images["presidio-analyzer"], images["ner-triton"],
-                            destination / "model.json" if destination else None)
+                            destination / f"model{report_suffix}.json" if destination else None)
             if suite in {"proxy", "all"}:
                 report["phase"] = "platform-images"
                 build_images(directory, ["litellm", "codex-lb"], analyzer_image)
@@ -74,7 +75,7 @@ def run(suite, build_model=False, analyzer_image=IMAGE_TAGS["presidio-analyzer"]
         report.update(status="failed", error_type=type(exc).__name__)
         raise
     finally:
-        write_report(destination / f"integration-{suite}.json" if destination else None, report)
+        write_report(destination / f"integration-{suite}{report_suffix}.json" if destination else None, report)
 
 
 def main():

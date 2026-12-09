@@ -1286,6 +1286,20 @@ def test_model_only_success_cannot_overwrite_a_failed_full_run(monkeypatch, tmp_
     assert json.loads((tmp_path / "integration-model.json").read_text())["status"] == "passed"
 
 
+def test_fixed_padding_fallback_model_run_does_not_overwrite_default_report(monkeypatch, tmp_path):
+    default_report = tmp_path / "model.json"
+    default_report.write_text('{"status":"passed","dynamic_padding_env":"1"}')
+    written = []
+    monkeypatch.setenv("PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING", "0")
+    monkeypatch.setattr(ner_integration, "image_id", lambda value: value)
+    monkeypatch.setattr(ner_integration, "identities", lambda images: {"revision": "test"})
+    monkeypatch.setattr(model_smoke, "run", lambda _a, _t, path: written.append(path))
+    ner_integration.run("model", report_dir=tmp_path)
+    assert written == [tmp_path / "model-fixed.json"]
+    assert json.loads(default_report.read_text())["dynamic_padding_env"] == "1"
+    assert json.loads((tmp_path / "integration-model-fixed.json").read_text())["status"] == "passed"
+
+
 def test_instruction_failure_does_not_skip_other_groups(monkeypatch, tmp_path):
     from tests.e2e import ner_instruction_checks as module
     calls = []
@@ -1337,12 +1351,16 @@ def test_ner_ci_suites_are_independent_without_relaxing_either_gate():
         assert not steps[name].get("if")
     for name, variant, command in (
         ("Run fixed model on isolated internal network", "standard", "make test-hf-model-run"),
+        ("Run fixed-padding fallback on isolated internal network", "standard", "make test-hf-model-run"),
         ("Run real Analyzer proxy flow", "standard", "make test-ner-proxy"),
         ("Run real Analyzer proxy flow with logistic Base64", "logistic", "bash tests/e2e/test_ner_proxy_flow.sh"),
     ):
         assert steps[name]["if"] == f"matrix.variant == '{variant}'"
         assert steps[name]["run"] == command
         assert not steps[name].get("continue-on-error")
+    assert steps["Run fixed-padding fallback on isolated internal network"]["env"] == {
+        "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING": "0",
+    }
     report = steps["Save bounded test reports without credentials"]
     assert report["if"] == "always()"
     assert "${{ matrix.variant }}" in report["with"]["name"]

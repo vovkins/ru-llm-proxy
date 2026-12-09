@@ -194,6 +194,12 @@ jobs:
         if: matrix.variant == 'standard'
         run: make test-hf-model-run
 
+      - name: Run fixed-padding fallback on isolated internal network
+        if: matrix.variant == 'standard'
+        env:
+          PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING: "0"
+        run: make test-hf-model-run
+
       - name: Run real Analyzer proxy flow
         if: matrix.variant == 'standard'
         run: make test-ner-proxy

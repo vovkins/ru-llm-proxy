@@ -299,7 +299,7 @@ def test_analyzer_uses_the_single_pinned_export_without_local_execution():
     assert "download.pytorch.org/whl/cpu" in dockerfile
     assert "torch>=" not in requirements
     assert "Katerina-Bir/rubert-tiny2-secret-detection" in manifest
-    assert "4137142e79d52b0b69370e0e3dceb2d6ad82591d" in manifest
+    assert "bab931a08b416c1d9bf12fcb404fb3697150aaa7" in manifest
     assert "HF_HUB_OFFLINE=1" in dockerfile
     assert "DEEPPAVLOV" not in dockerfile
     assert "offline_probe" in _read("tests/e2e/model_smoke.py")
