@@ -1497,6 +1497,53 @@ def test_dynamic_padding_mask_chat_requires_exact_text_restoration(monkeypatch):
         dpc._check_mask_chat("http://mask", "http://cap", source_text, values)
 
 
+def test_dynamic_padding_json_arguments_use_input_kind_and_tool_call_block(monkeypatch):
+    import dynamic_padding_checks as dpc
+
+    json_case = next(c for c in dpc.ANALYZE_CORPUS if c["id"] == "json_args")
+    assert json_case["input_kind"] == "json_arguments"
+
+    captured_analyze = {}
+
+    def fake_analyze_http(method, url, payload=None, **_kwargs):
+        captured_analyze.update(method=method, url=url, payload=payload)
+        return 200, {"entities": [{"entity_type": "PERSON", "start": 10, "end": 21}]}
+
+    monkeypatch.setattr(dpc, "_http_json", fake_analyze_http)
+    spans = dpc._analyze_case(
+        "http://analyzer", str(json_case["text"]), input_kind=str(json_case["input_kind"])
+    )
+    assert spans == [["PERSON", 10, 21]]
+    assert captured_analyze["payload"]["input_kind"] == "json_arguments"
+
+    # BLOCK for JSON tool arguments must send the exact same tool_calls payload and require 422 + 0 provider calls.
+    captured_block = {}
+    monkeypatch.setattr(dpc, "_reset_capture", lambda _url: None)
+    monkeypatch.setattr(
+        dpc,
+        "_read_capture",
+        lambda _url: {"provider_requests": 0, "provider_saw_canary": False},
+    )
+
+    def fake_block_http(method, url, payload=None, **_kwargs):
+        captured_block.update(method=method, url=url, payload=payload)
+        return 422, {"error": "blocked"}
+
+    monkeypatch.setattr(dpc, "_http_json", fake_block_http)
+    dpc._check_block_json_tool_args("http://block", "http://cap")
+    assert captured_block["payload"] == dpc._json_tool_call_payload()
+    assert captured_block["payload"]["messages"][1]["tool_calls"][0]["function"]["name"] == "lookup_record"
+
+    # Non-zero provider requests on BLOCK must fail.
+    monkeypatch.setattr(
+        dpc,
+        "_read_capture",
+        lambda _url: {"provider_requests": 1, "provider_saw_canary": False},
+    )
+    with pytest.raises(RuntimeError, match="reached provider"):
+        dpc._check_block_json_tool_args("http://block", "http://cap")
+
+
 @pytest.mark.parametrize("status,expected", [
     ("success", 0), ("failure", 1), ("cancelled", 1), ("skipped", 1), ("", 1),
 ])

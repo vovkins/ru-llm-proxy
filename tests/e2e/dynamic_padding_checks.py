@@ -180,6 +180,7 @@ ANALYZE_CORPUS: tuple[dict[str, object], ...] = (
     {
         "id": "json_args",
         "text": json.dumps(JSON_TOOL_ARGS, ensure_ascii=False),
+        "input_kind": "json_arguments",
         "values": ("Олег Волков", "ООО Север", "Mix3d-Value!", "OV-2026/81"),
         "mask": False,
         "block": False,
@@ -249,11 +250,16 @@ def _read_capture(capture_url: str) -> dict:
     return body
 
 
-def _analyze_case(analyzer_url: str, text: str) -> list[list]:
+def _analyze_case(analyzer_url: str, text: str, *, input_kind: str = "text") -> list[list]:
     status, body = _http_json(
         "POST",
         f"{analyzer_url}/api/v1/analyze",
-        {"text": text, "language": "ru", "score_threshold": 0.35},
+        {
+            "text": text,
+            "language": "ru",
+            "score_threshold": 0.35,
+            "input_kind": input_kind,
+        },
         timeout=60.0,
     )
     if status != 200:
@@ -302,43 +308,47 @@ def _check_mask_chat(mask_url: str, capture_url: str, text: str, values: tuple[s
         raise RuntimeError("MASK chat provider did not receive a PII placeholder")
 
 
+def _json_tool_call_payload() -> dict:
+    raw_args = json.dumps(JSON_TOOL_ARGS, ensure_ascii=False)
+    return {
+        "model": "mock-chat",
+        "messages": [
+            {"role": "user", "content": "JSON_NUMBER_ECHO"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_dynpad_1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup_record",
+                            "arguments": raw_args,
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_dynpad_1", "content": "ok"},
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup_record",
+                    "parameters": {"type": "object"},
+                },
+            }
+        ],
+        "max_tokens": 128,
+    }
+
+
 def _check_mask_json_tool_args(mask_url: str, capture_url: str) -> None:
     _reset_capture(capture_url)
-    raw_args = json.dumps(JSON_TOOL_ARGS, ensure_ascii=False)
     status, body = _http_json(
         "POST",
         f"{mask_url}/v1/chat/completions",
-        {
-            "model": "mock-chat",
-            "messages": [
-                {"role": "user", "content": "JSON_NUMBER_ECHO"},
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call_dynpad_1",
-                            "type": "function",
-                            "function": {
-                                "name": "lookup_record",
-                                "arguments": raw_args,
-                            },
-                        }
-                    ],
-                },
-                {"role": "tool", "tool_call_id": "call_dynpad_1", "content": "ok"},
-            ],
-            "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "lookup_record",
-                        "parameters": {"type": "object"},
-                    },
-                }
-            ],
-            "max_tokens": 128,
-        },
+        _json_tool_call_payload(),
         headers={"Authorization": f"Bearer {MASTER_KEY}"},
         timeout=120.0,
     )
@@ -368,18 +378,14 @@ def _check_mask_json_tool_args(mask_url: str, capture_url: str) -> None:
         raise RuntimeError("Restored JSON tool arguments did not match original JSON")
 
 
-def _check_block_chat(
-    block_url: str, capture_url: str, text: str, values: tuple[str, ...]
+def _check_block_payload(
+    block_url: str, capture_url: str, payload: dict, values: tuple[str, ...]
 ) -> None:
     _reset_capture(capture_url)
     status, body = _http_json(
         "POST",
         f"{block_url}/v1/chat/completions",
-        {
-            "model": "mock-chat",
-            "messages": [{"role": "user", "content": text}],
-            "max_tokens": 128,
-        },
+        payload,
         headers={"Authorization": f"Bearer {MASTER_KEY}"},
         timeout=120.0,
     )
@@ -395,6 +401,30 @@ def _check_block_chat(
         )
     if cap.get("provider_saw_canary") is not False:
         raise RuntimeError("BLOCK request leaked a canary to provider")
+
+
+def _check_block_chat(
+    block_url: str, capture_url: str, text: str, values: tuple[str, ...]
+) -> None:
+    _check_block_payload(
+        block_url,
+        capture_url,
+        {
+            "model": "mock-chat",
+            "messages": [{"role": "user", "content": text}],
+            "max_tokens": 128,
+        },
+        values,
+    )
+
+
+def _check_block_json_tool_args(block_url: str, capture_url: str) -> None:
+    _check_block_payload(
+        block_url,
+        capture_url,
+        _json_tool_call_payload(),
+        ("Олег Волков", "ООО Север", "Mix3d-Value!", "OV-2026/81"),
+    )
 
 
 def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
@@ -466,7 +496,8 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
         for case in ANALYZE_CORPUS:
             case_id = str(case["id"])
             text = str(case["text"])
-            spans = _analyze_case(analyzer_url, text)
+            input_kind = str(case.get("input_kind", "text"))
+            spans = _analyze_case(analyzer_url, text, input_kind=input_kind)
             if not spans:
                 raise RuntimeError(f"{spec.name} detected zero entities for {case_id}")
             analyze_findings[case_id] = spans
@@ -494,13 +525,8 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
                     tuple(case["values"]),  # type: ignore[arg-type]
                 )
                 block_cases_passed.append(str(case["id"]))
-        _check_block_chat(
-            block_url,
-            capture_url,
-            json.dumps(JSON_TOOL_ARGS, ensure_ascii=False),
-            ("Олег Волков", "ООО Север", "Mix3d-Value!", "OV-2026/81"),
-        )
-        block_cases_passed.append("json_args")
+        _check_block_json_tool_args(block_url, capture_url)
+        block_cases_passed.append("json_tool_args")
     finally:
         down = subprocess.run(
             ["docker", *compose_cmd, "down", "-v", "--remove-orphans"],
