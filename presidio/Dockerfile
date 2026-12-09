@@ -142,17 +142,21 @@ ENV PRESIDIO_ANALYZER_WORKERS=1
 CMD ["sh", "-c", "exec uvicorn analyzer_server:app --host 0.0.0.0 --port 5001 --workers \"$PRESIDIO_ANALYZER_WORKERS\""]
 
 FROM analyzer-runtime AS analyzer
+ARG NER_DYNAMIC_SEQUENCE=1
 COPY --from=analyzer-common-build /usr/local /usr/local
 COPY --from=triton-model-export /export/models/tiny2/export-manifest.json /opt/ner-export/export-manifest.json
-ENV PRESIDIO_ANALYZER_NER_BATCH_SIZE=4
+ENV PRESIDIO_ANALYZER_NER_BATCH_SIZE=4 \
+    PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${NER_DYNAMIC_SEQUENCE}
 RUN python verify_cpu_runtime.py
 
 FROM nvcr.io/nvidia/tritonserver:26.08-py3@sha256:9185ba5b33d2c85c9204b208957b4bbfc6b2b89066efc9192e0f60c2ab58cec0 AS ner-triton
+ARG NER_DYNAMIC_SEQUENCE=1
 COPY --from=triton-model-export /export/models /models
 COPY presidio/triton_entrypoint.py /opt/ru-ner/triton_entrypoint.py
 COPY presidio/model_artifact.py presidio/model_contract.py presidio/onnx_artifact.py /opt/ru-ner/
 COPY presidio/model_manifest.json /opt/ru-ner/
 COPY presidio/verify_triton_service.py /opt/ru-ner/
-ENV TRITON_MODEL_INSTANCES=2
+ENV TRITON_MODEL_INSTANCES=2 \
+    PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${NER_DYNAMIC_SEQUENCE}
 EXPOSE 8000 8002
 ENTRYPOINT ["python3", "/opt/ru-ner/triton_entrypoint.py"]

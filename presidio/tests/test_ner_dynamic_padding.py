@@ -304,6 +304,13 @@ def test_verify_triton_export_invalid_tensor_cases_and_compose_wiring():
     dockerfile = (root / "presidio/Dockerfile").read_text()
     assert "ARG NER_DYNAMIC_SEQUENCE=1" in dockerfile
     assert "--dynamic-sequence" in dockerfile
+    assert "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${NER_DYNAMIC_SEQUENCE}" in dockerfile
+
+    ci_compose = yaml.safe_load((root / "tests/e2e/docker-compose.ner-proxy.yml").read_text())
+    ci_analyzer_env = ci_compose["services"]["presidio-analyzer"]["environment"]
+    ci_triton_env = ci_compose["services"]["ner-triton"]["environment"]
+    assert "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-1}" in ci_analyzer_env
+    assert ci_triton_env["PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING"] == "${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-1}"
 
 
 def test_dynamic_padding_still_enforces_max_sequence_length():
