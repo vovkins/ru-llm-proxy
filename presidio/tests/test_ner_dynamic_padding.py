@@ -285,13 +285,26 @@ def test_dynamic_padding_bucketing_groups_nearby_lengths_for_triton_batching():
 def test_verify_triton_export_invalid_tensor_cases_and_compose_wiring():
     from pathlib import Path
     import yaml
-    from presidio.verify_triton_export import invalid_tensor_cases
+    from presidio.verify_triton_export import (
+        client_invalid_tensor_cases,
+        invalid_tensor_cases,
+    )
 
     fixed = invalid_tensor_cases(dynamic_sequence=False)
     dynamic = invalid_tensor_cases(dynamic_sequence=True)
     assert (1, 385, "INT64") in fixed and (1, 387, "INT64") in fixed
     assert (1, 385, "INT64") not in dynamic and (1, 387, "INT64") not in dynamic
-    assert (1, 0, "INT64") in dynamic and (1, 32, "INT32") in dynamic
+    # Dynamic ONNX on Triton legitimately accepts seq=0; zero-length is enforced by the client.
+    assert (1, 0, "INT64") not in dynamic
+    assert (0, 32, "INT64") in dynamic and (33, 32, "INT64") in dynamic
+    assert (1, 32, "INT32") in dynamic
+
+    client_fixed = client_invalid_tensor_cases(dynamic_padding=False)
+    client_dynamic = client_invalid_tensor_cases(dynamic_padding=True)
+    assert ((1, 0), "INT64") in client_fixed and ((1, 385), "INT64") in client_fixed
+    assert ((1, 32), "INT64") in client_fixed and ((1, 387), "INT64") in client_fixed
+    assert ((1, 0), "INT64") in client_dynamic and ((1, 387), "INT64") in client_dynamic
+    assert ((1, 32), "INT64") not in client_dynamic
 
     root = Path(__file__).resolve().parents[2]
     compose = yaml.safe_load((root / "docker-compose.ner.yml").read_text())
@@ -496,3 +509,389 @@ def test_loader_passes_explicit_false_dynamic_padding_overriding_env(
 
     assert captured["kwargs"]["dynamic_padding"] is False
     assert recognizer.runtime_info()["dynamic_padding"] is False
+
+
+@pytest.mark.parametrize(
+    ("dynamic_padding", "dynamic_export", "dynamic_dims"),
+    [
+        (False, False, False),
+        (True, True, True),
+        (False, True, True),
+    ],
+)
+def test_triton_model_client_contract_rejects_invalid_inputs_before_http(
+    dynamic_padding, dynamic_export, dynamic_dims
+):
+    from presidio.verify_triton_export import client_invalid_tensor_cases
+
+    triton_model, state = _dynamic_fixture_model(
+        dynamic_padding=dynamic_padding,
+        dynamic_export=dynamic_export,
+        dynamic_dims=dynamic_dims,
+    )
+    assert state["all_shapes"] == []
+
+    for shape, dtype in client_invalid_tensor_cases(dynamic_padding=dynamic_padding):
+        np_dtype = np.int64 if dtype == "INT64" else np.int32
+        before = len(state["all_shapes"])
+        with pytest.raises(NERConfigurationError):
+            triton_model(**{name: np.zeros(shape, dtype=np_dtype) for name in INPUT_NAMES})
+        assert len(state["all_shapes"]) == before
+
+    # Valid shapes succeed and send exact dimensions.
+    valid_seq = 32 if dynamic_padding else SEQUENCE_LENGTH
+    out = triton_model(**{name: np.zeros((1, valid_seq), dtype=np.int64) for name in INPUT_NAMES})
+    assert out.logits.shape == (1, valid_seq, 17)
+    assert state["all_shapes"] == [(1, valid_seq)]
+
+
+@pytest.mark.parametrize("tamper", ["wrong_shape", "wrong_byte_length", "wrong_sha"])
+def test_triton_model_keeps_strict_response_and_sha_validation_in_dynamic_mode(tamper):
+    from presidio.ner.triton_recognizer import NERUnavailableError
+
+    manifest = ModelManifest(
+        PROFILES["tiny2"].model_id,
+        PROFILES["tiny2"].revision,
+        "BertForTokenClassification",
+        "test",
+        "test",
+        (
+            ModelFile("model.safetensors", 1, "a" * 64),
+            ModelFile("tokenizer.json", 1, "b" * 64),
+        ),
+    )
+    config = {"architectures": ["BertForTokenClassification"], "id2label": EXPECTED_ID2LABEL}
+    server_sha = "d" * 64 if tamper == "wrong_sha" else "c" * 64
+    params = {
+        "source_model_sha256": "a" * 64,
+        "tokenizer_sha256": "b" * 64,
+        "label_contract_sha256": label_digest(EXPECTED_ID2LABEL),
+        "precision": "fp32",
+        "model_profile": "tiny2",
+        "onnx_sha256": server_sha,
+    }
+    remote = {
+        "backend": "onnxruntime",
+        "max_batch_size": 32,
+        "parameters": {k: {"string_value": v} for k, v in params.items()},
+        "input": [{"name": n, "data_type": "TYPE_INT64", "dims": [-1]} for n in INPUT_NAMES],
+        "output": [{"name": "logits", "data_type": "TYPE_FP32", "dims": [-1, 17]}],
+        "instance_group": [{"kind": "KIND_CPU"}],
+    }
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/ready"):
+            return httpx.Response(200)
+        if request.url.path.endswith("/config"):
+            return httpx.Response(200, json=remote)
+        logits = np.zeros((1, 32, 17), dtype="<f4")
+        reported_shape = [1, 31, 17] if tamper == "wrong_shape" else [1, 32, 17]
+        raw_bytes = logits.tobytes()[:-4] if tamper == "wrong_byte_length" else logits.tobytes()
+        out = {
+            "model_name": "tiny2",
+            "model_version": "1",
+            "outputs": [
+                {
+                    "name": "logits",
+                    "datatype": "FP32",
+                    "shape": reported_shape,
+                    "parameters": {"binary_data_size": len(raw_bytes)},
+                }
+            ],
+        }
+        encoded = json.dumps(out).encode()
+        return httpx.Response(
+            200,
+            content=encoded + raw_bytes,
+            headers={"Inference-Header-Content-Length": str(len(encoded))},
+        )
+
+    _, trusted = fixture_metadata()
+    trusted.update(
+        source_model_sha256="a" * 64,
+        tokenizer_sha256="b" * 64,
+        onnx_sha256="c" * 64,
+        source_files=[dict(path=f.path, size=f.size, sha256=f.sha256) for f in manifest.files],
+        dynamic_sequence=True,
+    )
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    if tamper == "wrong_sha":
+        with pytest.raises(NERConfigurationError):
+            TritonModel(
+                BackendSettings(backend="triton", url="http://test"),
+                manifest,
+                config,
+                client,
+                export_manifest=trusted,
+                dynamic_padding=True,
+            )
+        return
+
+    triton_model = TritonModel(
+        BackendSettings(backend="triton", url="http://test"),
+        manifest,
+        config,
+        client,
+        export_manifest=trusted,
+        dynamic_padding=True,
+    )
+    with pytest.raises(NERUnavailableError) as err:
+        triton_model(**{name: np.zeros((1, 32), dtype=np.int64) for name in INPUT_NAMES})
+    assert err.value.failure_class == "triton_contract_invalid"
+
+
+@pytest.mark.parametrize(
+    ("artifact_dynamic", "client_dynamic", "should_pass"),
+    [
+        (False, False, True),
+        (True, True, True),
+        (True, False, True),
+        (False, True, False),
+    ],
+)
+def test_verify_triton_export_matrix_matches_real_triton_semantics(
+    monkeypatch, tmp_path, capsys, artifact_dynamic, client_dynamic, should_pass
+):
+    """Simulate real Triton: dynamic graph ACCEPTS seq=0 and seq=385; static graph rejects !=386."""
+    from contextlib import nullcontext
+    import sys
+    import types
+    from presidio import verify_triton_export as vte
+
+    class _FakeTensor:
+        def __init__(self, array):
+            self._arr = np.asarray(array)
+
+        @property
+        def shape(self):
+            return self._arr.shape
+
+        def numpy(self):
+            return self._arr.copy()
+
+        def clone(self):
+            return _FakeTensor(self._arr.copy())
+
+        def new_tensor(self, data):
+            return _FakeTensor(np.asarray(data, dtype=self._arr.dtype))
+
+        def fill_(self, value):
+            self._arr.fill(value)
+            return self
+
+        def __getitem__(self, item):
+            val = self._arr[item]
+            return _FakeTensor(val) if isinstance(val, np.ndarray) else val
+
+        def __setitem__(self, item, value):
+            self._arr[item] = value._arr if isinstance(value, _FakeTensor) else value
+
+        def __iadd__(self, other):
+            self._arr += other
+            return self
+
+        def argmax(self, axis):
+            return _FakeTensor(np.argmax(self._arr, axis=axis))
+
+        def unsqueeze(self, axis):
+            return _FakeTensor(np.expand_dims(self._arr, axis=axis))
+
+        def squeeze(self, axis):
+            return _FakeTensor(np.squeeze(self._arr, axis=axis))
+
+        def gather(self, axis, index):
+            return _FakeTensor(np.take_along_axis(self._arr, index._arr, axis=axis))
+
+    def _fake_softmax(tensor, dim=-1):
+        arr = tensor._arr.astype(np.float64)
+        shifted = arr - np.max(arr, axis=dim, keepdims=True)
+        exps = np.exp(shifted)
+        return _FakeTensor((exps / np.sum(exps, axis=dim, keepdims=True)).astype(np.float32))
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.int64 = np.int64
+    fake_torch.float32 = np.float32
+    fake_torch.set_num_threads = lambda _n: None
+    fake_torch.inference_mode = lambda: nullcontext()
+    fake_torch.from_numpy = lambda arr: _FakeTensor(arr)
+    fake_torch.softmax = _fake_softmax
+    fake_torch.ones = lambda shape, dtype=np.int64: _FakeTensor(np.ones(shape, dtype=dtype))
+    fake_torch.zeros = lambda shape, dtype=np.int64: _FakeTensor(np.zeros(shape, dtype=dtype))
+
+    graph = tmp_path / "tiny2/1/model.onnx"
+    graph.parent.mkdir(parents=True)
+    graph.write_bytes(b"synthetic-graph")
+    source_manifest, metadata = fixture_metadata()
+    if artifact_dynamic:
+        metadata["dynamic_sequence"] = True
+    else:
+        metadata.pop("dynamic_sequence", None)
+    (tmp_path / "tiny2/export-manifest.json").write_text(json.dumps(metadata))
+
+    class _FakeTokenizer:
+        is_fast = True
+
+        def __len__(self):
+            return 100
+
+        def num_special_tokens_to_add(self, pair=False):
+            return 2
+
+        def build_inputs_with_special_tokens(self, ids):
+            return [1, *ids, 2]
+
+        def create_token_type_ids_from_sequences(self, ids):
+            return [0] * (len(ids) + 2)
+
+        def __call__(self, texts, **kwargs):
+            if isinstance(texts, str):
+                ids = [10, 11] if texts else []
+                return {"input_ids": ids, "offset_mapping": [(0, 1)] * len(ids)}
+            max_len = kwargs.get("max_length", SEQUENCE_LENGTH)
+            seq = max_len if kwargs.get("padding") == "max_length" else min(max_len, 16)
+            batch = len(texts)
+            return {
+                "input_ids": fake_torch.ones((batch, seq), dtype=fake_torch.int64),
+                "attention_mask": fake_torch.ones((batch, seq), dtype=fake_torch.int64),
+                "token_type_ids": fake_torch.zeros((batch, seq), dtype=fake_torch.int64),
+            }
+
+    class _FakeModel:
+        def __init__(self):
+            self.config = SimpleNamespace(
+                architectures=["BertForTokenClassification"],
+                id2label=dict(EXPECTED_ID2LABEL),
+                vocab_size=100,
+                max_position_embeddings=512,
+                to_dict=lambda: {
+                    "architectures": ["BertForTokenClassification"],
+                    "id2label": dict(EXPECTED_ID2LABEL),
+                },
+            )
+
+        def cpu(self):
+            return self
+
+        def eval(self):
+            return self
+
+        def __call__(self, input_ids, **_kwargs):
+            batch, seq = input_ids.shape
+            logits = np.zeros((batch, seq, 17), dtype=np.float32)
+            logits[..., 0] = 3.0
+            return SimpleNamespace(logits=_FakeTensor(logits))
+
+    class _FakeSession:
+        def run(self, _outputs, inputs):
+            batch, seq = inputs["input_ids"].shape
+            logits = np.zeros((batch, seq, 17), dtype=np.float32)
+            logits[..., 0] = 3.0
+            return [logits]
+
+    seq_dim = -1 if artifact_dynamic else SEQUENCE_LENGTH
+    params = {
+        key: {"string_value": metadata[key]}
+        for key in (
+            "source_model_sha256",
+            "tokenizer_sha256",
+            "label_contract_sha256",
+            "onnx_sha256",
+        )
+    }
+    params.update(
+        precision={"string_value": "fp32"},
+        model_profile={"string_value": "tiny2"},
+    )
+    triton_config = {
+        "backend": "onnxruntime",
+        "max_batch_size": 32,
+        "parameters": params,
+        "input": [
+            {"name": n, "data_type": "TYPE_INT64", "dims": [seq_dim]} for n in INPUT_NAMES
+        ],
+        "output": [{"name": "logits", "data_type": "TYPE_FP32", "dims": [seq_dim, 17]}],
+        "instance_group": [{"kind": "KIND_CPU"}],
+    }
+
+    def triton_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/ready"):
+            return httpx.Response(200)
+        if request.url.path.endswith("/config"):
+            return httpx.Response(200, json=triton_config)
+        size = int(request.headers["Inference-Header-Content-Length"])
+        header = json.loads(request.content[:size])
+        inp = header["inputs"][0]
+        batch, seq = inp["shape"]
+        if inp["datatype"] != "INT64" or not (1 <= batch <= 32):
+            return httpx.Response(400, json={"error": "invalid batch or dtype"})
+        if not artifact_dynamic and seq != SEQUENCE_LENGTH:
+            return httpx.Response(400, json={"error": "static shape mismatch"})
+        # Dynamic ONNX on Triton accepts seq=0 and seq=385 (reproducing real server behavior).
+        logits = np.zeros((batch, seq, 17), dtype="<f4")
+        logits[..., 0] = 3.0
+        out = {
+            "model_name": "tiny2",
+            "model_version": "1",
+            "outputs": [
+                {
+                    "name": "logits",
+                    "datatype": "FP32",
+                    "shape": [batch, seq, 17],
+                    "parameters": {"binary_data_size": logits.nbytes},
+                }
+            ],
+        }
+        encoded = json.dumps(out).encode()
+        return httpx.Response(
+            200,
+            content=encoded + logits.tobytes(),
+            headers={"Inference-Header-Content-Length": str(len(encoded))},
+        )
+
+    real_client_cls = httpx.Client
+
+    def _patched_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(triton_handler)
+        return real_client_cls(*args, **kwargs)
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoTokenizer = SimpleNamespace(
+        from_pretrained=lambda *a, **k: _FakeTokenizer()
+    )
+    fake_transformers.AutoModelForTokenClassification = SimpleNamespace(
+        from_pretrained=lambda *a, **k: _FakeModel()
+    )
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.SessionOptions = lambda: SimpleNamespace()
+    fake_ort.InferenceSession = lambda *a, **k: _FakeSession()
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setattr(httpx, "Client", _patched_client)
+    monkeypatch.setattr(vte, "load_and_verify_embedded_manifest", lambda _p: source_manifest)
+    monkeypatch.setattr(vte, "file_sha256", lambda _p: metadata["onnx_sha256"])
+    monkeypatch.setattr(
+        "presidio.ner.tokenization.ContentTokenizer",
+        lambda _p: _FakeTokenizer(),
+    )
+
+    if not should_pass:
+        with pytest.raises(NERConfigurationError, match="dynamic sequence"):
+            vte.verify(
+                tmp_path, tmp_path, "http://triton-test", dynamic_padding=client_dynamic
+            )
+        return
+
+    vte.verify(tmp_path, tmp_path, "http://triton-test", dynamic_padding=client_dynamic)
+    output = json.loads(capsys.readouterr().out)
+    assert output["artifact_dynamic_sequence"] is artifact_dynamic
+    assert output["client_dynamic_padding"] is client_dynamic
+    assert all(item["http_requests"] == 0 for item in output["client_rejected"])
+    if artifact_dynamic:
+        assert any(case["sequence_length"] != SEQUENCE_LENGTH for case in output["cases"])
+        assert all(item["sequence"] != 0 for item in output["rejected"])
+        assert all(item["sequence"] != SEQUENCE_LENGTH - 1 for item in output["rejected"])
+    else:
+        assert all(case["sequence_length"] == SEQUENCE_LENGTH for case in output["cases"])
+        assert any(item["sequence"] == SEQUENCE_LENGTH - 1 for item in output["rejected"])

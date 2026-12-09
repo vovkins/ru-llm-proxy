@@ -1,0 +1,647 @@
+"""Three-mode real-Triton integration checks for opt-in NER dynamic sequence padding.
+
+Exercises all three valid (ONNX export, Analyzer padding) combinations on real CPU Triton:
+  1. static_fixed:           static ONNX (dims: [386])  + PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=0
+  2. dynamic_dynamic:        dynamic ONNX (dims: [-1])  + PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=1
+  3. dynamic_fixed_fallback: same dynamic ONNX ([-1])   + PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=0
+
+Verifies:
+- verify_triton_export.py contract on all three modes (server geometry from artifact,
+  client shape enforcement before HTTP)
+- wire-level Triton /infer tensor shapes via real_model_smoke.py
+- Analyzer /api/v1/health active flag, ONNX SHA-256, and distinct analysis_signature values
+- exact cross-mode parity of classes, boundaries, and coverage on short, multi-bucket,
+  long multi-window, and JSON-argument inputs
+- end-to-end LiteLLM MASK (provider body + exact restoration + valid JSON) and BLOCK (422 + 0 provider calls)
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).parent))
+
+import model_smoke
+from ner_test_support import (
+    IMAGE_TAGS,
+    docker,
+    identities,
+    image_id,
+    interruption,
+    write_report,
+)
+from presidio.model_contract import SEQUENCE_LENGTH, reject_removed_settings
+
+MASTER_KEY = "sk-test-master"
+COMPOSE_FILE = ROOT / "tests/e2e/docker-compose.ner-proxy.yml"
+PLACEHOLDER_RE = re.compile(r"<[A-Z][A-Z0-9_]*_[1-9][0-9]*>")
+
+
+@dataclass(frozen=True)
+class ModeSpec:
+    name: str
+    analyzer_tag: str
+    triton_tag: str
+    export_tag: str
+    dynamic_padding: bool
+    artifact_dynamic_sequence: bool
+    expected_triton_dim: int
+
+
+def default_modes() -> tuple[ModeSpec, ...]:
+    analyzer_static = os.environ.get("ANALYZER_IMAGE", IMAGE_TAGS["presidio-analyzer"])
+    triton_static = os.environ.get("NER_TEST_TRITON_IMAGE", IMAGE_TAGS["ner-triton"])
+    export_static = os.environ.get(
+        "NER_TEST_EXPORT_STATIC_IMAGE", "ru-llm-proxy-ner-tests:export-static"
+    )
+    analyzer_dynamic = os.environ.get(
+        "NER_TEST_DYNAMIC_ANALYZER_IMAGE", "ru-llm-proxy-ner-tests:analyzer-dynamic"
+    )
+    triton_dynamic = os.environ.get(
+        "NER_TEST_DYNAMIC_TRITON_IMAGE", "ru-llm-proxy-ner-tests:triton-dynamic"
+    )
+    export_dynamic = os.environ.get(
+        "NER_TEST_EXPORT_DYNAMIC_IMAGE", "ru-llm-proxy-ner-tests:export-dynamic"
+    )
+    return (
+        ModeSpec(
+            name="static_fixed",
+            analyzer_tag=analyzer_static,
+            triton_tag=triton_static,
+            export_tag=export_static,
+            dynamic_padding=False,
+            artifact_dynamic_sequence=False,
+            expected_triton_dim=SEQUENCE_LENGTH,
+        ),
+        ModeSpec(
+            name="dynamic_dynamic",
+            analyzer_tag=analyzer_dynamic,
+            triton_tag=triton_dynamic,
+            export_tag=export_dynamic,
+            dynamic_padding=True,
+            artifact_dynamic_sequence=True,
+            expected_triton_dim=-1,
+        ),
+        ModeSpec(
+            name="dynamic_fixed_fallback",
+            analyzer_tag=analyzer_dynamic,
+            triton_tag=triton_dynamic,
+            export_tag=export_dynamic,
+            dynamic_padding=False,
+            artifact_dynamic_sequence=True,
+            expected_triton_dim=-1,
+        ),
+    )
+
+
+JSON_TOOL_ARGS = {
+    "owner": "Олег Волков",
+    "organization": "ООО Север",
+    "password": "Mix3d-Value!",
+    "contract": "OV-2026/81",
+    "count": 42,
+}
+
+ANALYZE_CORPUS: tuple[dict[str, object], ...] = (
+    {
+        "id": "short_bucket_32",
+        "text": "Клиент Иван Петров подписал договор AB-12345.",
+        "values": ("Иван Петров", "AB-12345"),
+        "mask": True,
+        "block": False,
+    },
+    {
+        "id": "short_identity",
+        "text": "Клиент Олег Волков, login=oleg.volkov, пароль=Mix3d-Value!, договор OV-2026/81.",
+        "values": ("Олег Волков", "oleg.volkov", "Mix3d-Value!", "OV-2026/81"),
+        "mask": True,
+        "block": True,
+    },
+    {
+        "id": "short_org",
+        "text": "Для ООО Север в Туле заданы AUTH_TOKEN=mixed-auth-token-00073 и SECRET_KEY=mixed-secret-key-00084.",
+        "values": ("ООО Север", "Туле", "mixed-auth-token-00073", "mixed-secret-key-00084"),
+        "mask": True,
+        "block": False,
+    },
+    {
+        "id": "bucket_64",
+        "text": (
+            "Согласование доступа по заявке. " * 6
+            + "Ответственный сотрудник: Ольга Смирнова, ООО Вектор."
+        ),
+        "values": ("Ольга Смирнова", "ООО Вектор"),
+        "mask": False,
+        "block": False,
+    },
+    {
+        "id": "bucket_128",
+        "text": (
+            "Техническое описание внутреннего маршрута без секретных параметров. " * 11
+            + "Контакт: Дмитрий Орлов, логин=d.orlov."
+        ),
+        "values": ("Дмитрий Орлов", "d.orlov"),
+        "mask": True,
+        "block": False,
+    },
+    {
+        "id": "bucket_256",
+        "text": (
+            "Протокол проверки сетевой конфигурации для внутреннего стенда без персональных данных. " * 14
+            + "Куратор: Сергей Волков, договор OV-2026/81."
+        ),
+        "values": ("Сергей Волков", "OV-2026/81"),
+        "mask": True,
+        "block": False,
+    },
+    {
+        "id": "long_doc",
+        "text": (
+            "Служебная запись без чувствительных значений. " * 90
+            + "Ответственный: Анна Соколова."
+        ),
+        "values": ("Анна Соколова",),
+        "mask": True,
+        "block": False,
+    },
+    {
+        "id": "json_args",
+        "text": json.dumps(JSON_TOOL_ARGS, ensure_ascii=False),
+        "values": ("Олег Волков", "ООО Север", "Mix3d-Value!", "OV-2026/81"),
+        "mask": False,
+        "block": False,
+    },
+)
+
+ALL_CANARIES = tuple(
+    dict.fromkeys(
+        value
+        for case in ANALYZE_CORPUS
+        for value in case["values"]  # type: ignore[union-attr]
+    )
+)
+
+
+def _http_json(
+    method: str,
+    url: str,
+    payload: dict | None = None,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 60.0,
+) -> tuple[int, dict]:
+    req_headers = dict(headers or {})
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = {"raw_status": err.code}
+        return err.code, body
+
+
+def _wait_http_ok(url: str, description: str, timeout: float = 180.0) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            status, _ = _http_json("GET", url, timeout=5.0)
+            if status == 200:
+                return
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for {description} at {url}")
+        time.sleep(1.0)
+
+
+def _reset_capture(capture_url: str) -> None:
+    status, _ = _http_json("POST", f"{capture_url}/capture/reset", {})
+    if status != 200:
+        raise RuntimeError(f"Capture reset failed with status {status}")
+
+
+def _read_capture(capture_url: str) -> dict:
+    status, body = _http_json("GET", f"{capture_url}/capture")
+    if status != 200:
+        raise RuntimeError(f"Capture read failed with status {status}")
+    return body
+
+
+def _analyze_case(analyzer_url: str, text: str) -> list[list]:
+    status, body = _http_json(
+        "POST",
+        f"{analyzer_url}/api/v1/analyze",
+        {"text": text, "language": "ru", "score_threshold": 0.35},
+        timeout=60.0,
+    )
+    if status != 200:
+        raise RuntimeError(f"Analyzer returned unexpected status {status}")
+    entities = body.get("entities")
+    if not isinstance(entities, list):
+        raise RuntimeError("Analyzer response missing entities list")
+    spans = sorted(
+        [str(item["entity_type"]), int(item["start"]), int(item["end"])]
+        for item in entities
+    )
+    if any(not (0 <= span[1] < span[2] <= len(text)) for span in spans):
+        raise RuntimeError("Analyzer returned invalid entity span offsets")
+    return spans
+
+
+def _check_mask_chat(mask_url: str, capture_url: str, text: str, values: tuple[str, ...]) -> None:
+    _reset_capture(capture_url)
+    status, body = _http_json(
+        "POST",
+        f"{mask_url}/v1/chat/completions",
+        {
+            "model": "mock-chat",
+            "messages": [{"role": "user", "content": text}],
+            "max_tokens": 128,
+        },
+        headers={"Authorization": f"Bearer {MASTER_KEY}"},
+        timeout=120.0,
+    )
+    if status != 200:
+        raise RuntimeError(f"MASK chat request expected 200, got {status}")
+    restored = body["choices"][0]["message"]["content"]
+    missing = [val for val in values if val not in restored]
+    if missing:
+        raise RuntimeError("MASK chat response did not restore all protected values")
+    if PLACEHOLDER_RE.search(restored):
+        raise RuntimeError("MASK chat response still contains an unrestored placeholder")
+    cap = _read_capture(capture_url)
+    if cap.get("provider_requests") != 1:
+        raise RuntimeError(f"MASK chat expected 1 provider request, got {cap.get('provider_requests')}")
+    if cap.get("provider_saw_canary") is not False:
+        raise RuntimeError("MASK chat leaked a canary to the mock provider")
+    if cap.get("provider_saw_pii_placeholder") is not True:
+        raise RuntimeError("MASK chat provider did not receive a PII placeholder")
+
+
+def _check_mask_json_tool_args(mask_url: str, capture_url: str) -> None:
+    _reset_capture(capture_url)
+    raw_args = json.dumps(JSON_TOOL_ARGS, ensure_ascii=False)
+    status, body = _http_json(
+        "POST",
+        f"{mask_url}/v1/chat/completions",
+        {
+            "model": "mock-chat",
+            "messages": [
+                {"role": "user", "content": "JSON_NUMBER_ECHO"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_dynpad_1",
+                            "type": "function",
+                            "function": {
+                                "name": "lookup_record",
+                                "arguments": raw_args,
+                            },
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_dynpad_1", "content": "ok"},
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "lookup_record",
+                        "parameters": {"type": "object"},
+                    },
+                }
+            ],
+            "max_tokens": 128,
+        },
+        headers={"Authorization": f"Bearer {MASTER_KEY}"},
+        timeout=120.0,
+    )
+    if status != 200:
+        raise RuntimeError(f"MASK JSON tool-call expected 200, got {status}")
+    cap = _read_capture(capture_url)
+    if cap.get("provider_requests") != 1:
+        raise RuntimeError("MASK JSON tool-call expected 1 provider request")
+    if cap.get("provider_saw_canary") is not False:
+        raise RuntimeError("MASK JSON tool-call leaked a canary to the mock provider")
+    if cap.get("provider_saw_pii_placeholder") is not True:
+        raise RuntimeError("MASK JSON tool-call provider did not see a PII placeholder")
+    native_args = cap.get("provider_native_arguments") or []
+    if not native_args:
+        raise RuntimeError("Mock provider did not capture masked JSON tool arguments")
+    parsed_provider = json.loads(native_args[0])
+    if parsed_provider.get("count") != 42:
+        raise RuntimeError("Masked JSON tool arguments did not preserve numeric field")
+    if not any(
+        isinstance(v, str) and PLACEHOLDER_RE.search(v)
+        for v in parsed_provider.values()
+    ):
+        raise RuntimeError("Masked JSON tool arguments contain no PII placeholders")
+    message = body["choices"][0]["message"]
+    restored_raw = message["tool_calls"][0]["function"]["arguments"]
+    if json.loads(restored_raw) != JSON_TOOL_ARGS:
+        raise RuntimeError("Restored JSON tool arguments did not match original JSON")
+
+
+def _check_block_chat(
+    block_url: str, capture_url: str, text: str, values: tuple[str, ...]
+) -> None:
+    _reset_capture(capture_url)
+    status, body = _http_json(
+        "POST",
+        f"{block_url}/v1/chat/completions",
+        {
+            "model": "mock-chat",
+            "messages": [{"role": "user", "content": text}],
+            "max_tokens": 128,
+        },
+        headers={"Authorization": f"Bearer {MASTER_KEY}"},
+        timeout=120.0,
+    )
+    if status != 422:
+        raise RuntimeError(f"BLOCK request expected 422, got {status}")
+    serialized = json.dumps(body, ensure_ascii=False)
+    if any(value in serialized for value in values):
+        raise RuntimeError("BLOCK response leaked raw protected values")
+    cap = _read_capture(capture_url)
+    if cap.get("provider_requests") != 0:
+        raise RuntimeError(
+            f"BLOCK request reached provider ({cap.get('provider_requests')} requests)"
+        )
+    if cap.get("provider_saw_canary") is not False:
+        raise RuntimeError("BLOCK request leaked a canary to provider")
+
+
+def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
+    analyzer_id = image_id(spec.analyzer_tag)
+    triton_id = image_id(spec.triton_tag)
+    export_id = image_id(spec.export_tag)
+    litellm_id = image_id(litellm_image)
+    identity = identities({"presidio-analyzer": analyzer_id, "ner-triton": triton_id})
+
+    smoke_report = model_smoke.run(
+        analyzer_id,
+        triton_id,
+        dynamic_padding=spec.dynamic_padding,
+        export_image=export_id,
+    )
+    assert smoke_report["status"] == "passed"
+    assert smoke_report["triton_input_dims"] == [[spec.expected_triton_dim]] * 3
+    export_ver = smoke_report["export_verification"]
+    assert export_ver["artifact_dynamic_sequence"] is spec.artifact_dynamic_sequence
+    assert export_ver["client_dynamic_padding"] is spec.dynamic_padding
+    assert export_ver["onnx_sha256"] == identity["onnx_sha256"]
+
+    project = f"ru-ner-dynpad-{spec.name}-{uuid.uuid4().hex[:8]}"
+    analyzer_port = int(os.environ.get("NER_PROXY_ANALYZER_PORT", "15001"))
+    mask_port = int(os.environ.get("NER_PROXY_MASK_PORT", "14010"))
+    block_port = int(os.environ.get("NER_PROXY_BLOCK_PORT", "14011"))
+    capture_port = int(os.environ.get("NER_PROXY_CAPTURE_PORT", "14012"))
+
+    env = dict(
+        os.environ,
+        ANALYZER_IMAGE=analyzer_id,
+        NER_TEST_TRITON_IMAGE=triton_id,
+        LITELLM_IMAGE=litellm_id,
+        PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING="1" if spec.dynamic_padding else "0",
+        PRESIDIO_ANALYZER_BASE64_POLICY="content",
+        NER_PROXY_CANARIES=",".join(ALL_CANARIES),
+        NER_PROXY_ANALYZER_PORT=str(analyzer_port),
+        NER_PROXY_MASK_PORT=str(mask_port),
+        NER_PROXY_BLOCK_PORT=str(block_port),
+        NER_PROXY_CAPTURE_PORT=str(capture_port),
+    )
+    compose_cmd = ["compose", "-p", project, "-f", str(COMPOSE_FILE)]
+    cleanup_ok = False
+    try:
+        docker(*compose_cmd, "up", "-d", timeout=300, cwd=ROOT, env=env)
+        analyzer_url = f"http://127.0.0.1:{analyzer_port}"
+        mask_url = f"http://127.0.0.1:{mask_port}"
+        block_url = f"http://127.0.0.1:{block_port}"
+        capture_url = f"http://127.0.0.1:{capture_port}"
+
+        _wait_http_ok(f"{analyzer_url}/api/v1/health", f"{spec.name} Analyzer", 180.0)
+        _wait_http_ok(f"{mask_url}/health/liveliness", f"{spec.name} mask proxy", 120.0)
+        _wait_http_ok(f"{block_url}/health/liveliness", f"{spec.name} block proxy", 120.0)
+
+        h_status, health = _http_json("GET", f"{analyzer_url}/api/v1/health", timeout=10.0)
+        if h_status != 200 or health.get("status") != "ok" or health.get("ner_state") != "ready":
+            raise RuntimeError(f"{spec.name} Analyzer health invalid: {health!r}")
+        if health.get("ner_dynamic_padding") is not spec.dynamic_padding:
+            raise RuntimeError(
+                f"{spec.name} health ner_dynamic_padding mismatch: {health.get('ner_dynamic_padding')!r}"
+            )
+        if health.get("ner_onnx_sha256") != identity["onnx_sha256"]:
+            raise RuntimeError(f"{spec.name} health onnx_sha256 mismatch")
+        analysis_signature = health.get("analysis_signature")
+        if not isinstance(analysis_signature, str) or len(analysis_signature) != 64:
+            raise RuntimeError(f"{spec.name} health missing valid analysis_signature")
+
+        analyze_findings: dict[str, list[list]] = {}
+        for case in ANALYZE_CORPUS:
+            case_id = str(case["id"])
+            text = str(case["text"])
+            spans = _analyze_case(analyzer_url, text)
+            if not spans:
+                raise RuntimeError(f"{spec.name} detected zero entities for {case_id}")
+            analyze_findings[case_id] = spans
+
+        mask_cases_passed = []
+        for case in ANALYZE_CORPUS:
+            if case["mask"]:
+                _check_mask_chat(
+                    mask_url,
+                    capture_url,
+                    str(case["text"]),
+                    tuple(case["values"]),  # type: ignore[arg-type]
+                )
+                mask_cases_passed.append(str(case["id"]))
+        _check_mask_json_tool_args(mask_url, capture_url)
+        mask_cases_passed.append("json_tool_args")
+
+        block_cases_passed = []
+        for case in ANALYZE_CORPUS:
+            if case["block"]:
+                _check_block_chat(
+                    block_url,
+                    capture_url,
+                    str(case["text"]),
+                    tuple(case["values"]),  # type: ignore[arg-type]
+                )
+                block_cases_passed.append(str(case["id"]))
+        _check_block_chat(
+            block_url,
+            capture_url,
+            json.dumps(JSON_TOOL_ARGS, ensure_ascii=False),
+            ("Олег Волков", "ООО Север", "Mix3d-Value!", "OV-2026/81"),
+        )
+        block_cases_passed.append("json_args")
+    finally:
+        down = subprocess.run(
+            ["docker", *compose_cmd, "down", "-v", "--remove-orphans"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            timeout=120,
+        )
+        cleanup_ok = down.returncode == 0
+    if not cleanup_ok:
+        raise RuntimeError(f"{spec.name} docker compose cleanup failed")
+
+    return {
+        "mode": spec.name,
+        "artifact_dynamic_sequence": spec.artifact_dynamic_sequence,
+        "dynamic_padding": spec.dynamic_padding,
+        "onnx_sha256": identity["onnx_sha256"],
+        "model_revision": identity["revision"],
+        "triton_input_dims": smoke_report["triton_input_dims"],
+        "analysis_signature": analysis_signature,
+        "export_verification": export_ver,
+        "smoke": {
+            "dynamic_padding": smoke_report["inference"]["dynamic_padding"],
+            "sequence_lengths": smoke_report["inference"]["sequence_lengths"],
+            "input_shapes": smoke_report["inference"]["input_shapes"],
+            "findings": smoke_report["inference"]["findings"],
+        },
+        "analyze_findings": analyze_findings,
+        "mask_cases_passed": mask_cases_passed,
+        "block_cases_passed": block_cases_passed,
+        "cleanup_ok": cleanup_ok,
+    }
+
+
+def verify_mode_matrix(mode_reports: dict[str, dict]) -> dict:
+    """Assert cross-mode invariants so CI cannot silently repeat only fixed padding."""
+    required = ("static_fixed", "dynamic_dynamic", "dynamic_fixed_fallback")
+    if set(mode_reports) != set(required):
+        raise AssertionError(f"Expected modes {required}, got {tuple(sorted(mode_reports))}")
+
+    static_fixed = mode_reports["static_fixed"]
+    dyn_dyn = mode_reports["dynamic_dynamic"]
+    dyn_fixed = mode_reports["dynamic_fixed_fallback"]
+
+    # Active flag and Triton graph geometry checks.
+    assert static_fixed["dynamic_padding"] is False
+    assert static_fixed["artifact_dynamic_sequence"] is False
+    assert static_fixed["triton_input_dims"] == [[SEQUENCE_LENGTH]] * 3
+    assert dyn_dyn["dynamic_padding"] is True
+    assert dyn_dyn["artifact_dynamic_sequence"] is True
+    assert dyn_dyn["triton_input_dims"] == [[-1]] * 3
+    assert dyn_fixed["dynamic_padding"] is False
+    assert dyn_fixed["artifact_dynamic_sequence"] is True
+    assert dyn_fixed["triton_input_dims"] == [[-1]] * 3
+
+    # Dynamic ONNX artifact must be reused across dynamic and fixed fallback.
+    assert dyn_dyn["onnx_sha256"] == dyn_fixed["onnx_sha256"], (
+        "dynamic and fixed fallback must reuse the exact same dynamic ONNX artifact"
+    )
+
+    # Wire-level input shapes prove fixed vs dynamic execution.
+    assert static_fixed["smoke"]["sequence_lengths"] == [SEQUENCE_LENGTH]
+    assert dyn_fixed["smoke"]["sequence_lengths"] == [SEQUENCE_LENGTH]
+    dyn_seqs = dyn_dyn["smoke"]["sequence_lengths"]
+    assert len(dyn_seqs) >= 3 and any(s < SEQUENCE_LENGTH for s in dyn_seqs), (
+        f"dynamic mode must exercise multiple buckets shorter than {SEQUENCE_LENGTH}, got {dyn_seqs}"
+    )
+    assert SEQUENCE_LENGTH in dyn_seqs, (
+        f"dynamic mode must also exercise full-window {SEQUENCE_LENGTH}, got {dyn_seqs}"
+    )
+
+    # Cache signatures must separate dynamic from fixed modes.
+    assert dyn_dyn["analysis_signature"] != static_fixed["analysis_signature"], (
+        "dynamic and static fixed must have different analysis_signature"
+    )
+    assert dyn_dyn["analysis_signature"] != dyn_fixed["analysis_signature"], (
+        "dynamic and fixed fallback on the same artifact must have different analysis_signature"
+    )
+
+    # Exact cross-mode parity of classes, boundaries, and coverage.
+    for field in ("analyze_findings",):
+        ref = static_fixed[field]
+        for other_name in ("dynamic_dynamic", "dynamic_fixed_fallback"):
+            if mode_reports[other_name][field] != ref:
+                raise AssertionError(
+                    f"Entity parity mismatch between static_fixed and {other_name} in {field}"
+                )
+    ref_smoke = static_fixed["smoke"]["findings"]
+    for other_name in ("dynamic_dynamic", "dynamic_fixed_fallback"):
+        if mode_reports[other_name]["smoke"]["findings"] != ref_smoke:
+            raise AssertionError(
+                f"Smoke entity parity mismatch between static_fixed and {other_name}"
+            )
+
+    return {
+        "reused_dynamic_onnx_sha256": dyn_dyn["onnx_sha256"],
+        "static_onnx_sha256": static_fixed["onnx_sha256"],
+        "distinct_cache_signatures": len(
+            {
+                static_fixed["analysis_signature"],
+                dyn_dyn["analysis_signature"],
+                dyn_fixed["analysis_signature"],
+            }
+        ),
+        "dynamic_sequence_lengths": dyn_seqs,
+        "parity_verified": True,
+    }
+
+
+def run(report_path: Path | None = None, *, litellm_image: str | None = None) -> dict:
+    reject_removed_settings(os.environ)
+    litellm_tag = litellm_image or os.environ.get("LITELLM_IMAGE", IMAGE_TAGS["litellm"])
+    report: dict = {"status": "running", "modes": {}}
+    try:
+        for spec in default_modes():
+            mode_report = run_single_mode(spec, litellm_image=litellm_tag)
+            report["modes"][spec.name] = mode_report
+            print(
+                f"DYNAMIC PADDING MODE {spec.name}: passed "
+                f"(flag={mode_report['dynamic_padding']}, "
+                f"seqs={mode_report['smoke']['sequence_lengths']}, "
+                f"sha={mode_report['onnx_sha256'][:12]})",
+                flush=True,
+            )
+        report["summary"] = verify_mode_matrix(report["modes"])
+        report["status"] = "passed"
+    except BaseException as exc:
+        report["status"] = "failed"
+        report["error_type"] = type(exc).__name__
+        raise
+    finally:
+        write_report(report_path, report)
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report", type=Path, default=None)
+    parser.add_argument("--litellm-image", default=None)
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, interruption)
+    run(args.report, litellm_image=args.litellm_image)
+
+
+if __name__ == "__main__":
+    main()

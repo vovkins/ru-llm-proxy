@@ -70,6 +70,7 @@ services:
         condition: service_healthy
     environment:
       - PRESIDIO_ANALYZER_BASE64_POLICY=${PRESIDIO_ANALYZER_BASE64_POLICY:-content}
+      - PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-0}
       - OMP_NUM_THREADS=1
       - MKL_NUM_THREADS=1
     healthcheck:

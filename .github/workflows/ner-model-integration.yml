@@ -24,6 +24,7 @@ on:
       - "tests/test_node_role_config.py"
       - "scripts/setup_codex_lb.py"
       - "tests/e2e/deployment_topology_gate.py"
+      - "tests/e2e/dynamic_padding_checks.py"
       - "tests/e2e/model_smoke.py"
       - "tests/e2e/ner_integration.py"
       - "tests/e2e/ner_test_support.py"
@@ -78,6 +79,7 @@ on:
       - "tests/test_node_role_config.py"
       - "scripts/setup_codex_lb.py"
       - "tests/e2e/deployment_topology_gate.py"
+      - "tests/e2e/dynamic_padding_checks.py"
       - "tests/e2e/model_smoke.py"
       - "tests/e2e/ner_integration.py"
       - "tests/e2e/ner_test_support.py"
@@ -124,7 +126,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [standard, logistic]
+        variant: [standard, logistic, dynamic-padding]
 
     steps:
       - name: Check out repository
@@ -216,6 +218,72 @@ jobs:
           NER_TEST_REPORT_DIR: tmp/ner-integration
           LITELLM_IMAGE: ru-llm-proxy-ner-tests:litellm
         run: bash tests/e2e/test_ner_proxy_flow.sh
+
+      - name: Build static export validator image
+        if: matrix.variant == 'dynamic-padding'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./presidio/Dockerfile
+          target: triton-model-export
+          load: true
+          tags: ru-llm-proxy-ner-tests:export-static
+          cache-from: type=gha,scope=presidio-analyzer
+
+      - name: Build dynamic Analyzer image
+        if: matrix.variant == 'dynamic-padding'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./presidio/Dockerfile
+          target: analyzer
+          load: true
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=1
+          tags: ru-llm-proxy-ner-tests:analyzer-dynamic
+          cache-from: type=gha,scope=presidio-analyzer
+
+      - name: Build dynamic Triton image
+        if: matrix.variant == 'dynamic-padding'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./presidio/Dockerfile
+          target: ner-triton
+          load: true
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=1
+          tags: ru-llm-proxy-ner-tests:triton-dynamic
+          cache-from: type=gha,scope=presidio-analyzer
+
+      - name: Build dynamic export validator image
+        if: matrix.variant == 'dynamic-padding'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./presidio/Dockerfile
+          target: triton-model-export
+          load: true
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=1
+          tags: ru-llm-proxy-ner-tests:export-dynamic
+          cache-from: type=gha,scope=presidio-analyzer
+
+      - name: Build LiteLLM for dynamic padding matrix
+        if: matrix.variant == 'dynamic-padding'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./litellm/Dockerfile
+          load: true
+          tags: ru-llm-proxy-ner-tests:litellm
+          cache-from: type=gha,scope=ner-integration-litellm
+
+      - name: Run three-mode dynamic padding integration
+        if: matrix.variant == 'dynamic-padding'
+        env:
+          LITELLM_IMAGE: ru-llm-proxy-ner-tests:litellm
+        run: python3 tests/e2e/dynamic_padding_checks.py --report tmp/ner-integration/dynamic-padding-modes.json
 
       - name: Save bounded test reports without credentials
         if: always()

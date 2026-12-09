@@ -621,6 +621,7 @@ def test_ci_paths_include_every_shared_runtime_test_helper():
     for event in ("push", "pull_request"):
         patterns = triggers[event]["paths"]
         for name in ("model_smoke.py", "ner_integration.py", "ner_test_support.py",
+                     "dynamic_padding_checks.py",
                      "triton_routing_checks.py", "deployment_topology_gate.py",
                      "node_routing_checks.py", "node_timeout_budget_checks.py", "node_role_checks.py",
                      "mock_node_analyzer.py", "mock_syn_blackhole.py", "syn_capability_check.py",
@@ -1330,7 +1331,10 @@ def test_dkb_failure_does_not_skip_base64_boundary_checks(monkeypatch, tmp_path)
 def test_ner_ci_suites_are_independent_without_relaxing_either_gate():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ner-model-integration.yml").read_text())
     suites = workflow["jobs"]["ner-suites"]
-    assert suites["strategy"] == {"fail-fast": False, "matrix": {"variant": ["standard", "logistic"]}}
+    assert suites["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"variant": ["standard", "logistic", "dynamic-padding"]},
+    }
     assert not suites.get("needs") and not suites.get("continue-on-error")
     steps = {step["name"]: step for step in suites["steps"]}
     for name in ("Build pinned Analyzer image", "Build matching Triton image"):
@@ -1339,14 +1343,113 @@ def test_ner_ci_suites_are_independent_without_relaxing_either_gate():
         ("Run fixed model on isolated internal network", "standard", "make test-hf-model-run"),
         ("Run real Analyzer proxy flow", "standard", "make test-ner-proxy"),
         ("Run real Analyzer proxy flow with logistic Base64", "logistic", "bash tests/e2e/test_ner_proxy_flow.sh"),
+        (
+            "Run three-mode dynamic padding integration",
+            "dynamic-padding",
+            "python3 tests/e2e/dynamic_padding_checks.py --report tmp/ner-integration/dynamic-padding-modes.json",
+        ),
     ):
         assert steps[name]["if"] == f"matrix.variant == '{variant}'"
         assert steps[name]["run"] == command
         assert not steps[name].get("continue-on-error")
+    for build_name in (
+        "Build dynamic Analyzer image",
+        "Build dynamic Triton image",
+        "Build dynamic export validator image",
+    ):
+        assert steps[build_name]["if"] == "matrix.variant == 'dynamic-padding'"
+        assert "NER_DYNAMIC_SEQUENCE=1" in steps[build_name]["with"]["build-args"]
     report = steps["Save bounded test reports without credentials"]
     assert report["if"] == "always()"
     assert "${{ matrix.variant }}" in report["with"]["name"]
     assert report["with"]["path"] == "tmp/ner-integration/*.json"
+
+
+def test_dynamic_padding_matrix_checks_enforce_all_invariants():
+    import dynamic_padding_checks as dpc
+    from presidio.model_contract import SEQUENCE_LENGTH
+
+    findings = {"short_identity": [["PERSON", 7, 18]]}
+    smoke_findings = {"short": [["PERSON", 7, 18]]}
+
+    def _mode(name, *, artifact_dyn, client_dyn, sha, sig, seqs, dims):
+        return {
+            "mode": name,
+            "artifact_dynamic_sequence": artifact_dyn,
+            "dynamic_padding": client_dyn,
+            "onnx_sha256": sha,
+            "triton_input_dims": [[dims]] * 3,
+            "analysis_signature": sig,
+            "smoke": {"sequence_lengths": seqs, "findings": smoke_findings},
+            "analyze_findings": findings,
+        }
+
+    valid = {
+        "static_fixed": _mode(
+            "static_fixed",
+            artifact_dyn=False,
+            client_dyn=False,
+            sha="a" * 64,
+            sig="1" * 64,
+            seqs=[SEQUENCE_LENGTH],
+            dims=SEQUENCE_LENGTH,
+        ),
+        "dynamic_dynamic": _mode(
+            "dynamic_dynamic",
+            artifact_dyn=True,
+            client_dyn=True,
+            sha="b" * 64,
+            sig="2" * 64,
+            seqs=[32, 64, 128, 256, SEQUENCE_LENGTH],
+            dims=-1,
+        ),
+        "dynamic_fixed_fallback": _mode(
+            "dynamic_fixed_fallback",
+            artifact_dyn=True,
+            client_dyn=False,
+            sha="b" * 64,
+            sig="3" * 64,
+            seqs=[SEQUENCE_LENGTH],
+            dims=-1,
+        ),
+    }
+    summary = dpc.verify_mode_matrix(valid)
+    assert summary["parity_verified"] is True
+    assert summary["distinct_cache_signatures"] == 3
+    assert summary["reused_dynamic_onnx_sha256"] == "b" * 64
+
+    # Must reject accidental fixed-only execution in dynamic mode.
+    bad_seqs = {k: dict(v) for k, v in valid.items()}
+    bad_seqs["dynamic_dynamic"] = dict(
+        valid["dynamic_dynamic"],
+        smoke={"sequence_lengths": [SEQUENCE_LENGTH], "findings": smoke_findings},
+    )
+    with pytest.raises(AssertionError, match="multiple buckets"):
+        dpc.verify_mode_matrix(bad_seqs)
+
+    # Must reject identical cache signatures between dynamic and fixed fallback.
+    bad_sig = {k: dict(v) for k, v in valid.items()}
+    bad_sig["dynamic_fixed_fallback"] = dict(
+        valid["dynamic_fixed_fallback"], analysis_signature="2" * 64
+    )
+    with pytest.raises(AssertionError, match="analysis_signature"):
+        dpc.verify_mode_matrix(bad_sig)
+
+    # Must reject different dynamic ONNX SHAs between dynamic and fallback.
+    bad_sha = {k: dict(v) for k, v in valid.items()}
+    bad_sha["dynamic_fixed_fallback"] = dict(
+        valid["dynamic_fixed_fallback"], onnx_sha256="c" * 64
+    )
+    with pytest.raises(AssertionError, match="same dynamic ONNX"):
+        dpc.verify_mode_matrix(bad_sha)
+
+    # Must reject entity parity drift between modes.
+    bad_parity = {k: dict(v) for k, v in valid.items()}
+    bad_parity["dynamic_dynamic"] = dict(
+        valid["dynamic_dynamic"], analyze_findings={"short_identity": [["PERSON", 7, 17]]}
+    )
+    with pytest.raises(AssertionError, match="Entity parity mismatch"):
+        dpc.verify_mode_matrix(bad_parity)
 
 
 @pytest.mark.parametrize("status,expected", [

@@ -588,6 +588,7 @@ async def health():
         "ner_device": runtime["device"],
         "ner_precision": runtime["precision"],
         "ner_inference_batch_size": runtime["inference_batch_size"],
+        "ner_dynamic_padding": bool(runtime.get("dynamic_padding", False)),
         "analysis_signature": ANALYSIS_SIGNATURE,
         "capacity": capacity_limiter.snapshot(),
         "triton_transport": ner_recognizer.transport_snapshot(),
