@@ -7,6 +7,7 @@ services:
       MOCK_ECHO_RESPONSES_CONTENT: "true"
   db:
     image: postgres:16-alpine
+    command: ["postgres", "-c", "log_min_error_statement=panic"]
     environment:
       POSTGRES_PASSWORD: test-only
     healthcheck:

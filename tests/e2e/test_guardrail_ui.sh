@@ -19,6 +19,7 @@ run_suite() {
     python3 "$root/tests/e2e/check_guardrail_spend.py" "$base" "${compose[@]}"
     node "$root/tests/e2e/check_guardrail_ui.cjs" "$base"
     if test "$STORE_PROMPTS_IN_SPEND_LOGS" = false; then
+        python3 "$root/tests/e2e/check_guardrail_spend.py" --scenario writer-rejection "$base" "${compose[@]}"
         node "$root/tests/e2e/check_guardrail_access.cjs" "$base" "${compose[@]}"
         # Confirm storage, independently of the UI API, has only redacted responses.
         count=$("${compose[@]}" exec -T db psql -qtAX -U postgres -c "

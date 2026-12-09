@@ -8,6 +8,7 @@ import datetime
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import subprocess
@@ -21,6 +22,7 @@ import uuid
 HEADERS = {"Authorization": "Bearer sk-test-master", "Content-Type": "application/json"}
 PERSON = "UI_FIXTURE_PERSON_VALUE"
 REFUSAL = "TOKEN=ui_private_value\nTraceback (most recent call last):"
+SYNTHETIC_PHONE = "+79031234567"
 
 
 def get(url):
@@ -644,6 +646,77 @@ def check_writer_independence(base, compose, query):
         print(f"PASS {label} completes while its spend INSERT is blocked", call_id, flush=True)
 
 
+def check_writer_rejection(base, compose, query):
+    psql = [*compose, "exec", "-T", "db", "psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres"]
+    status, control_id, _ = invoke(base, "chat", False, "test-mask", PERSON)
+    assert status == 200
+    wait_for_cards(base, compose, query, control_id, 2, "before rejected INSERT")
+    assert not redis_mappings(compose), "unexpected mapping before writer-failure test"
+    rejected_ids = []
+    subprocess.run(psql, input=Path(__file__).with_name("guardrail_spend_reject.sql").read_text(),
+                   text=True, check=True, timeout=15)
+    try:
+        for stream in (False, True):
+            for guardrail, expected in (("test-mask", 200), ("test-block", 422)):
+                mock_control(compose, "/capture/reset", {})
+                status, call_id, body = invoke(base, "chat", stream, guardrail, SYNTHETIC_PHONE)
+                assert status == expected, (stream, guardrail, status)
+                capture = mock_control(compose, "/capture")
+                assert capture["provider_requests"] == int(expected == 200)
+                assert not capture["provider_saw_raw_phone"]
+                if expected == 200:
+                    assert capture["provider_saw_phone_placeholder"]
+                    if stream:
+                        frames = [line.removeprefix("data: ") for line in body.splitlines()
+                                  if line.startswith("data: ")]
+                        assert frames.pop() == "[DONE]"
+                        chunks = [json.loads(frame) for frame in frames]
+                        restored = "".join(choice["delta"].get("content") or ""
+                                           for chunk in chunks for choice in chunk["choices"])
+                    else:
+                        restored = json.loads(body)["choices"][0]["message"]["content"]
+                    assert restored == SYNTHETIC_PHONE, f"{call_id}: response was not restored exactly"
+                rejected_ids.append(call_id)
+                marker = f"guardrail_e2e_spend_insert_rejected {call_id}"
+                deadline = time.monotonic() + 30
+                while True:
+                    output = subprocess.check_output(
+                        [*compose, "logs", "--no-color", "db"], stderr=subprocess.STDOUT,
+                        text=True, timeout=15,
+                    )
+                    if marker in output:
+                        assert SYNTHETIC_PHONE not in output, "PostgreSQL logged the original request value"
+                        break
+                    assert time.monotonic() < deadline, f"PostgreSQL did not observe a rejected INSERT: {call_id}"
+                    time.sleep(.5)
+                assert pg_row(compose, call_id) is None
+                assert pg_first_insert(compose, call_id) is None
+                rows = get(base + "/spend/logs/ui?" + query)["data"]
+                assert not any(row.get("metadata", {}).get("litellm_call_id") == call_id for row in rows)
+                assert not redis_mappings(compose), f"Redis mapping left after client completion: {call_id}"
+                print("PASS PostgreSQL rejected spend INSERT", stream, guardrail, call_id, flush=True)
+    finally:
+        subprocess.run(psql, input='DROP TRIGGER reject_guardrail_spend_insert ON "LiteLLM_SpendLogs";\n'
+                       'DROP FUNCTION reject_guardrail_spend_insert();\n', text=True, check=True, timeout=15)
+
+    status, control_id, _ = invoke(base, "chat", False, "test-mask", PERSON)
+    assert status == 200
+    db, api_row, cards = wait_for_cards(base, compose, query, control_id, 2, "after rejected INSERT")
+    assert_safe_log(db, api_row, cards, control_id, "success")
+    assert [card["guardrail_action"] for card in cards] == ["masked", "restored"]
+    # LiteLLM may retry rejected writes after the fault is removed. If it
+    # persists them, require the ordinary first-INSERT witness and one row.
+    for call_id in rejected_ids:
+        row = pg_row(compose, call_id)
+        first = pg_first_insert(compose, call_id)
+        assert bool(first) == bool(row)
+        if row:
+            assert first["request_id"] == row["request_id"]
+            assert first["metadata"]["guardrail_information"] == row["metadata"]["guardrail_information"]
+        print("PASS rejected spend record after recovery:", "native retry" if row else "not stored",
+              call_id, flush=True)
+
+
 def assert_no_spend_row(base, compose, query, call_id, label):
     # Several native writer intervals must pass; an immediate zero proves nothing.
     time.sleep(5)
@@ -739,6 +812,8 @@ def check(base, compose, scenario=None):
     query = urllib.parse.urlencode({"start_date": start, "end_date": end})
     if scenario in (None, "writer-independence"):
         check_writer_independence(base, compose, query)
+    if scenario == "writer-rejection":
+        check_writer_rejection(base, compose, query)
     if scenario in (None, "core"):
         check_core(base, compose, query)
     if scenario in (None, "upstream-error"):
@@ -773,7 +848,7 @@ if __name__ == "__main__":
     parser.add_argument("--scenario", choices=(
         "core", "upstream-error", "dictionary", "forged", "multiple-pre", "multiple-post",
         "interrupted", "disconnect-chat", "disconnect-responses", "mapping-failure",
-        "writer-independence", "spend-disabled", "error-disabled",
+        "writer-independence", "writer-rejection", "spend-disabled", "error-disabled",
     ))
     parser.add_argument("base")
     parser.add_argument("compose", nargs=argparse.REMAINDER)

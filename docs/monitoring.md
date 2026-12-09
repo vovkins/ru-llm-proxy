@@ -576,7 +576,9 @@ Dashboard LiteLLM не модифицируется. Для сквозной п�
 `make test-guardrail-ui` (Docker, Node 20+, доступный Node-модуль `playwright`
 и Chromium, либо `CHROME_CHANNEL=chrome`). Тест создаёт отдельный PostgreSQL и
 проверяет БД, Logs API, штатные карточки и JSON-экспорт в обоих режимах
-`store_prompts_in_spend_logs`.
+`store_prompts_in_spend_logs`. Отдельный сценарий отклоняет настоящий `INSERT`
+в PostgreSQL и проверяет MASK, BLOCK и очистку Redis во время сбоя, а также
+обычную запись и штатные повторные попытки LiteLLM после его снятия.
 
 Каждое обращение к Analyzer получает тот же серверный `request_id` и порядковый
 `text_field_index`. Analyzer проверяет формат этих заголовков и не принимает в
