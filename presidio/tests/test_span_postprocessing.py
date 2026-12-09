@@ -768,7 +768,7 @@ def test_mock_triton_path_span_backend_binary_protocol_end_to_end(monkeypatch):
     import httpx
     from presidio import analyzer_server as server
     from presidio.model_artifact import ModelFile, ModelManifest
-    from presidio.model_contract import INPUT_NAMES, MODEL_ID, MODEL_REVISION, MODEL_VARIANT
+    from presidio.model_contract import INPUT_NAMES, MODEL_ID, MODEL_REVISION, MODEL_VARIANT, SEQUENCE_LENGTH
     from presidio.model_profiles import PROFILES
     from presidio.ner.backend_settings import BackendSettings
     from presidio.ner.triton_model import TritonModel, label_digest
@@ -849,7 +849,7 @@ def test_mock_triton_path_span_backend_binary_protocol_end_to_end(monkeypatch):
         tokenizer_sha256="b" * 64,
         onnx_sha256="c" * 64,
         label_contract_sha256=label_digest(EXPECTED_ID2LABEL),
-        sequence_length=386,
+        sequence_length=SEQUENCE_LENGTH,
         max_batch_size=32,
         input_names=list(INPUT_NAMES),
         opset=17,

@@ -693,7 +693,7 @@ def test_entity_crossing_window_boundary_is_emitted_once():
 def test_value_repair_after_window_merge_preserves_unicode_source_offsets():
     prefix = "Сергеи\u0306 🙂 "
     normalized_prefix = unicodedata.normalize("NFC", prefix)
-    padding = "x " * ((370 - len(normalized_prefix)) // 2)
+    padding = "x " * ((MAX_CONTENT_TOKENS - 14 - len(normalized_prefix)) // 2)
     text = prefix + padding + " PASSWORD=abc/def+ghi!? next=visible"
     normalized = unicodedata.normalize("NFC", text)
     start = normalized.index("def")
@@ -714,8 +714,10 @@ def test_value_repair_after_window_merge_preserves_unicode_source_offsets():
 
 
 def test_shifted_window_recovers_entity_longer_than_overlap():
-    token_count = 500
-    labels = {300: 1, **{index: 2 for index in range(301, 451)}}
+    token_count = MAX_CONTENT_TOKENS + 116
+    entity_start = MAX_CONTENT_TOKENS - 84
+    entity_end = MAX_CONTENT_TOKENS + 67
+    labels = {entity_start: 1, **{index: 2 for index in range(entity_start + 1, entity_end)}}
     tokenizer = FakeTokenizer(_character_offsets(token_count))
     model = GlobalLabelModel(labels)
     recognizer = make_recognizer(tokenizer=tokenizer, model=model)
@@ -727,11 +729,11 @@ def test_shifted_window_recovers_entity_longer_than_overlap():
     )
 
     assert [(result.entity_type, result.start, result.end) for result in results] == [
-        ("PERSON", 300, 451)
+        ("PERSON", entity_start, entity_end)
     ]
     assert model.call_count == 2
-    assert model.input_lengths == [386, 386]
-    assert [len(ids) for ids in tokenizer.prepared_input_ids] == [384, 180, 384]
+    assert model.input_lengths == [MAX_CONTENT_TOKENS + 2, MAX_CONTENT_TOKENS + 2]
+    assert [len(ids) for ids in tokenizer.prepared_input_ids] == [MAX_CONTENT_TOKENS, 180, MAX_CONTENT_TOKENS]
     assert len(events) == 1
     assert events[0].outcome == "success"
     assert events[0].windows_processed == 3
@@ -740,7 +742,7 @@ def test_shifted_window_recovers_entity_longer_than_overlap():
 
 
 def test_unresolved_boundary_keeps_original_coverage_and_next_request_succeeds():
-    token_count = 500
+    token_count = MAX_CONTENT_TOKENS + 116
     labels = {0: 1, **{index: 2 for index in range(1, token_count)}}
     tokenizer = FakeTokenizer(_character_offsets(token_count))
     model = GlobalLabelModel(labels)
@@ -767,8 +769,10 @@ def test_unresolved_boundary_keeps_original_coverage_and_next_request_succeeds()
 
 
 def test_recovery_forward_failure_marks_backend_failed():
-    token_count = 500
-    labels = {300: 1, **{index: 2 for index in range(301, 451)}}
+    token_count = MAX_CONTENT_TOKENS + 116
+    entity_start = MAX_CONTENT_TOKENS - 84
+    entity_end = MAX_CONTENT_TOKENS + 67
+    labels = {entity_start: 1, **{index: 2 for index in range(entity_start + 1, entity_end)}}
     tokenizer = FakeTokenizer(_character_offsets(token_count))
     model = FailOnCallModel(fail_on_call=3, labels_by_token=labels)
     recognizer = make_recognizer(

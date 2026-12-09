@@ -73,6 +73,7 @@ def test_each_profile_manifest_matches_its_identity(name):
     assert manifest.revision == profile.revision
     assert manifest.architecture == "BertForTokenClassification"
     assert {model_file.path for model_file in manifest.files} == {
+        "added_tokens.json",
         "config.json",
         "model.safetensors",
         "special_tokens_map.json",
@@ -88,7 +89,7 @@ def test_tiny2_manifest_pins_the_released_weights():
 
     assert (
         weights["model.safetensors"].sha256
-        == "dcbacfba6daeb68cf87bfcf229fbb29f9639b8cc81383e631262247d07bd1d7d"
+        == "c11c91bada23220802e07b1c5ecaf9945b804f05246fa9f841000bc7b7b4fe95"
     )
     assert manifest.base_model == "cointegrated/rubert-tiny2"
 

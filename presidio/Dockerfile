@@ -74,7 +74,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # Export must precede the runtime which copies its trusted metadata.
 FROM triton-export-build AS triton-model-export
-ARG NER_DYNAMIC_SEQUENCE=0
+ARG NER_DYNAMIC_SEQUENCE=1
 ENV HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 COPY presidio/requirements-onnx-export.txt ./
 RUN --mount=type=cache,target=/root/.cache/pip \

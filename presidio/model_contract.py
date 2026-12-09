@@ -3,8 +3,9 @@
 import os
 
 MODEL_ID = "Katerina-Bir/rubert-tiny2-secret-detection"
-MODEL_REVISION = "4137142e79d52b0b69370e0e3dceb2d6ad82591d"
-MODEL_VARIANT = "tiny2-mix-a-s1-ft-spacy-free-20261013-a-e2-b2"
+# TODO(hf-upload): replace with exact 40-hex HuggingFace commit SHA after uploading hf_release_tiny2_v25/
+MODEL_REVISION = "1111111111111111111111111111111111111111"
+MODEL_VARIANT = "tiny2-v2.5-fp32-w512-20261209"
 MODEL_ARCHITECTURE = "BertForTokenClassification"
 TRITON_URL = "http://nginx:8000"
 TRITON_MODEL_NAME = "tiny2"
@@ -32,7 +33,7 @@ def reject_removed_settings(environ):
         raise ValueError("Remove obsolete NER settings: " + ", ".join(removed))
 
 
-SEQUENCE_LENGTH = 386
+SEQUENCE_LENGTH = 514
 MAX_BATCH_SIZE = 32
 ONNX_OPSET = 17
 DYNAMIC_PADDING_ENV = "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING"

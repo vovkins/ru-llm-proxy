@@ -13,7 +13,7 @@ from presidio.ner.backend_settings import BackendSettings, resolve_backend
 from presidio.ner.triton_recognizer import (
     EXPECTED_ID2LABEL, TritonNERRecognizer, NERConfigurationError, NERUnavailableError)
 from presidio.ner.triton_model import TritonModel, label_digest
-from presidio.model_contract import INPUT_NAMES, MODEL_ID, MODEL_REVISION, MODEL_VARIANT
+from presidio.model_contract import INPUT_NAMES, MODEL_ID, MODEL_REVISION, MODEL_VARIANT, SEQUENCE_LENGTH
 
 
 def fixture_model(handler_change=None, remote_change=None):
@@ -27,9 +27,9 @@ def fixture_model(handler_change=None, remote_change=None):
               'model_profile': 'tiny2', 'onnx_sha256': 'c' * 64}
     remote = {'backend': 'onnxruntime', 'max_batch_size': 32,
               'parameters': {key: {'string_value': value} for key, value in params.items()},
-              'input': [{'name': name, 'data_type': 'TYPE_INT64', 'dims': [386]} for name in
+              'input': [{'name': name, 'data_type': 'TYPE_INT64', 'dims': [SEQUENCE_LENGTH]} for name in
                         ['input_ids', 'attention_mask', 'token_type_ids']],
-              'output': [{'name': 'logits', 'data_type': 'TYPE_FP32', 'dims': [386, 17]}],
+              'output': [{'name': 'logits', 'data_type': 'TYPE_FP32', 'dims': [SEQUENCE_LENGTH, 17]}],
               'instance_group': [{'kind': 'KIND_CPU'}]}
     if remote_change:
         remote_change(remote)
@@ -62,7 +62,7 @@ def fixture_model(handler_change=None, remote_change=None):
     trusted = dict(schema_version=2, model_profile='tiny2', precision='fp32',
         source_model_id=MODEL_ID, source_revision=MODEL_REVISION, source_variant=MODEL_VARIANT,
         source_model_sha256='a'*64, tokenizer_sha256='b'*64, onnx_sha256='c'*64,
-        label_contract_sha256=label_digest(EXPECTED_ID2LABEL), sequence_length=386,
+        label_contract_sha256=label_digest(EXPECTED_ID2LABEL), sequence_length=SEQUENCE_LENGTH,
         max_batch_size=32, input_names=list(INPUT_NAMES), opset=17,
         source_files=[dict(path=f.path, size=f.size, sha256=f.sha256) for f in manifest.files],
         versions={name:'test' for name in ('python','torch','transformers','onnx','onnxruntime','tokenizers')})
@@ -89,13 +89,13 @@ def test_reject_invalid_backend_settings(changes):
 
 def test_binary_transport_preserves_shapes_and_logits():
     model, state = fixture_model()
-    inputs = {name: np.zeros((2, 386), dtype=np.int64) for name in
+    inputs = {name: np.zeros((2, SEQUENCE_LENGTH), dtype=np.int64) for name in
               ['input_ids', 'attention_mask', 'token_type_ids']}
     result = model(**inputs).logits
-    assert tuple(result.shape) == (2, 386, 17)
+    assert tuple(result.shape) == (2, SEQUENCE_LENGTH, 17)
     assert result.dtype == np.float32
     assert np.all(result[..., 0] == 5)
-    assert state['last_inputs']['inputs'][0]['parameters']['binary_data_size'] == 2 * 386 * 8
+    assert state['last_inputs']['inputs'][0]['parameters']['binary_data_size'] == 2 * SEQUENCE_LENGTH * 8
 
 
 @pytest.mark.parametrize('alteration', ['precision', 'weights', 'labels', 'gpu', 'graph'])
@@ -124,7 +124,7 @@ def test_bad_response_fails_closed(alteration):
         if alteration == 'short':
             data = data[:-4]
         elif alteration == 'nan':
-            data = np.full((1, 386, 17), np.nan, dtype='<f4').tobytes()
+            data = np.full((1, SEQUENCE_LENGTH, 17), np.nan, dtype='<f4').tobytes()
         elif alteration in {'name', 'version'}:
             out['model_name' if alteration == 'name' else 'model_version'] = 'wrong'
         elif alteration == 'shape':
@@ -133,7 +133,7 @@ def test_bad_response_fails_closed(alteration):
             out['outputs'][0]['datatype'] = 'FP16'
         return out, data
     model, _ = fixture_model(change)
-    inputs = {name: np.zeros((1, 386), dtype=np.int64) for name in
+    inputs = {name: np.zeros((1, SEQUENCE_LENGTH), dtype=np.int64) for name in
               ['input_ids', 'attention_mask', 'token_type_ids']}
     with pytest.raises(NERUnavailableError) as error:
         model(**inputs)
@@ -158,7 +158,7 @@ def test_loader_uses_only_verified_tokenizer_and_triton(monkeypatch, tmp_path):
     recognizer = TritonNERRecognizer(model_directory=tmp_path)
     recognizer.load_model()
     assert recognizer.is_ready()
-    assert state["last_inputs"]["inputs"][0]["shape"] == [1, 386]
+    assert state["last_inputs"]["inputs"][0]["shape"] == [1, SEQUENCE_LENGTH]
     state["ready"] = False
     recognizer._next_probe_at = 0
     with pytest.raises(NERUnavailableError):

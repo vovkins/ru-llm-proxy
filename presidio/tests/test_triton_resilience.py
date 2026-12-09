@@ -10,6 +10,7 @@ import httpx
 import numpy as np
 import pytest
 
+from presidio.model_contract import SEQUENCE_LENGTH
 from presidio.ner.triton_recognizer import (
     NERConfigurationError, NERInferenceCancelled, NERProcessingError,
     NERUnavailableError, TritonNERRecognizer,
@@ -20,7 +21,7 @@ from presidio.tests.test_triton_backend import fixture_model
 
 
 def inputs():
-    return {name: np.zeros((1, 386), dtype=np.int64)
+    return {name: np.zeros((1, SEQUENCE_LENGTH), dtype=np.int64)
             for name in ("input_ids", "attention_mask", "token_type_ids")}
 
 
@@ -176,7 +177,7 @@ def test_cancellation_during_transport_closes_response_not_shared_client():
     assert not model.client.is_closed
     assert model.transport_snapshot() == {"local_inflight": 0, "inference_completion_unconfirmed_total": 1}
     state["response"] = None
-    assert model(**inputs()).logits.shape == (1, 386, 17)
+    assert model(**inputs()).logits.shape == (1, SEQUENCE_LENGTH, 17)
 
 
 def test_budget_does_not_restart_at_each_batch():
@@ -197,7 +198,7 @@ def test_cancellation_only_scope_has_no_infinite_network_parameter():
     model, state = fixture_model()
     with work_scope(cancellation=threading.Event()):
         assert remaining_seconds() is None
-        assert model(**inputs()).logits.shape == (1, 386, 17)
+        assert model(**inputs()).logits.shape == (1, SEQUENCE_LENGTH, 17)
     assert "parameters" not in state["last_inputs"]
 
 
@@ -370,7 +371,7 @@ def test_ambiguous_output_metadata_is_critical(change):
     if change == "duplicate":
         metadata = b'{"model_name":"tiny2","model_name":"tiny2"}'
         state["response"] = lambda _r: httpx.Response(200,
-            content=metadata + b"\0" * (386 * 17 * 4),
+            content=metadata + b"\0" * (SEQUENCE_LENGTH * 17 * 4),
             headers={"Inference-Header-Content-Length": str(len(metadata))})
     with pytest.raises(NERUnavailableError) as error:
         model(**inputs())

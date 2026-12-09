@@ -19,6 +19,7 @@ from presidio.model_artifact import (
 
 
 EXPECTED_MODEL_FILES = {
+    "added_tokens.json",
     "config.json",
     "model.safetensors",
     "special_tokens_map.json",
@@ -72,12 +73,12 @@ def test_project_manifest_pins_only_runtime_model_files():
     manifest = load_manifest(manifest_path)
 
     assert manifest.model_id == "Katerina-Bir/rubert-tiny2-secret-detection"
-    assert manifest.revision == "4137142e79d52b0b69370e0e3dceb2d6ad82591d"
+    assert manifest.revision == "1111111111111111111111111111111111111111"
     assert manifest.architecture == "BertForTokenClassification"
     assert {model_file.path for model_file in manifest.files} == EXPECTED_MODEL_FILES
     weights = next(item for item in manifest.files if item.path == "model.safetensors")
-    assert weights.size == 116412100
-    assert weights.sha256 == "dcbacfba6daeb68cf87bfcf229fbb29f9639b8cc81383e631262247d07bd1d7d"
+    assert weights.size == 116420836
+    assert weights.sha256 == "c11c91bada23220802e07b1c5ecaf9945b804f05246fa9f841000bc7b7b4fe95"
 
 
 @pytest.mark.parametrize(
