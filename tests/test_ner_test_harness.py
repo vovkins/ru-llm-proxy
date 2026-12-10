@@ -1637,14 +1637,20 @@ def test_dynamic_padding_x86_benchmark_helpers_and_manual_workflow():
     assert summary["status_503_classes"] == {"required_ner_unavailable:triton_overloaded": 1}
     assert summary["peak_memory_mib"]["total"] == 950.0
 
-    # Expected value coverage check
+    # Expected value coverage check (must include PERSON, ORGANIZATION, and contract/login)
     prompt = bench.build_profile_texts("short", 1)[0]
     vals = bench.expected_values_for_text(prompt)
-    assert len(vals) == 2
+    assert len(vals) == 3
+    assert any(org in vals for org in bench.BENCH_ORGS)
     assert bench.spans_cover_values(prompt, [], vals) is False
-    full_spans = [("PERSON", prompt.index(vals[0]), prompt.index(vals[0]) + len(vals[0])),
-                  ("CONTRACT_NUMBER", prompt.index(vals[1]), prompt.index(vals[1]) + len(vals[1]))]
+    full_spans = [
+        ("PERSON", prompt.index(vals[0]), prompt.index(vals[0]) + len(vals[0])),
+        ("ORGANIZATION", prompt.index(vals[1]), prompt.index(vals[1]) + len(vals[1])),
+        ("CONTRACT_NUMBER", prompt.index(vals[2]), prompt.index(vals[2]) + len(vals[2])),
+    ]
     assert bench.spans_cover_values(prompt, full_spans, vals) is True
+    # Dropping organization span alone must mark response incomplete
+    assert bench.spans_cover_values(prompt, [full_spans[0], full_spans[2]], vals) is False
 
     # Series aggregation + parity check + Markdown rendering
     def _vrun(name, rps, p95, parity):
