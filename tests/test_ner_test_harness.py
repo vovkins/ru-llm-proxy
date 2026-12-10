@@ -1544,6 +1544,104 @@ def test_dynamic_padding_json_arguments_use_input_kind_and_tool_call_block(monke
         dpc._check_block_json_tool_args("http://block", "http://cap")
 
 
+def test_dynamic_padding_x86_benchmark_helpers_and_manual_workflow():
+    import importlib
+    sys.path.insert(0, str(ROOT / "tests/load"))
+    bench = importlib.import_module("dynamic_padding_ab_bench")
+
+    # Triton Prometheus batch counters parsing
+    metrics = (
+        '# HELP nv_inference_count\n'
+        'nv_inference_count{model="tiny2",version="1"} 420\n'
+        'nv_inference_exec_count{model="tiny2",version="1"} 200\n'
+        'nv_inference_count{model="other",version="1"} 999\n'
+    )
+    before = bench.parse_triton_batch_counters(metrics)
+    assert before == (420.0, 200.0)
+    assert bench.compute_avg_triton_batch((100.0, 50.0), (420.0, 200.0)) == 2.133
+    assert bench.compute_avg_triton_batch((100.0, 50.0), (100.0, 50.0)) is None
+
+    # Docker memory unit parsing
+    assert bench._parse_docker_mem_to_mib("512MiB / 16GiB") == 512.0
+    assert bench._parse_docker_mem_to_mib("1.5GiB / 16GiB") == 1536.0
+
+    # Profile summary with 503 classes and <60s share
+    samples = [
+        {"status": 200, "seconds": 0.05},
+        {"status": 200, "seconds": 0.10},
+        {"status": 200, "seconds": 65.0},
+        {"status": 503, "seconds": 0.2, "failure_class": "analyzer_overloaded"},
+    ]
+    summary = bench.summarize_profile_samples(
+        samples,
+        elapsed_seconds=2.0,
+        triton_avg_batch=1.8,
+        peak_mem_analyzer_mib=300.0,
+        peak_mem_triton_mib=600.0,
+    )
+    assert summary["ok_200"] == 3
+    assert summary["ok_under_60s"] == 2
+    assert summary["ok_under_60s_pct"] == 50.0
+    assert summary["status_503_classes"] == {"analyzer_overloaded": 1}
+    assert summary["peak_memory_mib"]["total"] == 900.0
+
+    # Series aggregation + parity check + Markdown rendering
+    def _vrun(name, rps, p95, parity):
+        return {
+            "variant": name,
+            "model_identity": {"revision": "rev1", "onnx_sha256": "a" * 64},
+            "analysis_signature": "b" * 64,
+            "profiles": {
+                "short_c1": {
+                    "rps": rps,
+                    "latency_ms": {"p50": 10.0, "p95": p95, "p99": p95 + 5.0, "max": p95 + 10.0},
+                    "ok_under_60s_pct": 100.0,
+                    "status_503_classes": {},
+                    "triton_avg_batch": 1.5,
+                    "peak_memory_mib": {"analyzer": 300.0, "triton": 600.0, "total": 900.0},
+                }
+            },
+            "parity_findings": parity,
+        }
+
+    s1 = {
+        "main_fixed": _vrun("main_fixed", 30.0, 40.0, [[("PERSON", 0, 5)]]),
+        "pr_dynamic": _vrun("pr_dynamic", 120.0, 12.0, [[("PERSON", 0, 5)]]),
+        "pr_fixed_fallback": _vrun("pr_fixed_fallback", 29.0, 41.0, [[("PERSON", 0, 5)]]),
+    }
+    s2 = {
+        "main_fixed": _vrun("main_fixed", 32.0, 38.0, [[("PERSON", 0, 5)]]),
+        "pr_dynamic": _vrun("pr_dynamic", 124.0, 10.0, [[("PERSON", 0, 5)]]),
+        "pr_fixed_fallback": _vrun("pr_fixed_fallback", 31.0, 39.0, [[("PERSON", 0, 5)]]),
+    }
+    agg = bench.aggregate_series([s1, s2], ["short_c1"])
+    assert agg["parity_ok"] is True
+    assert agg["variants"]["pr_dynamic"]["profiles"]["short_c1"]["rps_mean"] == 122.0
+    md = bench.render_markdown_summary(
+        {
+            "environment": {
+                "machine": "x86_64",
+                "processor": "x86_64",
+                "cpu_count": 4,
+                "series": 2,
+                "triton_instances": 2,
+                "analyzer_workers": 1,
+                "concurrency_limit": 2,
+                "queue_limit": 32,
+            },
+            "profile_names": ["short_c1"],
+            "aggregated": agg,
+        }
+    )
+    assert "main_fixed" in md and "pr_dynamic" in md and "pr_fixed_fallback" in md
+
+    # Workflow manual gate check (must never trigger on pull_request/push)
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ner-model-integration.yml").read_text())
+    x86_job = workflow["jobs"]["x86-benchmark"]
+    assert "workflow_dispatch" in x86_job["if"] and "run_x86_benchmark" in x86_job["if"]
+    assert "x86-benchmark" not in workflow["jobs"]["real-model-integration"]["needs"]
+
+
 @pytest.mark.parametrize("status,expected", [
     ("success", 0), ("failure", 1), ("cancelled", 1), ("skipped", 1), ("", 1),
 ])

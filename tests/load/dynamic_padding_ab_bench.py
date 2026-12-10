@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""Paired 3-mode CPU benchmark: main fixed vs PR dynamic vs PR fixed fallback.
+
+Runs all three variants sequentially on the SAME host with identical model weights,
+container limits, warmup, and deterministic request schedules across short, mixed,
+and long profiles in interleaved series (A->B->C, C->B->A) to surface drift.
+
+Reports per profile and variant:
+- p50 / p95 / p99 latency (ms)
+- throughput (successful req/s)
+- share of correct 200 responses under 60 s
+- 503 failure class breakdown
+- average Triton batch size (delta nv_inference_count / delta nv_inference_exec_count)
+- peak container memory (Analyzer, Triton, total MiB)
+- cross-variant entity parity on deterministic probe texts
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import platform
+import random
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT), str(ROOT / "tests/load"), str(ROOT / "tests/e2e")]
+
+from load_support import percentile  # noqa: E402
+from ner_test_support import (  # noqa: E402
+    check_internal_network,
+    docker,
+    identities,
+    image_id,
+    interruption,
+    wait_ready,
+    write_report,
+)
+
+
+@dataclass(frozen=True)
+class VariantSpec:
+    name: str
+    analyzer_tag: str
+    triton_tag: str
+    dynamic_padding: bool
+
+
+@dataclass(frozen=True)
+class ProfileSpec:
+    name: str
+    concurrency: int
+    requests: int
+    kind: str  # "short" | "mixed" | "long"
+
+
+DEFAULT_PROFILES: tuple[ProfileSpec, ...] = (
+    ProfileSpec(name="short_c1", concurrency=1, requests=48, kind="short"),
+    ProfileSpec(name="short_c8", concurrency=8, requests=96, kind="short"),
+    ProfileSpec(name="mixed_c8", concurrency=8, requests=96, kind="mixed"),
+    ProfileSpec(name="long_c8", concurrency=8, requests=32, kind="long"),
+)
+
+TRITON_METRIC_RE = re.compile(
+    r'^(nv_inference_(?:count|exec_count))\{[^}]*model="tiny2"[^}]*\}\s+([0-9eE.+_-]+)$'
+)
+
+
+def build_profile_texts(kind: str, count: int, *, seed: int = 20261210) -> list[str]:
+    """Build deterministic realistic Russian inputs per profile (no secrets)."""
+    rng = random.Random(seed)
+    names = (
+        "Олег Волков",
+        "Анна Соколова",
+        "Дмитрий Орлов",
+        "Ольга Смирнова",
+        "Сергей Морозов",
+        "Мария Кузнецова",
+    )
+    orgs = ("ООО Север", "ООО Вектор", "ПАО Горизонт", "АО Контур")
+
+    def _short(idx: int) -> str:
+        person = names[idx % len(names)]
+        org = orgs[idx % len(orgs)]
+        return f"Запрос #{idx}: клиент {person}, {org}, договор OV-{2026 + (idx % 5)}/{10 + (idx % 89)}."
+
+    def _medium(idx: int, repeats: int) -> str:
+        person = names[idx % len(names)]
+        org = orgs[idx % len(orgs)]
+        filler = (
+            f"Служебное описание этапа обработки заявки {idx} без чувствительных параметров. "
+            * repeats
+        )
+        return f"{filler}Ответственный: {person}, {org}, логин=user.{idx}."
+
+    def _long(idx: int) -> str:
+        person = names[idx % len(names)]
+        org = orgs[idx % len(orgs)]
+        body = (
+            f"Запись журнала проверки сетевой конфигурации #{idx % 17} без персональных данных. "
+            * 82
+        )
+        return f"Инициатор: {person}. {body}Согласующий: {org}, договор AB-{1000 + idx}."
+
+    if kind == "short":
+        return [_short(i) for i in range(count)]
+    if kind == "long":
+        return [_long(i) for i in range(count)]
+    if kind == "mixed":
+        # 50% short (~20 tok, bkt 32), 35% medium (bkts 64/128/256), 15% long (3 windows)
+        buckets = []
+        for i in range(count):
+            r = i % 20
+            if r < 10:
+                buckets.append(_short(i))
+            elif r < 13:
+                buckets.append(_medium(i, 2))
+            elif r < 15:
+                buckets.append(_medium(i, 7))
+            elif r < 17:
+                buckets.append(_medium(i, 14))
+            else:
+                buckets.append(_long(i))
+        rng.shuffle(buckets)
+        return buckets
+    raise ValueError(f"Unknown profile kind: {kind}")
+
+
+def parse_triton_batch_counters(metrics_text: str) -> tuple[float, float]:
+    """Parse (nv_inference_count, nv_inference_exec_count) for tiny2 from Prometheus text."""
+    infer_count = 0.0
+    exec_count = 0.0
+    for raw_line in metrics_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = TRITON_METRIC_RE.match(line)
+        if not match:
+            continue
+        name, val_str = match.group(1), match.group(2)
+        value = float(val_str)
+        if name == "nv_inference_count":
+            infer_count += value
+        elif name == "nv_inference_exec_count":
+            exec_count += value
+    return infer_count, exec_count
+
+
+def compute_avg_triton_batch(
+    before: tuple[float, float], after: tuple[float, float]
+) -> float | None:
+    d_infer = after[0] - before[0]
+    d_exec = after[1] - before[1]
+    if d_exec <= 0:
+        return None
+    return round(d_infer / d_exec, 3)
+
+
+def _parse_docker_mem_to_mib(mem_usage_field: str) -> float | None:
+    part = mem_usage_field.split("/", 1)[0].strip()
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?i?B)", part)
+    if not match:
+        return None
+    value = float(match.group(1))
+    unit = match.group(2)
+    scale = {
+        "B": 1.0 / (1024 * 1024),
+        "KB": 1000.0 / (1024 * 1024),
+        "KiB": 1.0 / 1024.0,
+        "MB": 1_000_000.0 / (1024 * 1024),
+        "MiB": 1.0,
+        "GB": 1_000_000_000.0 / (1024 * 1024),
+        "GiB": 1024.0,
+        "TB": 1e12 / (1024 * 1024),
+        "TiB": 1024.0 * 1024.0,
+    }.get(unit)
+    return round(value * scale, 2) if scale is not None else None
+
+
+def _read_cgroup_peak_mib(container_name: str) -> float | None:
+    for path in ("/sys/fs/cgroup/memory.peak", "/sys/fs/cgroup/memory/memory.max_usage_in_bytes"):
+        proc = subprocess.run(
+            ["docker", "exec", container_name, "cat", path],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            raw = proc.stdout.strip()
+            if raw.isdigit():
+                return round(int(raw) / (1024 * 1024), 2)
+    return None
+
+
+def _read_triton_metrics(triton_container: str) -> tuple[float, float]:
+    code = (
+        "import urllib.request; "
+        "print(urllib.request.urlopen('http://127.0.0.1:8002/metrics', timeout=5).read().decode())"
+    )
+    proc = subprocess.run(
+        ["docker", "exec", triton_container, "python3", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    return parse_triton_batch_counters(proc.stdout)
+
+
+def _sample_docker_mem_mib(containers: tuple[str, ...]) -> dict[str, float]:
+    proc = subprocess.run(
+        ["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}", *containers],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        return {}
+    out: dict[str, float] = {}
+    for line in proc.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        name, usage = line.split("\t", 1)
+        mib = _parse_docker_mem_to_mib(usage)
+        if mib is not None:
+            out[name.strip()] = mib
+    return out
+
+
+def _post_analyze(url: str, text: str, *, timeout: float = 90.0) -> dict:
+    payload = json.dumps(
+        {"text": text, "language": "ru", "score_threshold": 0.35},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{url}/api/v1/analyze",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    started = time.perf_counter()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            elapsed = time.perf_counter() - started
+            spans = sorted(
+                (str(e["entity_type"]), int(e["start"]), int(e["end"]))
+                for e in body.get("entities", [])
+            )
+            return {"status": resp.status, "seconds": elapsed, "spans": spans}
+    except urllib.error.HTTPError as err:
+        elapsed = time.perf_counter() - started
+        failure_class = "http_error"
+        try:
+            raw = json.loads(err.read().decode("utf-8", errors="replace"))
+            detail = raw.get("detail", raw)
+            if isinstance(detail, dict):
+                failure_class = str(
+                    detail.get("code")
+                    or detail.get("failure_class")
+                    or detail.get("error_type")
+                    or f"http_{err.code}"
+                )
+        except Exception:
+            failure_class = f"http_{err.code}"
+        return {"status": err.code, "seconds": elapsed, "failure_class": failure_class}
+    except Exception as exc:
+        elapsed = time.perf_counter() - started
+        return {"status": "client_error", "seconds": elapsed, "failure_class": type(exc).__name__}
+
+
+def summarize_profile_samples(
+    samples: list[dict],
+    elapsed_seconds: float,
+    *,
+    triton_avg_batch: float | None,
+    peak_mem_analyzer_mib: float | None,
+    peak_mem_triton_mib: float | None,
+) -> dict:
+    total = len(samples)
+    ok_rows = [r for r in samples if r["status"] == 200]
+    ok_under_60 = [r for r in ok_rows if r["seconds"] <= 60.0]
+    lat_ms = [r["seconds"] * 1000.0 for r in ok_rows]
+    statuses = dict(Counter(str(r["status"]) for r in samples))
+    classes_503 = dict(
+        Counter(
+            str(r.get("failure_class", "unknown_503"))
+            for r in samples
+            if r["status"] == 503
+        )
+    )
+    total_peak = (
+        round(peak_mem_analyzer_mib + peak_mem_triton_mib, 2)
+        if peak_mem_analyzer_mib is not None and peak_mem_triton_mib is not None
+        else None
+    )
+    return {
+        "requests": total,
+        "ok_200": len(ok_rows),
+        "ok_under_60s": len(ok_under_60),
+        "ok_under_60s_pct": round((len(ok_under_60) / total * 100.0), 2) if total else 0.0,
+        "elapsed_seconds": round(elapsed_seconds, 3),
+        "rps": round(len(ok_rows) / elapsed_seconds, 3) if elapsed_seconds > 0 else 0.0,
+        "latency_ms": {
+            "p50": round(percentile(lat_ms, 0.50), 2) if lat_ms else None,
+            "p95": round(percentile(lat_ms, 0.95), 2) if lat_ms else None,
+            "p99": round(percentile(lat_ms, 0.99), 2) if lat_ms else None,
+            "max": round(max(lat_ms), 2) if lat_ms else None,
+        },
+        "http_statuses": statuses,
+        "status_503_classes": classes_503,
+        "triton_avg_batch": triton_avg_batch,
+        "peak_memory_mib": {
+            "analyzer": peak_mem_analyzer_mib,
+            "triton": peak_mem_triton_mib,
+            "total": total_peak,
+        },
+    }
+
+
+def _run_variant_series(
+    spec: VariantSpec,
+    profiles: tuple[ProfileSpec, ...],
+    *,
+    nginx_image: str,
+    analyzer_port: int,
+    triton_instances: int,
+    analyzer_workers: int,
+    concurrency_limit: int,
+    queue_limit: int,
+    triton_cpus: str | None,
+    analyzer_cpus: str | None,
+    parity_texts: list[str],
+) -> dict:
+    analyzer_id = image_id(spec.analyzer_tag)
+    triton_id = image_id(spec.triton_tag)
+    identity = identities({"presidio-analyzer": analyzer_id, "ner-triton": triton_id})
+
+    prefix = f"ru-ner-bench-{spec.name}-{uuid.uuid4().hex[:8]}"
+    internal_net = prefix + "-net"
+    nginx = prefix + "-nginx"
+    triton = prefix + "-triton"
+    analyzer = prefix + "-analyzer"
+    base_url = f"http://127.0.0.1:{analyzer_port}"
+
+    try:
+        docker("network", "create", "--internal", internal_net, stdout=subprocess.DEVNULL)
+        check_internal_network(internal_net)
+        docker(
+            "run", "-d", "--name", nginx, "--network", internal_net, "--network-alias", "nginx",
+            "-v", f"{ROOT / 'nginx/conf.d/triton.conf'}:/etc/nginx/conf.d/triton.conf:ro",
+            nginx_image, stdout=subprocess.DEVNULL,
+        )
+        triton_args = [
+            "run", "-d", "--name", triton, "--network", internal_net, "--network-alias", "ner-triton",
+            "-e", f"TRITON_MODEL_INSTANCES={triton_instances}",
+        ]
+        if triton_cpus:
+            triton_args.extend(["--cpus", triton_cpus])
+        triton_args.append(triton_id)
+        docker(*triton_args, stdout=subprocess.DEVNULL)
+
+        def triton_ready() -> bool:
+            r1 = subprocess.run(
+                ["docker", "exec", triton, "python3", "/opt/ru-ner/verify_triton_service.py"],
+                capture_output=True,
+                timeout=10,
+            )
+            r2 = subprocess.run(
+                [
+                    "docker", "exec", nginx, "wget", "-qO-", "-T", "5",
+                    "http://127.0.0.1:8000/v2/models/tiny2/versions/1/ready",
+                ],
+                capture_output=True,
+                timeout=10,
+            )
+            return r1.returncode == 0 and r2.returncode == 0
+
+        wait_ready(triton_ready, 180)
+
+        analyzer_args = [
+            "run", "-d", "--name", analyzer,
+            "--network", "bridge",
+            "-e", f"PRESIDIO_ANALYZER_WORKERS={analyzer_workers}",
+            "-e", f"PRESIDIO_ANALYZER_CONCURRENCY_LIMIT={concurrency_limit}",
+            "-e", f"PRESIDIO_ANALYZER_QUEUE_LIMIT={queue_limit}",
+            "-e", "OMP_NUM_THREADS=1",
+            "-e", "MKL_NUM_THREADS=1",
+            "-p", f"127.0.0.1:{analyzer_port}:5001",
+        ]
+        if spec.name != "main_fixed":
+            analyzer_args.extend(
+                ["-e", f"PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING={'1' if spec.dynamic_padding else '0'}"]
+            )
+        if analyzer_cpus:
+            analyzer_args.extend(["--cpus", analyzer_cpus])
+        analyzer_args.append(analyzer_id)
+        docker(*analyzer_args, stdout=subprocess.DEVNULL)
+        # Connect Analyzer to the internal compute network; Triton and Nginx stay internal-only.
+        docker("network", "connect", internal_net, analyzer, stdout=subprocess.DEVNULL)
+
+        health_info: dict = {}
+
+        def analyzer_ready() -> bool:
+            nonlocal health_info
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(f"{base_url}/api/v1/health", timeout=5) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        if data.get("status") == "ok" and data.get("ner_state") == "ready":
+                            health_info = data
+                            return True
+            except Exception:
+                return False
+            return False
+
+        wait_ready(analyzer_ready, 180)
+
+        # Identical warmup across all variants (excluded from measured metrics).
+        warmup_texts = (
+            build_profile_texts("short", 4, seed=101)
+            + build_profile_texts("mixed", 4, seed=102)
+            + build_profile_texts("long", 2, seed=103)
+        )
+        for text in warmup_texts:
+            res = _post_analyze(base_url, text)
+            if res["status"] != 200:
+                raise RuntimeError(f"{spec.name} warmup failed: {res!r}")
+
+        # Deterministic parity snapshot on identical inputs.
+        parity_findings = []
+        for text in parity_texts:
+            res = _post_analyze(base_url, text)
+            if res["status"] != 200:
+                raise RuntimeError(f"{spec.name} parity check failed: {res!r}")
+            parity_findings.append(res["spans"])
+
+        profile_results: dict[str, dict] = {}
+        for prof in profiles:
+            texts = build_profile_texts(prof.kind, prof.requests, seed=20261210)
+            mem_peaks = {analyzer: 0.0, triton: 0.0}
+            stop_poll = threading.Event()
+
+            def _poller() -> None:
+                while not stop_poll.is_set():
+                    sample = _sample_docker_mem_mib((analyzer, triton))
+                    for cname, val in sample.items():
+                        if val > mem_peaks.get(cname, 0.0):
+                            mem_peaks[cname] = val
+                    stop_poll.wait(0.5)
+
+            before_triton = _read_triton_metrics(triton)
+            poller = threading.Thread(target=_poller, daemon=True)
+            poller.start()
+            started = time.perf_counter()
+            try:
+                with ThreadPoolExecutor(max_workers=prof.concurrency) as pool:
+                    rows = list(pool.map(lambda t: _post_analyze(base_url, t), texts))
+            finally:
+                elapsed = time.perf_counter() - started
+                stop_poll.set()
+                poller.join(timeout=5)
+            after_triton = _read_triton_metrics(triton)
+
+            cg_analyzer = _read_cgroup_peak_mib(analyzer)
+            cg_triton = _read_cgroup_peak_mib(triton)
+            peak_a = max(x for x in (cg_analyzer, mem_peaks[analyzer] or None) if x is not None) if (cg_analyzer or mem_peaks[analyzer]) else None
+            peak_t = max(x for x in (cg_triton, mem_peaks[triton] or None) if x is not None) if (cg_triton or mem_peaks[triton]) else None
+
+            summary = summarize_profile_samples(
+                rows,
+                elapsed,
+                triton_avg_batch=compute_avg_triton_batch(before_triton, after_triton),
+                peak_mem_analyzer_mib=peak_a,
+                peak_mem_triton_mib=peak_t,
+            )
+            profile_results[prof.name] = summary
+            print(
+                f"BENCH {spec.name:18s} {prof.name:9s} "
+                f"rps={summary['rps']:6.2f} p50={summary['latency_ms']['p50']}ms "
+                f"p95={summary['latency_ms']['p95']}ms p99={summary['latency_ms']['p99']}ms "
+                f"ok<60s={summary['ok_under_60s_pct']}% 503={summary['status_503_classes']} "
+                f"batch={summary['triton_avg_batch']} mem={summary['peak_memory_mib']['total']}MiB",
+                flush=True,
+            )
+
+        return {
+            "variant": spec.name,
+            "dynamic_padding": spec.dynamic_padding,
+            "model_identity": identity,
+            "analysis_signature": health_info.get("analysis_signature"),
+            "health_dynamic_padding": health_info.get("ner_dynamic_padding"),
+            "profiles": profile_results,
+            "parity_findings": parity_findings,
+        }
+    finally:
+        subprocess.run(["docker", "rm", "-f", analyzer, triton, nginx], capture_output=True, timeout=30)
+        subprocess.run(["docker", "network", "rm", internal_net], capture_output=True, timeout=30)
+
+
+def aggregate_series(series_runs: list[dict[str, dict]], profile_names: list[str]) -> dict:
+    """Average metrics across interleaved series and verify parity across variants."""
+    variants = list(series_runs[0].keys())
+    aggregated: dict[str, dict] = {}
+    for vname in variants:
+        by_profile: dict[str, dict] = {}
+        for pname in profile_names:
+            entries = [run[vname]["profiles"][pname] for run in series_runs]
+
+            def _mean(vals: list[float | None]) -> float | None:
+                clean = [v for v in vals if v is not None]
+                return round(sum(clean) / len(clean), 2) if clean else None
+
+            status_503_total: Counter[str] = Counter()
+            for e in entries:
+                status_503_total.update(e["status_503_classes"])
+            by_profile[pname] = {
+                "series_count": len(entries),
+                "rps_mean": _mean([e["rps"] for e in entries]),
+                "rps_by_series": [e["rps"] for e in entries],
+                "p50_ms_mean": _mean([e["latency_ms"]["p50"] for e in entries]),
+                "p95_ms_mean": _mean([e["latency_ms"]["p95"] for e in entries]),
+                "p95_ms_by_series": [e["latency_ms"]["p95"] for e in entries],
+                "p99_ms_mean": _mean([e["latency_ms"]["p99"] for e in entries]),
+                "ok_under_60s_pct_mean": _mean([e["ok_under_60s_pct"] for e in entries]),
+                "status_503_classes_total": dict(status_503_total),
+                "triton_avg_batch_mean": _mean([e["triton_avg_batch"] for e in entries]),
+                "peak_memory_mib_max": {
+                    "analyzer": max(
+                        (e["peak_memory_mib"]["analyzer"] for e in entries if e["peak_memory_mib"]["analyzer"] is not None),
+                        default=None,
+                    ),
+                    "triton": max(
+                        (e["peak_memory_mib"]["triton"] for e in entries if e["peak_memory_mib"]["triton"] is not None),
+                        default=None,
+                    ),
+                    "total": max(
+                        (e["peak_memory_mib"]["total"] for e in entries if e["peak_memory_mib"]["total"] is not None),
+                        default=None,
+                    ),
+                },
+            }
+        aggregated[vname] = {
+            "model_identity": series_runs[0][vname]["model_identity"],
+            "analysis_signature": series_runs[0][vname]["analysis_signature"],
+            "profiles": by_profile,
+        }
+
+    ref_findings = series_runs[0][variants[0]]["parity_findings"]
+    parity_ok = all(
+        run[vname]["parity_findings"] == ref_findings
+        for run in series_runs
+        for vname in variants
+    )
+    return {"variants": aggregated, "parity_ok": parity_ok}
+
+
+def render_markdown_summary(report: dict) -> str:
+    env = report["environment"]
+    agg = report["aggregated"]["variants"]
+    lines = [
+        "## Парные замеры x86: main fixed vs PR dynamic vs PR fixed fallback",
+        "",
+        f"- **Платформа:** `{env['machine']}` / `{env['processor']}` · CPU: `{env['cpu_count']}` · Серий: `{env['series']}` (`ABC` / `CBA`)",
+        f"- **Лимиты:** `TRITON_MODEL_INSTANCES={env['triton_instances']}`, `PRESIDIO_ANALYZER_WORKERS={env['analyzer_workers']}`, `CONCURRENCY_LIMIT={env['concurrency_limit']}`, `QUEUE_LIMIT={env['queue_limit']}`",
+        f"- **Паритет находок across variants:** `{'OK (0 расхождений)' if report['aggregated']['parity_ok'] else 'MISMATCH'}`",
+        "",
+        "| Профиль | Вариант | req/s (ср.) | p50, мс | p95, мс (по сериям) | p99, мс | OK <60с | 503 классы | Ср. батч Triton | Пик RAM (A+T), МиБ |",
+        "|---|---|---:|---:|---:|---:|---:|---|---:|---:|",
+    ]
+    for prof_name in report["profile_names"]:
+        for vname in ("main_fixed", "pr_dynamic", "pr_fixed_fallback"):
+            if vname not in agg:
+                continue
+            p = agg[vname]["profiles"][prof_name]
+            p95_series = "/".join(str(x) for x in p["p95_ms_by_series"])
+            s503 = ", ".join(f"{k}:{v}" for k, v in sorted(p["status_503_classes_total"].items())) or "0"
+            mem = p["peak_memory_mib_max"]
+            mem_str = f"{mem['total']} ({mem['analyzer']}+{mem['triton']})" if mem["total"] is not None else "—"
+            lines.append(
+                f"| `{prof_name}` | `{vname}` | {p['rps_mean']} | {p['p50_ms_mean']} | "
+                f"{p['p95_ms_mean']} ({p95_series}) | {p['p99_ms_mean']} | "
+                f"{p['ok_under_60s_pct_mean']}% | {s503} | {p['triton_avg_batch_mean']} | {mem_str} |"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--main-analyzer-image", default="ru-llm-proxy-bench:main-analyzer")
+    parser.add_argument("--main-triton-image", default="ru-llm-proxy-bench:main-triton")
+    parser.add_argument("--pr-analyzer-image", default="ru-llm-proxy-bench:pr-analyzer-dynamic")
+    parser.add_argument("--pr-triton-image", default="ru-llm-proxy-bench:pr-triton-dynamic")
+    parser.add_argument("--nginx-image", default="nginx:1.27-alpine")
+    parser.add_argument("--analyzer-port", type=int, default=15101)
+    parser.add_argument("--series", type=int, default=2)
+    parser.add_argument("--triton-instances", type=int, default=2)
+    parser.add_argument("--analyzer-workers", type=int, default=1)
+    parser.add_argument("--concurrency-limit", type=int, default=2)
+    parser.add_argument("--queue-limit", type=int, default=32)
+    parser.add_argument("--triton-cpus", default=None)
+    parser.add_argument("--analyzer-cpus", default=None)
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--markdown", type=Path, default=None)
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, interruption)
+
+    variants = [
+        VariantSpec("main_fixed", args.main_analyzer_image, args.main_triton_image, False),
+        VariantSpec("pr_dynamic", args.pr_analyzer_image, args.pr_triton_image, True),
+        VariantSpec("pr_fixed_fallback", args.pr_analyzer_image, args.pr_triton_image, False),
+    ]
+    parity_texts = build_profile_texts("mixed", 12, seed=20261210)
+    series_runs: list[dict[str, dict]] = []
+
+    for s_idx in range(args.series):
+        order = list(variants) if s_idx % 2 == 0 else list(reversed(variants))
+        print(f"=== SERIES {s_idx + 1}/{args.series}: {[v.name for v in order]} ===", flush=True)
+        run_map: dict[str, dict] = {}
+        for spec in order:
+            run_map[spec.name] = _run_variant_series(
+                spec,
+                DEFAULT_PROFILES,
+                nginx_image=args.nginx_image,
+                analyzer_port=args.analyzer_port,
+                triton_instances=args.triton_instances,
+                analyzer_workers=args.analyzer_workers,
+                concurrency_limit=args.concurrency_limit,
+                queue_limit=args.queue_limit,
+                triton_cpus=args.triton_cpus,
+                analyzer_cpus=args.analyzer_cpus,
+                parity_texts=parity_texts,
+            )
+        series_runs.append(run_map)
+
+    # Confirm all 3 variants used the exact same model weights revision.
+    revisions = {
+        series_runs[0][v.name]["model_identity"]["revision"] for v in variants
+    }
+    if len(revisions) != 1:
+        raise RuntimeError(f"Variants used different model revisions: {revisions}")
+
+    profile_names = [p.name for p in DEFAULT_PROFILES]
+    aggregated = aggregate_series(series_runs, profile_names)
+    if not aggregated["parity_ok"]:
+        raise RuntimeError("Cross-variant entity parity mismatch detected during benchmark")
+
+    report = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "environment": {
+            "machine": platform.machine(),
+            "processor": platform.processor() or platform.machine(),
+            "cpu_count": os.cpu_count(),
+            "series": args.series,
+            "triton_instances": args.triton_instances,
+            "analyzer_workers": args.analyzer_workers,
+            "concurrency_limit": args.concurrency_limit,
+            "queue_limit": args.queue_limit,
+            "triton_cpus": args.triton_cpus,
+            "analyzer_cpus": args.analyzer_cpus,
+        },
+        "profile_names": profile_names,
+        "aggregated": aggregated,
+        "series": [
+            {
+                vname: {k: val for k, val in vdata.items() if k != "parity_findings"}
+                for vname, vdata in run.items()
+            }
+            for run in series_runs
+        ],
+    }
+    write_report(args.report, report)
+    md = render_markdown_summary(report)
+    print("\n" + md, flush=True)
+    if args.markdown:
+        args.markdown.parent.mkdir(parents=True, exist_ok=True)
+        args.markdown.write_text(md + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
