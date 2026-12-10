@@ -216,17 +216,25 @@ def build_profile_texts(kind: str, count: int, *, seed: int = 20261210) -> list[
     if kind == "long":
         return [_long(i) for i in range(count)]
     if kind == "mixed":
-        # 50% short (~20 tok, bkt 32), 35% medium (bkts 64/128/256), 15% long (3 windows)
+        # Interleaved 20-item cycle: 50% short (bkt 32), 35% medium (bkts 64/128/256),
+        # 15% long (3 windows, bkt 386). The first 5 slots cover all 5 buckets so even
+        # small warmup/parity slices exercise every bucket including multi-window long texts.
+        cycle = (
+            "short", "med2", "med7", "med14", "long",
+            "short", "short", "med2", "short", "long",
+            "short", "med7", "short", "med14", "short",
+            "med2", "short", "short", "short", "long",
+        )
         buckets = []
         for i in range(count):
-            r = i % 20
-            if r < 10:
+            slot = cycle[i % len(cycle)]
+            if slot == "short":
                 buckets.append(_short(i))
-            elif r < 13:
+            elif slot == "med2":
                 buckets.append(_medium(i, 2))
-            elif r < 15:
+            elif slot == "med7":
                 buckets.append(_medium(i, 7))
-            elif r < 17:
+            elif slot == "med14":
                 buckets.append(_medium(i, 14))
             else:
                 buckets.append(_long(i))
@@ -545,8 +553,9 @@ def _run_profile_isolated(
             health_info=health_info,
         )
 
-        # Profile-matched warmup only (never warm up short profiles with long 386-token windows).
-        warmup_count = 2 if prof.kind == "long" else 4
+        # Profile-matched warmup only (never warm up short profiles with long 386-token windows;
+        # mixed warmup uses 5 requests to warm all 5 buckets: 32, 64, 128, 256, and 386).
+        warmup_count = 5 if prof.kind == "mixed" else (2 if prof.kind == "long" else 4)
         for text in build_profile_texts(prof.kind, warmup_count, seed=101):
             res = _post_analyze(base_url, text)
             if res["status"] != 200 or not res.get("correct"):
@@ -807,7 +816,7 @@ def main() -> None:
             -1,
         ),
     ]
-    parity_texts = build_profile_texts("mixed", 12, seed=20261210)
+    parity_texts = build_profile_texts("mixed", 15, seed=20261210)
     series_runs: list[dict[str, dict]] = []
 
     for s_idx in range(args.series):

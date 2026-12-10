@@ -1652,6 +1652,13 @@ def test_dynamic_padding_x86_benchmark_helpers_and_manual_workflow():
     # Dropping organization span alone must mark response incomplete
     assert bench.spans_cover_values(prompt, [full_spans[0], full_spans[2]], vals) is False
 
+    # Mixed warmup (5) and parity (15) slices must cover short, medium, and multi-window long inputs
+    for slice_n in (5, 15):
+        mixed_slice = bench.build_profile_texts("mixed", slice_n, seed=101)
+        lengths = sorted(len(t) for t in mixed_slice)
+        assert lengths[0] < 150 and lengths[-1] > 4000
+        assert any(200 < length < 2000 for length in lengths)
+
     # Series aggregation + parity check + Markdown rendering
     def _vrun(name, rps, p95, parity):
         return {
