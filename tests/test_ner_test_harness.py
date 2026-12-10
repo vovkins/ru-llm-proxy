@@ -1565,25 +1565,86 @@ def test_dynamic_padding_x86_benchmark_helpers_and_manual_workflow():
     assert bench._parse_docker_mem_to_mib("512MiB / 16GiB") == 512.0
     assert bench._parse_docker_mem_to_mib("1.5GiB / 16GiB") == 1536.0
 
-    # Profile summary with 503 classes and <60s share
+    # Specific 503 failure class extraction must not lose failure_class behind generic code
+    assert (
+        bench.parse_503_failure_class(
+            {"code": "required_ner_unavailable", "failure_class": "triton_overloaded"}, 503
+        )
+        == "required_ner_unavailable:triton_overloaded"
+    )
+    assert (
+        bench.parse_503_failure_class(
+            {"code": "required_ner_unavailable", "failure_class": "analysis_deadline_exceeded"}, 503
+        )
+        == "required_ner_unavailable:analysis_deadline_exceeded"
+    )
+    assert (
+        bench.parse_503_failure_class(
+            {"code": "analyzer_overloaded", "reason": "queue_full"}, 503
+        )
+        == "analyzer_overloaded:queue_full"
+    )
+    assert bench.parse_503_failure_class({"code": "analyzer_overloaded"}, 503) == "analyzer_overloaded"
+
+    # Pre-benchmark runtime verification must reject mismatched mode/geometry/SHA
+    dyn_spec = bench.VariantSpec("pr_dynamic", "a", "t", True, -1)
+    good_identity = {"onnx_sha256": "c" * 64, "revision": "rev1"}
+    good_health = {
+        "ner_onnx_sha256": "c" * 64,
+        "ner_dynamic_padding": True,
+        "analysis_signature": "d" * 64,
+    }
+    bench.verify_variant_runtime(
+        dyn_spec, identity=good_identity, triton_input_dims=[[-1]] * 3, health_info=good_health
+    )
+    with pytest.raises(RuntimeError, match="ner_dynamic_padding"):
+        bench.verify_variant_runtime(
+            dyn_spec,
+            identity=good_identity,
+            triton_input_dims=[[-1]] * 3,
+            health_info={**good_health, "ner_dynamic_padding": False},
+        )
+    with pytest.raises(RuntimeError, match="Triton input dims"):
+        bench.verify_variant_runtime(
+            dyn_spec,
+            identity=good_identity,
+            triton_input_dims=[[386]] * 3,
+            health_info=good_health,
+        )
+
+    # Simultaneous peak RAM must take max(a_t + t_t), NOT max(a) + max(t) across timestamps
+    mem = bench.compute_profile_peak_memory([(400.0, 500.0), (250.0, 700.0)])
+    assert mem == {"analyzer": 400.0, "triton": 700.0, "total": 950.0}
+
+    # Under-load response completeness: incomplete 200 must NOT count as correct_200 / ok_under_60s
     samples = [
-        {"status": 200, "seconds": 0.05},
-        {"status": 200, "seconds": 0.10},
-        {"status": 200, "seconds": 65.0},
-        {"status": 503, "seconds": 0.2, "failure_class": "analyzer_overloaded"},
+        {"status": 200, "seconds": 0.05, "correct": True},
+        {"status": 200, "seconds": 0.08, "correct": False},
+        {"status": 200, "seconds": 65.0, "correct": True},
+        {"status": 503, "seconds": 0.2, "failure_class": "required_ner_unavailable:triton_overloaded", "correct": False},
     ]
     summary = bench.summarize_profile_samples(
         samples,
         elapsed_seconds=2.0,
         triton_avg_batch=1.8,
-        peak_mem_analyzer_mib=300.0,
-        peak_mem_triton_mib=600.0,
+        peak_memory_mib=mem,
     )
     assert summary["ok_200"] == 3
-    assert summary["ok_under_60s"] == 2
-    assert summary["ok_under_60s_pct"] == 50.0
-    assert summary["status_503_classes"] == {"analyzer_overloaded": 1}
-    assert summary["peak_memory_mib"]["total"] == 900.0
+    assert summary["correct_200"] == 2
+    assert summary["invalid_200"] == 1
+    assert summary["ok_under_60s"] == 1
+    assert summary["ok_under_60s_pct"] == 25.0
+    assert summary["status_503_classes"] == {"required_ner_unavailable:triton_overloaded": 1}
+    assert summary["peak_memory_mib"]["total"] == 950.0
+
+    # Expected value coverage check
+    prompt = bench.build_profile_texts("short", 1)[0]
+    vals = bench.expected_values_for_text(prompt)
+    assert len(vals) == 2
+    assert bench.spans_cover_values(prompt, [], vals) is False
+    full_spans = [("PERSON", prompt.index(vals[0]), prompt.index(vals[0]) + len(vals[0])),
+                  ("CONTRACT_NUMBER", prompt.index(vals[1]), prompt.index(vals[1]) + len(vals[1]))]
+    assert bench.spans_cover_values(prompt, full_spans, vals) is True
 
     # Series aggregation + parity check + Markdown rendering
     def _vrun(name, rps, p95, parity):
