@@ -262,7 +262,7 @@ def test_address_patterns_are_safe_under_presidio_case_insensitive_matching(monk
 def test_docs_explain_inn_threshold_policy_and_address_limits():
     docs = {
         "docs/configuration.md": (ROOT / "docs/configuration.md").read_text(),
-        "docs/architecture.md": (ROOT / "docs" / "architecture.md").read_text(),
+        "docs/protection/recognition.md": (ROOT / "docs/protection/recognition.md").read_text(),
         "docs/examples.md": (ROOT / "docs" / "examples.md").read_text(),
     }
 
@@ -272,7 +272,7 @@ def test_docs_explain_inn_threshold_policy_and_address_limits():
         assert "checksum" in text or "контрольн" in text, path
         assert "без контекст" in text, path
 
-    for path in ("docs/architecture.md", "docs/examples.md"):
+    for path in ("docs/protection/recognition.md", "docs/examples.md"):
         text = docs[path]
         assert "RU_ADDRESS" in text, path
         assert "огранич" in text or "unsupported" in text, path
@@ -283,7 +283,7 @@ def test_counterparty_requisite_recognizers_are_wired_and_documented():
     requisites = (
         ROOT / "presidio" / "recognizers" / "ru_bank_requisites.py"
     ).read_text()
-    architecture = (ROOT / "docs" / "architecture.md").read_text()
+    recognition = (ROOT / "docs/protection/recognition.md").read_text()
     examples = (ROOT / "docs" / "examples.md").read_text()
     compliance = (ROOT / "docs" / "compliance.md").read_text()
 
@@ -306,16 +306,16 @@ def test_counterparty_requisite_recognizers_are_wired_and_documented():
         "RU_CORRESPONDENT_ACCOUNT",
     ):
         assert entity_type in requisites
-        assert entity_type in architecture
+        assert entity_type in recognition
         assert entity_type in examples
         assert entity_type in compliance
 
     assert "_account_checksum_valid" in requisites
     assert "_find_contextual_biks" in requisites
     assert "_required_context_re" in requisites
-    assert "score_threshold=0.35" in architecture
+    assert "score_threshold=0.35" in recognition
     assert '"score_threshold": 0.35' in examples
-    assert "онлайн-провер" in architecture
+    assert "онлайн-провер" in recognition
 
 
 def test_infrastructure_secret_recognizers_are_wired_and_documented():
@@ -327,7 +327,7 @@ def test_infrastructure_secret_recognizers_are_wired_and_documented():
         ROOT / "presidio" / "recognizers" / "credential_rules.py"
     ).read_text()
     recognizer_sources = infra_secrets + credential_rules
-    architecture = (ROOT / "docs" / "architecture.md").read_text()
+    recognition = (ROOT / "docs/protection/recognition.md").read_text()
     examples = (ROOT / "docs" / "examples.md").read_text()
     compliance = (ROOT / "docs" / "compliance.md").read_text()
 
@@ -363,7 +363,7 @@ def test_infrastructure_secret_recognizers_are_wired_and_documented():
         "PASSWORD",
     ):
         assert entity_type in recognizer_sources
-        assert entity_type in architecture
+        assert entity_type in recognition
         assert entity_type in examples
         assert entity_type in compliance
 
@@ -373,9 +373,9 @@ def test_infrastructure_secret_recognizers_are_wired_and_documented():
     assert "gitleaks.toml" not in credential_rules
     assert "entropy" not in credential_rules.lower()
     assert "APPROVED_REVIEW_RULE_IDS" in credential_rules
-    assert "score_threshold=0.35" in architecture
+    assert "score_threshold=0.35" in recognition
     assert '"score_threshold": 0.35' in examples
-    assert "не как классификатор всей полезной нагрузки" in architecture
+    assert "не как классификатор всей полезной нагрузки" in recognition
     assert "не является полноценным сканированием секретов в исходном коде" in compliance
 
 

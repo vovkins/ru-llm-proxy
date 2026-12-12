@@ -151,10 +151,15 @@ Admin API закрываются SSO, VPN, mTLS, частной сетью ил�
 
 ## Подтверждения наблюдаемости
 
-Реализованный в #29 `gateway_guardrail_audit` записывает одно решение до вызова
+`gateway_guardrail_audit` записывает одно решение до вызова
 модели: `request_id`, `model`, `status`, `latency_ms`, `guardrail_mode`,
 `call_type`, `policy_mode`, `policy_result`, `redaction_count`, `entity_counts`,
 а для блокировок — `block_reason`, `error_code` и ограниченные правила.
+
+При ошибке восстановления тот же `request_id` может фигурировать и в более
+позднем отказе. Наличие события аудита не доказывает, что в PostgreSQL
+появилась карточка. Сверяйте [режим журналирования](monitoring.md#структурированные-журналы)
+и [границы очистки и доступа](admin-access.md#доступ-к-monitor-и-logs).
 
 Событие `gateway_guardrail_request_shape` фиксирует форму и размер нагрузки до
 Analyzer. По серверному `request_id` оно сопоставляется с каждым безопасным
@@ -162,7 +167,7 @@ Analyzer. По серверному `request_id` оно сопоставляет
 `presidio_ner_inference`; отдельные текстовые поля различаются по
 `text_field_index`.
 
-Телеметрия Analyzer, реализованная в #31 и дополненная в #55, включает метрики:
+Телеметрия Analyzer включает метрики:
 
 - `ru_presidio_analyzer_requests_total`;
 - `ru_presidio_analyzer_latency_seconds_*`;
@@ -185,7 +190,7 @@ Analyzer. По серверному `request_id` оно сопоставляет
 - `ru_pii_guardrail_analysis_cache_requests_total`;
 - `ru_pii_guardrail_analysis_cache_latency_seconds_*`.
 
-Все события содержат только ограниченные эксплуатационные поля. Аудит и
+Перечисленные события содержат только ограниченные эксплуатационные поля. Аудит и
 телеметрия не включают исходный текст, значения сущностей, смещения, ключи или
 содержимое Redis. `request_id` используется только в журналах и не становится
 меткой Prometheus.

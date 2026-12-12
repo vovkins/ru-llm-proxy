@@ -14,9 +14,9 @@
 | Область | Что проверить |
 | --- | --- |
 | Сущности | [Типы и ограничения](../examples.md#поддерживаемые-сущности) · [Пороги](../configuration.md#калибровка-распознавателей) |
-| Имена и границы | [Правило NER](../ner-triton.md#отказы-и-ограничения), [закрытые присваивания](../inline-boundary-recovery.md), [нумерация строк](../numbered-source-masking.md) |
-| Организации | [Поля названий](../organization-field-detection.md), [форматы](../organization-field-formats.md), [критерий названия](../organization-identity-policy.md), [история достройки](../legal-organization-completion.md) |
-| Секреты | [Пароли из знаков](../password-punctuation.md), [политики Base64](../base64-logistic.md), [дополнительный обработчик env](../env-assignment-masking-local.md) |
+| Окна и слияние | [Границы и контрольное окно](recognition.md#границы-окон) · [Пересечение находок](recognition.md#объединение-результатов) |
+| Структурные правила | [Адрес](recognition.md#адрес) · [Документы и почта](recognition.md#документы-и-почта) · [Договор](recognition.md#номер-договора) · [Организации](recognition.md#название-организации) |
+| Секреты и код | [Телефоны и пути](recognition.md#телефоны-и-пути) · [Пароли и команды](recognition.md#пароли-и-команды) · [Base64](../base64-logistic.md) · [Отдельный обработчик env](../env-assignment-masking-local.md) |
 | Замены | [Словарные подстановки](../configuration.md#словарные-подстановки), [коллизии](../dictionary-collision-resolution.md), [поток и инструменты Messages](../anthropic-restoration.md) |
 
 [Что доказывают тесты](../compliance.md) · [Ограничения доступа к журналам](../admin-access.md#доступ-к-monitor-и-logs)
