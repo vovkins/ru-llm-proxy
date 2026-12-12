@@ -116,9 +116,9 @@ on:
         type: boolean
         default: false
       base_ref:
-        description: "Base ref for main fixed comparison"
+        description: "Optional base ref for fixed-control comparison (empty = same checkout/model contract)"
         type: string
-        default: main
+        default: ""
       series:
         description: "Number of interleaved ABC/CBA benchmark series"
         type: string
@@ -205,7 +205,7 @@ jobs:
           tags: ru-llm-proxy-ner-tests:triton
           cache-from: type=gha,scope=presidio-analyzer
 
-      - name: Run fixed model on isolated internal network
+      - name: Run pinned model on isolated internal network
         if: matrix.variant == 'standard'
         run: make test-hf-model-run
 
@@ -370,9 +370,10 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Check out base ref for paired comparison
+        if: inputs.base_ref != ''
         uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.base_ref || 'main' }}
+          ref: ${{ inputs.base_ref }}
           path: base-main
 
       - name: Set up Python
@@ -396,8 +397,8 @@ jobs:
       - name: Build main fixed Analyzer image
         uses: docker/build-push-action@v7
         with:
-          context: ./base-main
-          file: ./base-main/presidio/Dockerfile
+          context: ${{ inputs.base_ref != '' && './base-main' || '.' }}
+          file: ${{ inputs.base_ref != '' && './base-main/presidio/Dockerfile' || './presidio/Dockerfile' }}
           target: analyzer
           load: true
           build-args: |
@@ -408,8 +409,8 @@ jobs:
       - name: Build main fixed Triton image
         uses: docker/build-push-action@v7
         with:
-          context: ./base-main
-          file: ./base-main/presidio/Dockerfile
+          context: ${{ inputs.base_ref != '' && './base-main' || '.' }}
+          file: ${{ inputs.base_ref != '' && './base-main/presidio/Dockerfile' || './presidio/Dockerfile' }}
           target: ner-triton
           load: true
           build-args: |

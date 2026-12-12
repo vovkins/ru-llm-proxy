@@ -1354,7 +1354,7 @@ def test_ner_ci_suites_are_independent_without_relaxing_either_gate():
     for name in ("Build pinned Analyzer image", "Build matching Triton image"):
         assert not steps[name].get("if")
     for name, variant, command in (
-        ("Run fixed model on isolated internal network", "standard", "make test-hf-model-run"),
+        ("Run pinned model on isolated internal network", "standard", "make test-hf-model-run"),
         ("Run real Analyzer proxy flow", "standard", "make test-ner-proxy"),
         ("Run real Analyzer proxy flow with logistic Base64", "logistic", "bash tests/e2e/test_ner_proxy_flow.sh"),
         (
@@ -1780,6 +1780,14 @@ def test_dynamic_padding_x86_benchmark_helpers_and_manual_workflow():
     x86_job = workflow["jobs"]["x86-benchmark"]
     assert "workflow_dispatch" in x86_job["if"] and "run_x86_benchmark" in x86_job["if"]
     assert "x86-benchmark" not in workflow["jobs"]["real-model-integration"]["needs"]
+    dispatch_inputs = workflow[True]["workflow_dispatch"]["inputs"]
+    assert dispatch_inputs["base_ref"]["default"] == ""
+    bench_steps = {step["name"]: step for step in x86_job["steps"]}
+    assert bench_steps["Check out base ref for paired comparison"]["if"] == "inputs.base_ref != ''"
+    for step_name in ("Build main fixed Analyzer image", "Build main fixed Triton image"):
+        step_with = bench_steps[step_name]["with"]
+        assert "NER_DYNAMIC_SEQUENCE=0" in step_with["build-args"]
+        assert "'.'" in step_with["context"] and "'./presidio/Dockerfile'" in step_with["file"]
 
 
 @pytest.mark.parametrize("status,expected", [
