@@ -6,7 +6,7 @@ import time
 from check_nonstream_disconnect import (
     REDIS, RAW_PHONE, accepted, begin, cancelled, disconnect, mappings, release, state, wait_for,
 )
-from controlled_sse import OPAQUE, PHASES_TEXT, PHASES_TOOL, TEXT
+from controlled_sse import CHAT_ROLE_PREAMBLE, OPAQUE, PHASES_TEXT, PHASES_TOOL, TEXT
 
 
 MEASUREMENTS = []
@@ -16,13 +16,17 @@ CHECKS = 0
 
 def started(host, path, tool=False, extra="", *, wait_loaded=True, model="mock-chat"):
     marker = "SSE_CONTROLLED " + ("SSE_TOOL " if tool else "") + extra
+    if wait_loaded and path == "/v1/chat/completions":
+        # LiteLLM reads a Chat frame before starting the restoration hook.
+        # Keep early-race scenarios at the original headers-only boundary.
+        marker += " " + CHAT_ROLE_PREAMBLE
     case_id, connection, before, _ = begin(host, path, marker, model=model, stream=True)
     key = accepted(case_id, before)
     release(case_id)
-    wait_for(lambda: state(case_id, "stream_first"), "provider SSE headers sent")
+    wait_for(lambda: state(case_id, "stream_first"), "provider held before the first content delta")
     if wait_loaded:
         wait_for(lambda: REDIS.hget("stream_observation:" + key.split(":", 1)[1], "loaded_at"),
-                 "guardrail waiting for first SSE event")
+                 "guardrail loaded mapping before the first content delta")
     return case_id, connection, key
 
 

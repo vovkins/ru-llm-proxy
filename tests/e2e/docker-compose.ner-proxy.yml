@@ -85,7 +85,7 @@ services:
       start_period: 10s
 
   litellm-mask:
-    image: ${LITELLM_IMAGE:-docker.litellm.ai/berriai/litellm:v1.98.0@sha256:20b5044b619055374061a6d5b7b08754cad75aeabbf82ddf4f69cc0cf80ddaf4}
+    image: ${LITELLM_IMAGE:-docker.litellm.ai/berriai/litellm:v1.111.0@sha256:ce00096d012719d58c52cecfa373f7c6256dd1b0ff08f6fa607e10e9628f1f46}
     entrypoint: ["sh", "/app/litellm_guardrails/entrypoint.sh"]
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     environment:
@@ -123,7 +123,7 @@ services:
       start_period: 10s
 
   litellm-block:
-    image: ${LITELLM_IMAGE:-docker.litellm.ai/berriai/litellm:v1.98.0@sha256:20b5044b619055374061a6d5b7b08754cad75aeabbf82ddf4f69cc0cf80ddaf4}
+    image: ${LITELLM_IMAGE:-docker.litellm.ai/berriai/litellm:v1.111.0@sha256:ce00096d012719d58c52cecfa373f7c6256dd1b0ff08f6fa607e10e9628f1f46}
     entrypoint: ["sh", "/app/litellm_guardrails/entrypoint.sh"]
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     environment:

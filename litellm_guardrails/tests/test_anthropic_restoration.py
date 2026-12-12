@@ -300,7 +300,7 @@ async def test_real_litellm_adapter_and_proxy_callback_chain(monkeypatch, stream
     from litellm.caching.caching import DualCache
     from litellm.proxy.utils import ProxyLogging
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.llms.anthropic.experimental_pass_through.adapters.transformation import AnthropicAdapter
+    from litellm.llms.anthropic.messages.adapters.transformation import AnthropicAdapter
     # The callback dispatcher imports the proxy's configured router. No DB,
     # provider or model router is needed for this real dispatcher/adapter test.
     proxy_server = ModuleType('litellm.proxy.proxy_server')
@@ -426,21 +426,28 @@ async def test_typed_text_and_arguments_match_nonstream_in_native_messages():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('failure', ['eof', 'wrong_delta', 'empty', 'provider_error'])
+@pytest.mark.parametrize('failure', [
+    'eof', 'wrong_delta', 'empty', 'provider_error', 'unknown_provider_error', 'provider_code',
+])
 @pytest.mark.parametrize('transport', ['objects', 'bytes'])
 async def test_messages_terminal_error_uses_stock_http_sse_serializer(failure, transport):
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 
     g = guard() if failure == 'wrong_delta' else guard({'unusedAlias': 'privateOriginal'})
+    g.guardrail_name = 'ru-post'
     request = {'stream': True, 'metadata': {'pii_request_id': 'local'},
                'litellm_metadata': {'endpoint': 'http://proxy/v1/messages'}}
-    provider_error = {'type': 'error', 'error': {'type': 'overloaded_error', 'message': 'Busy'}}
+    provider_label = 'PrivateProviderLabel' if failure == 'unknown_provider_error' else 'overloaded_error'
+    provider_error = {'type': 'error', 'error': {'type': provider_label, 'message': 'Synthetic exception message'}}
+    if failure == 'provider_code':
+        provider_error['error'] = {'code': 'rate_limit_exceeded', 'message': 'Synthetic exception message'}
+    upstream_failure = failure.endswith('provider_error') or failure == 'provider_code'
     frames = events('ordinary', {'content': 'ordinary'}, split=100)
     if failure == 'eof':
         frames.pop()
     elif failure == 'empty':
         frames = []
-    elif failure == 'provider_error':
+    elif upstream_failure:
         frames = [provider_error]
     else:
         bad = next(e for e in frames if e['type'] == 'content_block_delta' and e['index'] == 1)
@@ -450,6 +457,7 @@ async def test_messages_terminal_error_uses_stock_http_sse_serializer(failure, t
     proxy_logger = SimpleNamespace(
         async_post_call_streaming_iterator_hook=g.async_post_call_streaming_iterator_hook,
         async_post_call_streaming_hook=AsyncMock(side_effect=lambda **kw: kw['response']),
+        arelease_max_parallel_requests=AsyncMock(),
     )
     generator = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
         response=chunks(frames), user_api_key_dict=AUTH, request_data=request,
@@ -460,8 +468,20 @@ async def test_messages_terminal_error_uses_stock_http_sse_serializer(failure, t
     assert [item['type'] for item in decoded].count('error') == 1
     assert decoded[-1]['type'] == 'error'
     assert not any(item['type'] == 'message_stop' for item in decoded)
-    if failure == 'provider_error':
+    if upstream_failure:
         assert decoded[-1] == provider_error
+        card, = request['litellm_metadata']['standard_logging_guardrail_information']
+        assert card['guardrail_action'] == 'upstream_failure'
+        assert card['guardrail_status'] == 'guardrail_failed_to_respond'
+        assert card['ru_guardrail_report']['failure_operation'] == 'upstream_protocol'
+        expected = {'unknown_provider_error': 'upstream_error', 'provider_code': 'rate_limit_error'}.get(
+            failure, 'overloaded_error',
+        )
+        assert card['ru_guardrail_report']['error_type'] == expected
+        assert card['guardrail_response']['error_type'] == expected
+        assert 'PrivateProviderLabel' not in json.dumps(card)
+        assert 'rate_limit_exceeded' not in json.dumps(card)
+        assert 'Synthetic exception message' not in json.dumps(card)
     else:
         assert 'event: error\n' in output
         assert decoded[-1]['error']['type'] == 'api_error'

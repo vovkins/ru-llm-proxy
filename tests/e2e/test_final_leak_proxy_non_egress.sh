@@ -162,16 +162,33 @@ assert_litellm_logs_do_not_contain() {
 }
 
 expect_safe_block_body() {
-    local body_file="$1"
-    local forbidden="$2"
-    local code
-    code="$(json_get "$body_file" error.code)"
-    if [ "$code" != '"final_payload_leak_check_blocked"' ]; then
-        if [ "$code" != '"422"' ] || ! grep -Fq "confirmed raw leak marker" "$body_file"; then
-            echo "Expected final payload leak-check block, got error.code=$code" >&2
-            cat "$body_file" >&2
-            exit 1
-        fi
+    local path="$1"
+    local body_file="$2"
+    local forbidden="$3"
+    if ! python3 - "$path" "$body_file" <<'PY'
+import json
+import sys
+
+path, body_file = sys.argv[1:]
+with open(body_file, encoding="utf-8") as fh:
+    body = json.load(fh)
+error = body.get("error") if isinstance(body, dict) else None
+if not isinstance(error, dict):
+    sys.exit(1)
+
+message = error.get("message")
+has_block_message = isinstance(message, str) and "confirmed raw leak marker" in message
+if path == "/v1/messages":
+    # LiteLLM uses an Anthropic error envelope without error.code.
+    blocked = body.get("type") == "error" and error.get("type") == "api_error" and has_block_message
+else:
+    code = error.get("code")
+    blocked = code == "final_payload_leak_check_blocked" or (str(code) == "422" and has_block_message)
+sys.exit(0 if blocked else 1)
+PY
+    then
+        echo "Expected final payload leak-check block for $path ($(basename "$body_file"))" >&2
+        exit 1
     fi
     if grep -Fq -- "$forbidden" "$body_file"; then
         echo "Blocked response leaked raw final-check value" >&2
@@ -198,7 +215,7 @@ expect_final_block_no_provider() {
         cat "$body_file" >&2
         exit 1
     fi
-    expect_safe_block_body "$body_file" "$forbidden"
+    expect_safe_block_body "$path" "$body_file" "$forbidden"
     local capture_file="$tmp_dir/${label}-capture.json"
     capture_counts "$capture_file"
     expect_json_value "$capture_file" analyzer_requests "$expected_analyzer_requests"
@@ -240,7 +257,7 @@ if [ "$canary_status" != "422" ]; then
     cat "$canary_body" >&2
     exit 1
 fi
-expect_safe_block_body "$canary_body" "$CANARY"
+expect_safe_block_body "/v1/chat/completions" "$canary_body" "$CANARY"
 canary_capture="$tmp_dir/canary-capture.json"
 capture_counts "$canary_capture"
 expect_json_value "$canary_capture" analyzer_requests 1
@@ -257,7 +274,7 @@ if [ "$chat_image_url_status" != "422" ]; then
     cat "$chat_image_url_body" >&2
     exit 1
 fi
-expect_safe_block_body "$chat_image_url_body" "$CANARY"
+expect_safe_block_body "/v1/chat/completions" "$chat_image_url_body" "$CANARY"
 chat_image_url_capture="$tmp_dir/chat-image-url-canary-capture.json"
 capture_counts "$chat_image_url_capture"
 expect_json_value "$chat_image_url_capture" analyzer_requests 1
@@ -273,7 +290,7 @@ if [ "$responses_status" != "422" ]; then
     cat "$responses_body" >&2
     exit 1
 fi
-expect_safe_block_body "$responses_body" "$CANARY"
+expect_safe_block_body "/v1/responses" "$responses_body" "$CANARY"
 responses_capture="$tmp_dir/responses-canary-capture.json"
 capture_counts "$responses_capture"
 expect_json_value "$responses_capture" analyzer_requests 1
@@ -290,7 +307,7 @@ if [ "$responses_image_url_status" != "422" ]; then
     cat "$responses_image_url_body" >&2
     exit 1
 fi
-expect_safe_block_body "$responses_image_url_body" "$CANARY"
+expect_safe_block_body "/v1/responses" "$responses_image_url_body" "$CANARY"
 responses_image_url_capture="$tmp_dir/responses-image-url-canary-capture.json"
 capture_counts "$responses_image_url_capture"
 expect_json_value "$responses_image_url_capture" analyzer_requests 1
@@ -307,7 +324,7 @@ if [ "$tool_schema_status" != "422" ]; then
     cat "$tool_schema_body" >&2
     exit 1
 fi
-expect_safe_block_body "$tool_schema_body" "$CANARY"
+expect_safe_block_body "/v1/chat/completions" "$tool_schema_body" "$CANARY"
 tool_schema_capture="$tmp_dir/tool-schema-canary-capture.json"
 capture_counts "$tool_schema_capture"
 expect_json_value "$tool_schema_capture" analyzer_requests 1
@@ -324,7 +341,7 @@ if [ "$tool_schema_key_status" != "422" ]; then
     cat "$tool_schema_key_body" >&2
     exit 1
 fi
-expect_safe_block_body "$tool_schema_key_body" "$CANARY"
+expect_safe_block_body "/v1/chat/completions" "$tool_schema_key_body" "$CANARY"
 tool_schema_key_capture="$tmp_dir/tool-schema-key-canary-capture.json"
 capture_counts "$tool_schema_key_capture"
 expect_json_value "$tool_schema_key_capture" analyzer_requests 1
@@ -341,7 +358,7 @@ if [ "$extra_body_status" != "422" ]; then
     cat "$extra_body_body" >&2
     exit 1
 fi
-expect_safe_block_body "$extra_body_body" "$CANARY"
+expect_safe_block_body "/v1/chat/completions" "$extra_body_body" "$CANARY"
 extra_body_capture="$tmp_dir/extra-body-canary-capture.json"
 capture_counts "$extra_body_capture"
 expect_json_value "$extra_body_capture" analyzer_requests 1
@@ -358,7 +375,7 @@ if [ "$stop_status" != "422" ]; then
     cat "$stop_body" >&2
     exit 1
 fi
-expect_safe_block_body "$stop_body" "$CANARY"
+expect_safe_block_body "/v1/chat/completions" "$stop_body" "$CANARY"
 stop_capture="$tmp_dir/stop-canary-capture.json"
 capture_counts "$stop_capture"
 expect_json_value "$stop_capture" analyzer_requests 1
@@ -375,7 +392,7 @@ if [ "$messages_stop_sequences_status" != "422" ]; then
     cat "$messages_stop_sequences_body" >&2
     exit 1
 fi
-expect_safe_block_body "$messages_stop_sequences_body" "$CANARY"
+expect_safe_block_body "/v1/messages" "$messages_stop_sequences_body" "$CANARY"
 messages_stop_sequences_capture="$tmp_dir/messages-stop-sequences-canary-capture.json"
 capture_counts "$messages_stop_sequences_capture"
 expect_json_value "$messages_stop_sequences_capture" analyzer_requests 1
@@ -413,7 +430,7 @@ if [ "$tool_schema_secret_status" != "422" ]; then
     cat "$tool_schema_secret_body" >&2
     exit 1
 fi
-expect_safe_block_body "$tool_schema_secret_body" "local-password"
+expect_safe_block_body "/v1/chat/completions" "$tool_schema_secret_body" "local-password"
 tool_schema_secret_capture="$tmp_dir/tool-schema-secret-capture.json"
 capture_counts "$tool_schema_secret_capture"
 expect_json_value "$tool_schema_secret_capture" analyzer_requests 1
@@ -430,7 +447,7 @@ if [ "$messages_tool_use_status" != "422" ]; then
     cat "$messages_tool_use_body" >&2
     exit 1
 fi
-expect_safe_block_body "$messages_tool_use_body" "$CANARY"
+expect_safe_block_body "/v1/messages" "$messages_tool_use_body" "$CANARY"
 messages_tool_use_capture="$tmp_dir/messages-tool-use-canary-capture.json"
 capture_counts "$messages_tool_use_capture"
 # Native tool input is now analyzed before the final provider-bound check.
@@ -449,7 +466,7 @@ if [ "$messages_tool_use_name_status" != "422" ]; then
     cat "$messages_tool_use_name_body" >&2
     exit 1
 fi
-expect_safe_block_body "$messages_tool_use_name_body" "$CANARY"
+expect_safe_block_body "/v1/messages" "$messages_tool_use_name_body" "$CANARY"
 messages_tool_use_name_capture="$tmp_dir/messages-tool-use-name-canary-capture.json"
 capture_counts "$messages_tool_use_name_capture"
 # The clean input is analyzed; the tool name remains an opaque field checked
@@ -468,7 +485,7 @@ if [ "$private_key_status" != "422" ]; then
     cat "$private_key_body" >&2
     exit 1
 fi
-expect_safe_block_body "$private_key_body" "$PRIVATE_KEY_MARKER"
+expect_safe_block_body "/v1/chat/completions" "$private_key_body" "$PRIVATE_KEY_MARKER"
 private_key_capture="$tmp_dir/private-key-capture.json"
 capture_counts "$private_key_capture"
 expect_json_value "$private_key_capture" analyzer_requests 1

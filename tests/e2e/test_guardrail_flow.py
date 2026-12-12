@@ -14,7 +14,6 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.exceptions import MidStreamFallbackError
 from openai import AsyncOpenAI
-from pydantic import ValidationError
 
 from litellm_guardrails.pii_guardrail import RuPIIGuardrail
 from presidio.entity_types import SUPPORTED_ENTITY_TYPES
@@ -693,14 +692,10 @@ async def test_stock_responses_chat_bridge_keeps_tool_refusal(
         "responses", "text", stream, "behavior", "EMAIL_ADDRESS", bridge=True,
         behavior=("bare", explanation, explanation, False), require_tool=True,
     )
-    if stream:
-        # LiteLLM 1.98.0 puts Chat-shaped tool_choice into response.created.
-        # Record the platform limitation, not a successful tool invocation.
-        with pytest.raises(ValidationError) as failure:
-            await call
-        assert all(error["loc"][0] == "tool_choice" for error in failure.value.errors())
-    else:
-        await call
+    # LiteLLM 1.111.0 accepts Chat-shaped tool_choice here as it already does
+    # for non-streaming calls. The model's refusal remains a content decision,
+    # not a successful tool invocation or a transport validation error.
+    await call
 
 
 @pytest.mark.asyncio

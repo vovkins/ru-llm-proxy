@@ -219,6 +219,9 @@ def _analyzer_entities(payload):
         {"entity_type": "EMAIL_ADDRESS", "start": match.start(), "end": match.end(), "score": 1.0}
         for match in SYNTHETIC_MARKER_PATTERN.finditer(text)
     ]
+    for kind in ("PERSON", "PASSWORD", "ORGANIZATION"):
+        for match in re.finditer(f"UI_FIXTURE_{kind}_VALUE", text):
+            entities.append({"entity_type": kind, "start": match.start(), "end": match.end(), "score": 1.0})
     if RAW_PHONE in text:
         start = text.index(RAW_PHONE)
         entities.append({
@@ -637,13 +640,14 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(RESPONSE_DELAY_SECONDS)
             if payload.get("stream") is True:
                 created = int(time.time())
+                stream_id = f"chatcmpl-{uuid.uuid4().hex if os.getenv('MOCK_UNIQUE_CHAT_IDS') == 'true' else DEPLOYMENT_ID}"
                 if failure_mode == "stream_disconnect":
                     self._write_sse(
                         [
                             (
                                 "",
                                 {
-                                    "id": f"chatcmpl-{DEPLOYMENT_ID}",
+                                    "id": stream_id,
                                     "object": "chat.completion.chunk",
                                     "created": created,
                                     "model": "mock-chat",
@@ -667,7 +671,7 @@ class Handler(BaseHTTPRequestHandler):
                         (
                             "",
                             {
-                                "id": f"chatcmpl-{DEPLOYMENT_ID}",
+                                "id": stream_id,
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": "mock-chat",
@@ -686,7 +690,7 @@ class Handler(BaseHTTPRequestHandler):
                         (
                             "",
                             {
-                                "id": f"chatcmpl-{DEPLOYMENT_ID}",
+                                "id": stream_id,
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": "mock-chat",
@@ -699,6 +703,23 @@ class Handler(BaseHTTPRequestHandler):
                                 ],
                             },
                         ),
+                        (
+                            "",
+                            {
+                                "id": stream_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": "mock-chat",
+                                "choices": [],
+                                # OpenAI sends usage separately after finish_reason.
+                                # Keep boundary echoes out of local BPE accounting.
+                                "usage": {
+                                    "prompt_tokens": 1,
+                                    "completion_tokens": 1,
+                                    "total_tokens": 2,
+                                },
+                            },
+                        ),
                         ("", "[DONE]"),
                     ],
                     hold_after_first=STREAM_HOLD_SECONDS,
@@ -707,7 +728,7 @@ class Handler(BaseHTTPRequestHandler):
             self._write_json(
                 200,
                 {
-                    "id": f"chatcmpl-{DEPLOYMENT_ID}",
+                    "id": f"chatcmpl-{uuid.uuid4() if os.getenv('MOCK_UNIQUE_CHAT_IDS') == 'true' else DEPLOYMENT_ID}",
                     "object": "chat.completion",
                     "created": int(time.time()),
                     "model": "mock-chat",
@@ -891,6 +912,18 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/v1/messages":
             _record_provider_payload(self.path, payload)
+            if payload.get("stream") and _text_contains(payload, "UI_DIAGNOSTIC_SSE"):
+                label = ("overloaded_error" if _text_contains(payload, "UI_DIAGNOSTIC_SSE_KNOWN")
+                         else "synthetic_stream_error")
+                self._write_sse([
+                    ("message_start", {"type": "message_start", "message": {
+                        "id": f"msg_{uuid.uuid4().hex}", "type": "message", "role": "assistant",
+                        "model": "mock-claude", "content": [], "stop_reason": None, "stop_sequence": None,
+                        "usage": {"input_tokens": 1, "output_tokens": 0},
+                    }}),
+                    ("error", {"type": "error", "error": {"type": label, "message": "Synthetic SSE failure."}}),
+                ])
+                return
             self._write_json(
                 200,
                 {

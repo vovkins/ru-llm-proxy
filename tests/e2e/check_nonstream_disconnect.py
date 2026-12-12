@@ -219,7 +219,7 @@ def run(baseline):
             assert not REDIS.exists(key)
             checks += 1
 
-            # Real Redis write unavailability: preserve the provider error and TTL.
+            # Pause only the PII mapping Redis, not LiteLLM's coordination Redis.
             case_id, connection, before, _ = begin(host, path, "LOAD_UPSTREAM_FAIL_500")
             key = accepted(case_id, before)
             REDIS.client_pause(20000, mode="WRITE")

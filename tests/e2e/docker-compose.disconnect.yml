@@ -1,4 +1,12 @@
 services:
+  redis-coordination:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   mock-upstream:
     environment:
       MOCK_ECHO_CHAT_CONTENT: "true"
@@ -11,6 +19,9 @@ services:
     volumes:
       - ../..:/workspace:ro
       - ${DISCONNECT_CONFIG:?temporary test config required}:/app/config.yaml:ro
+    depends_on:
+      redis-coordination:
+        condition: service_healthy
 
   nginx:
     image: nginx:1.27-alpine

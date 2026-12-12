@@ -67,6 +67,32 @@ def test_controlled_stream_is_valid_and_preserves_all_fragments(api, tool):
     assert handler.close_connection
 
 
+@pytest.mark.parametrize(("api", "payload", "has_preamble"), [
+    ("chat/completions", "SSE_CHAT_ROLE_PREAMBLE", True),
+    ("chat/completions", "", False),
+    ("responses", "SSE_CHAT_ROLE_PREAMBLE", False),
+])
+def test_only_opted_in_chat_stream_sends_a_role_before_the_first_hold(
+    api, payload, has_preamble, monkeypatch,
+):
+    handler = Handler("/v1/" + api)
+
+    def stop_at_first_hold(_payload, phase):
+        assert phase == "stream_first"
+        return False
+
+    monkeypatch.setattr(handler, "_controlled_wait", stop_at_first_hold)
+    provider.write_stream(handler, payload, lambda value, text: text in value)
+    result = values(handler)
+    if has_preamble:
+        assert len(result) == 1
+        assert result[0]["choices"] == [
+            {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
+        ]
+    else:
+        assert result == []
+
+
 @pytest.mark.parametrize("tool", [False, True])
 def test_provider_eof_does_not_emit_its_own_terminal(tool):
     handler = Handler("/v1/responses")
