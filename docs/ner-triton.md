@@ -221,6 +221,28 @@ Guardrail передаёт оставшееся время через внутр
 | `PRESIDIO_ANALYZER_TRITON_TIMEOUT_SECONDS` | `60` | Таймаут вызова, максимум600с |
 | `TRITON_REPLICAS` | `1` functional / `12` production | Положительное целое число контейнеров Triton; переопределение только production.env/TOPOLOGY_ENV |
 | `TRITON_MODEL_INSTANCES` | `2` | CPU-исполнения внутри каждого Triton, 1–32; в production тот же файл, в functional фиксировано два |
+| `NER_DYNAMIC_SEQUENCE` (сборка) | `1` | Аргумент сборки (`0` или `1`): по умолчанию `1` — экспортирует ONNX с динамической осью длины (`dims: [-1]`) для режима динамического padding |
+| `PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING` | `1` | Режим клиента (`0` или `1`): по умолчанию `1` — дополняет батч окон до ближайшей корзины (`32, 64, 128, 256, 386, 514, 768, 1026`), входит в `analysis_signature` |
+
+### Динамический padding
+
+По умолчанию сервис собирается и работает с динамическим padding (`NER_DYNAMIC_SEQUENCE=1`,
+`PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=1`):
+
+1. Образы Analyzer и Triton собираются с `NER_DYNAMIC_SEQUENCE=1` — ONNX экспортируется
+   с динамической осью длины, `export-manifest.json` фиксирует `dynamic_sequence: true`,
+   а `triton_entrypoint.py` генерирует `config.pbtxt` с `dims: [-1]`.
+2. Analyzer запускается с `PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=1`.
+   В `/api/v1/health` отображается `ner_dynamic_padding: true`, а `analysis_signature`
+   отличается от фиксированного режима, поэтому Redis-кэш режимов не смешивается.
+3. Попытка включить `PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=1` со статическим ONNX
+   (`NER_DYNAMIC_SEQUENCE=0`) завершается безопасным отказом при старте.
+
+**Возврат к фиксированному режиму без смены весов и пересборки образов:**
+на динамическом экспорте (`NER_DYNAMIC_SEQUENCE=1`) достаточно переключить
+`PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=0` и перезапустить Analyzer. Triton сохраняет
+`dims: [-1]` по манифесту артефакта, а клиент Analyzer возвращается к строгому
+фиксированному контракту `batch x 514` и отдельной подписи кэша.
 
 Количество процессов Analyzer задаёт существующая `PRESIDIO_ANALYZER_WORKERS`.
 Это отдельный параметр, как очередь, параллельность и размер пакета окон.

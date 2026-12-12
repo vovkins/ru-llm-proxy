@@ -18,22 +18,27 @@ from ner_test_support import (
 )
 
 
-def run(analyzer_image, triton_image=None, report_path=None):
+def run(analyzer_image, triton_image=None, report_path=None, *, dynamic_padding=None, export_image=None):
     context = Context(stack="litellm-presidio", env_file=str(ROOT / ".env.example"))
     images = {"presidio-analyzer": image_id(analyzer_image),
               "ner-triton": image_id(triton_image or IMAGE_TAGS["ner-triton"])}
+    if export_image:
+        images["triton-model-export"] = image_id(export_image)
     nginx_image = context.model["services"]["nginx"]["image"]
     prefix = "ru-ner-smoke-" + uuid.uuid4().hex[:12]
     network, nginx, triton, analyzer = prefix, prefix + "-nginx", prefix + "-triton", prefix + "-analyzer"
-    dynamic_padding_env = os.environ.get("PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING")
-    dynamic_env_args = (
-        ["-e", f"PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING={dynamic_padding_env}"]
-        if dynamic_padding_env is not None
-        else []
+    validator = prefix + "-export-verify"
+    padding_flag = (
+        os.environ.get("PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING", "1")
+        if dynamic_padding is None
+        else ("1" if dynamic_padding else "0")
     )
-    report = {"status": "running", "images": images, "phase": "artifact"}
-    if dynamic_padding_env is not None:
-        report["dynamic_padding_env"] = dynamic_padding_env
+    report = {
+        "status": "running",
+        "images": images,
+        "dynamic_padding": padding_flag == "1",
+        "phase": "artifact",
+    }
     try:
         report["model"] = identities(images)
         offline_probe(images["presidio-analyzer"], "python", "verify_cpu_runtime.py")
@@ -44,7 +49,7 @@ def run(analyzer_image, triton_image=None, report_path=None):
                nginx_image, stdout=subprocess.DEVNULL)
         docker("exec", nginx, "nginx", "-t")
         docker("run", "-d", "--name", triton, "--network", network, "--network-alias", "ner-triton",
-               *dynamic_env_args, images["ner-triton"], stdout=subprocess.DEVNULL)
+               images["ner-triton"], stdout=subprocess.DEVNULL)
         report["phase"] = "readiness"
 
         def ready():
@@ -58,12 +63,43 @@ def run(analyzer_image, triton_image=None, report_path=None):
             return result.returncode == 0 and route.returncode == 0
 
         wait_ready(ready, context.start_timeout)
+        config_raw = docker(
+            "exec", nginx, "wget", "-qO-", "-T", "5",
+            "http://127.0.0.1:8000/v2/models/tiny2/versions/1/config",
+            timeout=15, capture_output=True, text=True,
+        ).stdout
+        triton_cfg = json.loads(config_raw)
+        report["triton_input_dims"] = [item["dims"] for item in triton_cfg.get("input", [])]
+        if export_image:
+            report["phase"] = "export-contract"
+            verify_out = docker(
+                "run", "--rm", "--name", validator, "--network", network,
+                "-e", f"PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING={padding_flag}",
+                images["triton-model-export"],
+                "python", "verify_triton_export.py",
+                "--triton-url", "http://ner-triton:8000",
+                timeout=240, capture_output=True, text=True,
+            )
+            verify_data = json.loads(verify_out.stdout.strip().splitlines()[-1])
+            assert verify_data["onnx_sha256"] == report["model"]["onnx_sha256"]
+            assert verify_data["client_dynamic_padding"] is (padding_flag == "1")
+            assert all(item["http_requests"] == 0 for item in verify_data["client_rejected"])
+            report["export_verification"] = {
+                "onnx_sha256": verify_data["onnx_sha256"],
+                "artifact_dynamic_sequence": verify_data["artifact_dynamic_sequence"],
+                "client_dynamic_padding": verify_data["client_dynamic_padding"],
+                "case_sequence_lengths": sorted({c["sequence_length"] for c in verify_data["cases"]}),
+                "server_rejected_count": len(verify_data["rejected"]),
+                "client_rejected_count": len(verify_data["client_rejected"]),
+            }
         report["phase"] = "inference"
         result = docker("run", "--rm", "--name", analyzer, "--network", network,
-                        *dynamic_env_args, images["presidio-analyzer"], "python", "real_model_smoke.py",
+                        "-e", f"PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING={padding_flag}",
+                        images["presidio-analyzer"], "python", "real_model_smoke.py",
                         timeout=180, capture_output=True, text=True)
         report["inference"] = json.loads(result.stdout.strip().splitlines()[-1])
         assert report["inference"]["status"] == "ok"
+        assert report["inference"]["dynamic_padding"] is (padding_flag == "1")
         report.update(status="passed", phase="completed", internal_network=True)
     except BaseException as exc:
         report.update(status="failed", error_type=type(exc).__name__)
@@ -72,7 +108,7 @@ def run(analyzer_image, triton_image=None, report_path=None):
         report["containers"] = container_states(existing.stdout.split())
         raise
     finally:
-        subprocess.run(["docker", "rm", "-f", nginx, triton, analyzer], capture_output=True, timeout=30)
+        subprocess.run(["docker", "rm", "-f", nginx, triton, analyzer, validator], capture_output=True, timeout=30)
         subprocess.run(["docker", "network", "rm", network], capture_output=True, timeout=30)
         containers = subprocess.run(["docker", "ps", "-aq", "--filter", f"name=^{prefix}-"],
                                     capture_output=True, text=True, timeout=30)
@@ -85,6 +121,7 @@ def run(analyzer_image, triton_image=None, report_path=None):
         write_report(report_path, report)
     if not report["cleanup_ok"]:
         raise RuntimeError("Model test network cleanup failed")
+    return report
 
 
 if __name__ == "__main__":
