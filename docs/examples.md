@@ -206,8 +206,10 @@ curl -s http://localhost:5001/api/v1/health | jq
 ```
 
 Рабочее состояние содержит `"ner_state":"ready"` и
-`"ner_warmed_up":true`. Ошибка обязательной модели возвращает безопасный `503`
-и сохраняет `unhealthy` до перезапуска.
+`"ner_warmed_up":true`. При отказе обязательной модели возможен `503`.
+После временного сетевого сбоя Analyzer повторно проверит комплект и выполнит
+контрольное вычисление. При несовместимости модели нужен перезапуск после
+исправления причины. См. [отказы Triton](ner-triton.md#отказы-и-ограничения).
 
 ## Режим блокировки PII
 
@@ -375,7 +377,7 @@ make routing-smoke STACK=litellm-presidio
 ## Метрики и защитные слои
 
 ```bash
-make guardrails-list
+make guardrails-list STACK=litellm-presidio
 make guardrails-smoke STACK=litellm-presidio
 curl -L -s "$API_URL/metrics" | grep -E '^(litellm_|ru_)' | head
 ```
