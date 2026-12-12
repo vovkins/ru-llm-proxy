@@ -410,6 +410,86 @@ make up STACK=litellm-presidio-codex-lb TOPOLOGY=production TOPOLOGY_ENV=/secure
 Удалите только [отменённые настройки](configuration.md#переход-со-старой-конфигурации)
 из копии окружения для нового выпуска, сохранив прежний файл для возврата.
 
+#### Миграция PostgreSQL LiteLLM
+
+При переходе с LiteLLM `1.98.0` на закреплённую в проекте `1.111.0` новый
+процесс LiteLLM применяет штатные миграции PostgreSQL при запуске. Схему
+вручную не меняйте. Этот порядок относится к обновлению LiteLLM и его
+guardrail-кода без смены топологии. В схеме A+B выполняйте его только на A:
+узел B не запускает LiteLLM и не мигрирует его базу.
+
+1. Зафиксируйте исходную ревизию, ID образа LiteLLM и действующий контекст
+   Compose (`COMPOSE_PROJECT_NAME`, `STACK`, `TOPOLOGY`, `ENV_FILE`, при
+   наличии `TOPOLOGY_ENV`, `NODE_ROLE` и `NODE_CONFIG`). Сохраните рабочие
+   файлы и секреты вне Git. Не запускайте `make setup` и не меняйте ключи,
+   соль или URL базы при обновлении.
+2. Закройте пользовательский трафик на всех входах, включая прямой порт
+   LiteLLM, дождитесь завершения запросов и SSE, затем остановите все
+   экземпляры LiteLLM, которые пишут в эту БД. PostgreSQL оставьте запущенным.
+   Для встроенного сервиса `db` сохраните дамп до первого запуска новой версии.
+   Задайте `BACKUP` как новый защищённый каталог вне репозитория:
+
+   ```bash
+   (
+     set -euo pipefail
+     umask 077
+     : "${BACKUP:?Укажите новый защищённый каталог для резервной копии}"
+     mkdir "$BACKUP"
+     python3 scripts/deployment.py compose stop litellm
+     python3 scripts/deployment.py compose exec -T db sh -c \
+       'exec pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP/litellm.dump"
+     test -s "$BACKUP/litellm.dump"
+     python3 scripts/deployment.py compose exec -T db pg_restore --list \
+       < "$BACKUP/litellm.dump" > "$BACKUP/litellm.dump.list"
+     test -s "$BACKUP/litellm.dump.list"
+   )
+   ```
+
+   Если `LITELLM_DB_URL` указывает на внешнюю PostgreSQL, получите и проверьте
+   резервную копию именно этой базы по процедуре её оператора, а не дамп
+   локального `db`. Проверка оглавления дампа подтверждает его читаемость,
+   но не заменяет проверку восстановления.
+3. Переключите файлы проекта на целевой выпуск в том же рабочем каталоге.
+   Не меняйте Compose-проект и его тома. Убедитесь, что новый
+   `litellm/Dockerfile` закрепляет `1.111.0`, а `litellm_guardrails/` относится
+   к тому же выпуску: этот каталог монтируется в контейнер. С закрытым
+   трафиком запустите обновление:
+
+   ```bash
+   python3 scripts/deployment.py compose config --quiet
+   make update-litellm
+   make health
+   ```
+
+   `update-litellm` собирает LiteLLM из закреплённого базового образа и
+   применяет его к существующему проекту, не пересоздавая PostgreSQL, Redis
+   или вычислительный пул. Не используйте `make restart`, `down -v` или
+   `clean` вместо этой команды. В изолированном контуре заранее обеспечьте
+   доступ к закреплённому базовому образу.
+4. До возврата трафика убедитесь, что все экземпляры работают на `1.111.0`,
+   а в журнале запуска нет ошибки или незавершённой миграции:
+
+   ```bash
+   (
+     set -euo pipefail
+     ids=$(python3 scripts/deployment.py compose ps --quiet litellm)
+     test -n "$ids"
+     for id in $ids; do
+       docker exec "$id" python -c \
+         'from importlib.metadata import version; assert version("litellm") == "1.111.0"'
+     done
+   )
+   ```
+
+   Проверьте существующим виртуальным ключом запрос с действующей политикой
+   защиты; проверьте также прежнюю команду, бюджеты и хотя бы одну старую
+   spend-запись. Новые карточки проверяйте на синтетических запросах, не
+   переключая боевой режим ради проверки. Старые строки не получают карточки
+   задним числом.
+   Сверьте [границы доступа к Monitor и содержимому Logs](monitoring.md#доступ-к-monitor-и-logs).
+   При ошибке не возвращайте трафик и не запускайте старую версию на
+   мигрированной схеме без отдельной проверки совместимости.
+
 #### Обновление с v0.7.2: Redis mapping v4
 
 Обновляйте все экземпляры LiteLLM/guardrail, использующие общий Redis,

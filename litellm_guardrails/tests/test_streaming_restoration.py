@@ -591,13 +591,14 @@ async def test_completed_wrapper_of_incomplete_response_keeps_data_and_sdk_type(
     original = {"type": "response.completed", "sequence_number": 8,
                 "response": snapshot, "future_metadata": {"safe": True}}
     event = TypeAdapter(ResponseStreamEvent).validate_python(original) if typed else copy.deepcopy(original)
+    expected_usage = event.response.usage.model_dump() if typed else snapshot["usage"]
     restored = await _restore(guardrail, [event])
     actual = restored[0].model_dump() if typed else restored[0]
     assert actual["type"] == "response.incomplete"
     assert actual["sequence_number"] == 8
     assert actual["response"]["status"] == "incomplete"
     assert actual["response"]["id"] == snapshot["id"]
-    assert actual["response"]["usage"] == snapshot["usage"]
+    assert actual["response"]["usage"] == expected_usage
     assert actual["response"]["incomplete_details"] == snapshot["incomplete_details"]
     assert actual["response"]["output"][0]["encrypted_content"] == "opaque-<LOCATION_1>"
     assert actual["future_metadata"] == {"safe": True}

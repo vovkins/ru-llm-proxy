@@ -41,8 +41,12 @@ config = {
             "mode": f"{mode}_call", "default_on": True,
         }} for mode in ("pre", "post")
     ],
-    "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY",
-                         "cancel_on_disconnect": enabled == "true"},
+    "general_settings": {
+        "master_key": "os.environ/LITELLM_MASTER_KEY",
+        "cancel_on_disconnect": enabled == "true",
+        # Without this, LiteLLM uses the same Redis as the PII mappings.
+        "coordination_redis": {"url": "redis://redis-coordination:6379"},
+    },
     "router_settings": {"num_retries": 1, "retry_after": 0, "timeout": 30},
     "litellm_settings": {"callbacks": ["litellm_guardrails.upstream_stream_adapter"]},
 }

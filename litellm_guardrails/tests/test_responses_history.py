@@ -270,6 +270,33 @@ async def test_storage_failure_cannot_return_completed_success(harness, stream):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_publish_conflict_preserves_history_intervention(harness, stream):
+    guardrail, store, temporary, auth = harness
+    guardrail.guardrail_name = "ru-pii"
+    owner = store.owner(auth.token)
+    await store.save(owner, "gpt-6-luna", "child", {"<EMAIL_ADDRESS_1>": "other@example.test"})
+    data = {"input": "alpha@example.test", "model": "gpt-6-luna", "stream": stream, "store": False}
+    await guardrail.async_pre_call_hook(auth, None, data, "aresponses")
+    result = response("child", "<EMAIL_ADDRESS_1>")
+    with pytest.raises(HTTPException) as failure:
+        if stream:
+            async def events():
+                yield {"type": "response.completed", "response": result}
+            _ = [event async for event in guardrail.async_post_call_streaming_iterator_hook(auth, events(), data)]
+        else:
+            await guardrail.async_post_call_success_hook(data, auth, result)
+    assert failure.value.status_code == 409
+    pre, post = data["litellm_metadata"]["standard_logging_guardrail_information"]
+    assert pre["guardrail_action"] == "masked"
+    assert post["guardrail_action"] == "pii_history_unavailable"
+    assert post["guardrail_status"] == "guardrail_intervened"
+    assert post["ru_guardrail_report"]["error_code"] == "pii_history_unavailable"
+    assert post["ru_guardrail_report"]["failure_operation"] == "responses_state"
+    assert not temporary
+
+
+@pytest.mark.asyncio
 async def test_load_failure_is_closed_before_analyzer_even_in_fail_open_mode(harness):
     guardrail, store, _, auth = harness
     from litellm_guardrails.responses_state import unavailable_state
