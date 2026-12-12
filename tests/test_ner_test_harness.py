@@ -1677,6 +1677,14 @@ def test_dynamic_padding_x86_benchmark_helpers_and_manual_workflow():
             triton_input_dims=[[SEQUENCE_LENGTH]] * 3,
             health_info=good_health,
         )
+    fixed_spec = bench.VariantSpec("main_fixed", "a", "t", False, SEQUENCE_LENGTH)
+    with pytest.raises(RuntimeError, match="ner_dynamic_padding"):
+        bench.verify_variant_runtime(
+            fixed_spec,
+            identity=good_identity,
+            triton_input_dims=[[SEQUENCE_LENGTH]] * 3,
+            health_info={**good_health, "ner_dynamic_padding": True},
+        )
 
     # Simultaneous peak RAM must take max(a_t + t_t), NOT max(a) + max(t) across timestamps
     mem = bench.compute_profile_peak_memory([(400.0, 500.0), (250.0, 700.0)])

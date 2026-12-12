@@ -158,12 +158,11 @@ def verify_variant_runtime(
         )
     if health_info.get("ner_onnx_sha256") != identity.get("onnx_sha256"):
         raise RuntimeError(f"{spec.name}: Analyzer health onnx_sha256 differs from built artifact")
-    if spec.name != "main_fixed":
-        actual_flag = health_info.get("ner_dynamic_padding")
-        if actual_flag is not spec.dynamic_padding:
-            raise RuntimeError(
-                f"{spec.name}: expected health ner_dynamic_padding={spec.dynamic_padding!r}, got {actual_flag!r}"
-            )
+    actual_flag = health_info.get("ner_dynamic_padding")
+    if (actual_flag is not None or spec.name != "main_fixed") and actual_flag is not spec.dynamic_padding:
+        raise RuntimeError(
+            f"{spec.name}: expected health ner_dynamic_padding={spec.dynamic_padding!r}, got {actual_flag!r}"
+        )
     sig = health_info.get("analysis_signature")
     if not isinstance(sig, str) or len(sig) != 64:
         raise RuntimeError(f"{spec.name}: missing valid analysis_signature in Analyzer health")
@@ -518,10 +517,9 @@ def _run_profile_isolated(
             "-e", "MKL_NUM_THREADS=1",
             "-p", f"127.0.0.1:{analyzer_port}:5001",
         ]
-        if spec.name != "main_fixed":
-            analyzer_args.extend(
-                ["-e", f"PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING={'1' if spec.dynamic_padding else '0'}"]
-            )
+        analyzer_args.extend(
+            ["-e", f"PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING={'1' if spec.dynamic_padding else '0'}"]
+        )
         if analyzer_cpus:
             analyzer_args.extend(["--cpus", analyzer_cpus])
         analyzer_args.append(analyzer_id)

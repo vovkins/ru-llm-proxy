@@ -21,7 +21,6 @@ try:
         SEQUENCE_LENGTH,
         TRITON_MODEL_NAME,
         TRITON_MODEL_VERSION,
-        parse_dynamic_padding,
     )
     from model_artifact import load_and_verify_runtime_artifact
     from model_profiles import DEFAULT_PROFILE, PROFILES
@@ -36,7 +35,6 @@ except ImportError:
         SEQUENCE_LENGTH,
         TRITON_MODEL_NAME,
         TRITON_MODEL_VERSION,
-        parse_dynamic_padding,
     )
     from presidio.model_artifact import load_and_verify_runtime_artifact
     from presidio.model_profiles import DEFAULT_PROFILE, PROFILES
