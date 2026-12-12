@@ -145,13 +145,15 @@ def test_tiny2_current_status_preserves_owner_acceptance_and_limits():
 def test_current_entry_points_distinguish_release_and_topology():
     catalog = (ROOT / "docs/upgrades/README.md").read_text()
     assert "releases/latest" in catalog
-    assert "deployment.md#миграция-postgresql-litellm" in catalog
-    assert "deployment.md#возврат-к-одному-узлу" in catalog
+    assert "(litellm.md)" in catalog
+    assert "two-node.md#возврат-к-одному-узлу" in catalog
     assert "Старый образ не откатывает схему БД" in catalog
     monitoring = (ROOT / "docs/monitoring.md").read_text()
     assert "вернуть прежний тег или digest и пересоздать" not in monitoring
-    assert "глобальный обзор" in monitoring
-    assert "metadata.error_information" in monitoring
+    assert "admin-access.md#доступ-к-monitor-и-logs" in monitoring
+    access = (ROOT / "docs/admin-access.md").read_text()
+    assert "глобальный обзор" in access and "org_admin" in access
+    assert "metadata.error_information" in access and "store_prompts_in_spend_logs: false" in access
 
 
 def test_getting_started_and_recovery_contracts():
