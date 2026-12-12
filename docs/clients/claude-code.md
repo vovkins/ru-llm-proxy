@@ -9,10 +9,13 @@
 - пользовательский ключ LiteLLM через `ANTHROPIC_AUTH_TOKEN`;
 - модель, совместимая с Anthropic API и добавленная администратором.
 
-Пока не проверены `POST /v1/messages?beta=true`, потоковых SSE-ответов,
-пересылка `anthropic-version` и `anthropic-beta`, подсчёт токенов и обнаружение
-моделей. Текущая базовая быстрая проверка авторизации Anthropic Messages не проверяет параметр `?beta=true` Claude Code.
-Перед промышленным использованием добавьте быструю проверку шлюза Claude Code.
+[Обработка Messages](../anthropic-restoration.md) отдельно проверяется на
+HTTP-маршруте с имитацией зависимостей, включая SSE и инструменты.
+Это не сквозная проверка приложения. Полный сценарий требует проверки
+`POST /v1/messages?beta=true`, потоковых SSE-ответов, `anthropic-version`,
+`anthropic-beta`, подсчёта токенов и получения моделей. В частности,
+базовая быстрая проверка авторизации Anthropic Messages не проверяет параметр `?beta=true` Claude Code.
+Перед внедрением выполните быструю проверку шлюза Claude Code на своей версии.
 
 ## Граница ключей
 
@@ -35,7 +38,7 @@ export ANTHROPIC_MODEL="anthropic-example-standard"
 Добавьте проверенную модель из
 [`examples/litellm-config.optional-providers.yaml`](../../examples/litellm-config.optional-providers.yaml).
 
-## Собственный API-ключ Anthropic
+## Нештатный сценарий: собственный API-ключ Anthropic
 
 Сквозная передача клиентского ключа является отдельным режимом и не включена по
 умолчанию. Ключ прокси передаётся отдельно от ключа провайдера:
@@ -64,8 +67,11 @@ Anthropic:
 
 ## Проверка
 
+В приложении выполните [тест подключения](README.md#проверка-подключения).
+На сервере администратор проверяет настроенное имя, например:
+
 ```bash
-MESSAGES_MODEL=<validated-messages-alias> \
+MESSAGES_MODEL=anthropic-example-standard \
   make client-auth-smoke STACK=litellm-presidio
 ```
 

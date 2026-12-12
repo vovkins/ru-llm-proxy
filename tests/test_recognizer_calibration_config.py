@@ -261,7 +261,7 @@ def test_address_patterns_are_safe_under_presidio_case_insensitive_matching(monk
 
 def test_docs_explain_inn_threshold_policy_and_address_limits():
     docs = {
-        "README.md": (ROOT / "README.md").read_text(),
+        "docs/configuration.md": (ROOT / "docs/configuration.md").read_text(),
         "docs/architecture.md": (ROOT / "docs" / "architecture.md").read_text(),
         "docs/examples.md": (ROOT / "docs" / "examples.md").read_text(),
     }
@@ -283,7 +283,6 @@ def test_counterparty_requisite_recognizers_are_wired_and_documented():
     requisites = (
         ROOT / "presidio" / "recognizers" / "ru_bank_requisites.py"
     ).read_text()
-    readme = (ROOT / "README.md").read_text()
     architecture = (ROOT / "docs" / "architecture.md").read_text()
     examples = (ROOT / "docs" / "examples.md").read_text()
     compliance = (ROOT / "docs" / "compliance.md").read_text()
@@ -314,7 +313,6 @@ def test_counterparty_requisite_recognizers_are_wired_and_documented():
     assert "_account_checksum_valid" in requisites
     assert "_find_contextual_biks" in requisites
     assert "_required_context_re" in requisites
-    assert "score_threshold=0.35" in readme
     assert "score_threshold=0.35" in architecture
     assert '"score_threshold": 0.35' in examples
     assert "онлайн-провер" in architecture
@@ -329,7 +327,6 @@ def test_infrastructure_secret_recognizers_are_wired_and_documented():
         ROOT / "presidio" / "recognizers" / "credential_rules.py"
     ).read_text()
     recognizer_sources = infra_secrets + credential_rules
-    readme = (ROOT / "README.md").read_text()
     architecture = (ROOT / "docs" / "architecture.md").read_text()
     examples = (ROOT / "docs" / "examples.md").read_text()
     compliance = (ROOT / "docs" / "compliance.md").read_text()
@@ -376,7 +373,6 @@ def test_infrastructure_secret_recognizers_are_wired_and_documented():
     assert "gitleaks.toml" not in credential_rules
     assert "entropy" not in credential_rules.lower()
     assert "APPROVED_REVIEW_RULE_IDS" in credential_rules
-    assert "score_threshold=0.35" in readme
     assert "score_threshold=0.35" in architecture
     assert '"score_threshold": 0.35' in examples
     assert "не как классификатор всей полезной нагрузки" in architecture
@@ -425,12 +421,11 @@ def test_phone_recognizer_requires_digit_boundaries_for_country_code_pattern():
     assert "_is_embedded_in_non_phone_token" in source
 
 
-def test_readme_documents_recognizer_api_target():
-    readme = (ROOT / "README.md").read_text()
-
-    assert "| `make test` | Быстрый локальный набор: `test-unit` и `test-static`. |" in readme
-    assert "| `make test-static` | Лёгкие статические и asyncio-регрессионные тесты на хосте через `PYTHON_LOCAL`. |" in readme
-    assert "| `make test-recognizer-api` |" in readme
-    assert "make test-recognizer-api" in readme
-    assert "PYTHON_LOCAL" in readme
-    assert "Локальные тесты запускаются через Docker" not in readme
+def test_documented_static_and_recognizer_targets():
+    index = (ROOT / "docs/README.md").read_text()
+    makefile = (ROOT / "Makefile").read_text()
+    for target in ("test", "test-static", "test-recognizer-api"):
+        assert f"`make {target}`" in index
+        assert f"\n{target}:" in makefile
+    assert "test: test-unit test-static" in makefile
+    assert "PYTHON_LOCAL" in index and "Docker" in index

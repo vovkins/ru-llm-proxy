@@ -1,89 +1,57 @@
 # Документация ru-llm-proxy
 
-Выберите документ по задаче. Подробности не дублируются: поведение описано в
-архитектуре, настройки — в справочнике конфигурации, API-запросы — в примерах,
-а эксплуатационные процедуры — в профильных руководствах и мониторинге.
-
-Команды без `TOPOLOGY` используют functional. На действующем production всегда
-указывайте `TOPOLOGY=production`, фактический `STACK` и прежние `ENV_FILE`/
-`TOPOLOGY_ENV`. [Выберите обновление по версии](upgrades/README.md).
+Есть адрес и ключ? Начните с [выбора клиента](clients/README.md).
+Для новой установки откройте [быстрый старт](../README.md#быстрый-старт).
+На работающем сервере начните с [обновления по версии](upgrades/README.md), а не с `setup`.
 
 ## Начало работы
 
-| Задача | Документ |
+| Задача | Руководство |
 | --- | --- |
-| Запустить проект и выполнить первый запрос | [Главный README](../README.md) |
-| Понять компоненты, порядок проверок и границы данных | [Архитектура](architecture.md) |
-| Настроить `.env` и Docker Compose | [Конфигурация](configuration.md) |
-| Выбрать топологию, ресурсы и BLOCK/MASK | [Развёртывание](deployment.md) |
-| Понять контракт Tiny2/Triton и отказы NER | [Модель и исполнение](ner-triton.md) |
-| Выполнить запросы и проверить режимы | [Примеры API](examples.md) |
+| Выбрать сервер и состав | [Развёртывание](deployment.md) · [Корпоративная сеть](air-gapped.md) |
+| Посмотреть запрос и ответ | [Примеры API](examples.md) · [Протоколы, инструменты и история](api.md) |
+| Понять, что увидит провайдер | [Защита данных](protection/README.md) · [Архитектура](architecture.md) |
+| Найти настройку или значение по умолчанию | [Конфигурация](configuration.md) |
 
 ## Эксплуатация
 
-| Задача | Документ |
+| Задача | Руководство |
 | --- | --- |
-| Управлять администраторами, ролями и ключами | [Администрирование](admin-access.md) |
-| Подключить клиентское приложение | [Клиенты](clients/README.md) |
-| Настроить метрики, журналы и разобрать HTTP 503 | [Мониторинг](monitoring.md) |
-| Обновить или вернуть версию | [Переходы между выпусками и обновление компонентов](upgrades/README.md) |
-| Запустить пул ChatGPT OAuth-подписок | [Интеграция codex-lb](codex-lb.md) |
-| Закрепить провайдера модели за клиентским ключом | [Маршрутизация](routing.md) |
-| Ограничить исходящие соединения | [Сетевые ограничения](egress-controls.md) |
-| Запустить проект в изолированной корпоративной среде | [Изолированная среда](air-gapped.md) |
-| Подготовить подтверждения для проверки | [Соответствие требованиям](compliance.md) |
+| Обновить версию, не потеряв данные | [Выбор процедуры](upgrades/README.md) |
+| Добавить вычислительный узел | [Подключение B](deployment.md#подключение-b-к-работающему-production) · [Возврат к одному узлу](deployment.md#возврат-к-одному-узлу) |
+| Настроить доступ | [Роли и ключи](admin-access.md) · [Ограничения сети](egress-controls.md) |
+| Настроить провайдеров | [Маршрутизация GLM](routing.md) · [ChatGPT через codex-lb](codex-lb.md) · [Другие провайдеры](../examples/litellm-config.optional-providers.yaml) |
+| Проверить состояние и разобрать отказ | [Мониторинг](monitoring.md) · [Диагностика 503](monitoring.md#разбор-всплеска-и-http-503) |
+| Проверить состав и готовность модели | [Tiny2/Triton](ner-triton.md) |
+
+Команды без `TOPOLOGY` используют functional. Для production сохраняйте
+`TOPOLOGY=production`, `STACK`, файлы конфигурации и контекст роли узла.
 
 ## Клиенты
 
-Общие правила доступа и перечень клиентов собраны в
-[clients/README.md](clients/README.md). Прямые ссылки:
+[ZCode](clients/zcode.md) · [OpenCode](clients/opencode.md) · [Kilo Code](clients/kilo-code.md) · [Codex](clients/codex.md) · [Claude Code](clients/claude-code.md)
 
-- [ZCode](clients/zcode.md)
-- [Codex CLI и Codex App](clients/codex.md)
-- [Claude Code и Anthropic Messages API](clients/claude-code.md)
-- [Kilo Code](clients/kilo-code.md)
-- [OpenCode](clients/opencode.md)
-- [JWT/OIDC](clients/jwt.md)
+[Сравнение клиентов и способов авторизации](clients/README.md) · [Корпоративный JWT/OIDC](clients/jwt.md)
 
 ## Технические материалы
 
-Материалы в [`research/`](research/) фиксируют происхождение модели, результаты
-сравнений и доказательства проверок. Они не являются инструкциями по эксплуатации.
-
-| Материал | Назначение |
-| --- | --- |
-| [Происхождение модели](research/ner-model-provenance.md) | Закреплённая ревизия, хэши, лицензия и обновление |
-| [Матрица тестов](research/ner-migration-test-coverage.md) | Команды и границы доказательств |
-| [Качество Tiny2](research/tiny2-quality-comparison.md) | Сравнение с прежней моделью, улучшения и открытые пропуски |
-| [Производительность](research/tiny2-capacity.md), [очереди](research/tiny2-queues.md) | Локальные измерения, не гарантия ёмкости 400 пользователей |
-| [Производственное насыщение](research/production-capacity.md) | Локально воспроизведённые 503, сравнение профилей и границы выводов #116 |
-| [Плотность вычислений](research/production-density-expanded.md) | Сравнение 12/6–24/12, измеренные пики CPU/RAM и границы выводов #116 |
-| [Настройка вычислений](research/production-tuning.md) | Параллельность, пакеты и HTTP-пул: своевременность, задержки и ресурсные компромиссы #116 |
-| [Постоянная нагрузка и кэш](research/production-steady-cache-corrected.md), [границы NER](research/ner-window-boundary-diagnostic.md) | Сравнение финалистов на одной исправленной сборке, всплески и оставшаяся приёмка #116 |
-| [Большие входы и отмены](research/production-acceptance.md) | Приёмка финалиста до миллиона текстовых токенов, TCP-отключения и отказ реплик #116 |
-| [Итоговый production](research/production-defaults.md) | Штатный профиль 2/24/12, проверка поставки и границы одноузлового выпуска #116 |
-| [Двухузловая схема](research/production-two-node-design.md) | Роли primary/compute, маршрутизация, измерения и границы приёмки; [подключение B и откат](deployment.md#подключение-b-к-работающему-production) |
-| [Проверка здоровья](research/production-two-node-health-fix.md), [межузловые соединения](research/production-two-node-idle-fix.md), [TCP-пробы](research/production-two-node-tcp-probes.md) | Испытательные исправления и открытые ограничения; не production-настройки |
-| [Нагрузочный прототип](research/load-prototype.md) | Воспроизводимые испытания с имитацией провайдера |
-| [Длинный контекст](research/long-context-benchmark.md) | Методика ручной проверки |
-| [Отмена](research/nonstream-disconnect.md), [SSE](research/stream-disconnect.md) | История исправлений и границы транспорта |
-
-Прежние [нагрузочный профиль](research/analyzer-load-profile.md),
-[масштабирование](research/scaling-matrix.md),
-[длинный контекст](research/long-context-baseline.md) и
-[GPU-измерения](research/gpu-analyzer-benchmark.md) относятся к старой модели.
-Их числа и команды не являются настройками Tiny2/Triton.
-
-Экспериментальный каскад Base64 с фиксированной логистической регрессией,
-воспроизводимое сравнение с политикой `content` — в [base64-logistic.md](base64-logistic.md).
+- [Что подтверждают проверки защиты](compliance.md) и [как оценить качество NER](../presidio/evaluation/README.md).
+- [Каталог исследований](research/README.md): методики, измерения и история решений по версиям. Это не список настроек для новой установки.
+- [Шаблоны Kubernetes](../deploy/kubernetes/egress/README.md) не являются готовой поставкой.
 
 ## Правила поддержки
 
-- Основной язык — русский; английские названия остаются у продуктов, API,
-  параметров, полей и команд.
-- Новую настройку описывайте в [configuration.md](configuration.md), а проверочный
-  запрос — в [examples.md](examples.md).
-- Метрики, события журналов и действия при сбоях описывайте в
-  [monitoring.md](monitoring.md).
-- Исторические отчёты храните в `research/` и не представляйте как актуальное
-  руководство.
+Перед изменением проверьте, кто читатель: пользователь клиента, оператор или разработчик.
+Описывайте каждую настройку в справочнике, а в инструкции показывайте действие и результат.
+Для сравнений указывайте версию, условия и ограничения. Используйте только синтетические примеры.
+
+| Проверка | Требования |
+| --- | --- |
+| `make test-static` | Статические и asyncio-тесты на хосте через `PYTHON_LOCAL` |
+| `make test` | `test-unit` в Docker и `test-static` |
+| `make test-recognizer-api` | Регрессии детекции Analyzer в Docker |
+| `make test-egress-security` | Контроль того, что дошло до имитатора провайдера |
+| `make test-observability-gates` | Отдельная проверка телеметрии и аудита |
+| `make guardrails-smoke STACK=litellm-presidio` | Проверка запущенного состава с реальной моделью и расходом квоты |
+
+Полный перечень команд: `make help`.
