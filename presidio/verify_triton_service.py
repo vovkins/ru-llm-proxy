@@ -40,7 +40,11 @@ def check_service(directory=MODEL_DIRECTORY, url="http://127.0.0.1:8000"):
             expected = {key: artifact[key] for key in (
                 "source_model_sha256", "tokenizer_sha256", "label_contract_sha256", "onnx_sha256")}
             expected.update(precision="fp32", model_profile="tiny2")
-            validate_triton_config(json.loads(body), expected)
+            validate_triton_config(
+                json.loads(body),
+                expected,
+                dynamic_sequence=bool(artifact.get("dynamic_sequence", False)),
+            )
     return identity
 
 

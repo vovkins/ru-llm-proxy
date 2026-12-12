@@ -37,6 +37,8 @@ def validate_export_manifest(payload, source_manifest=None):
         raise ModelArtifactError("export metadata does not match the fixed model contract")
     if any(type(payload.get(k)) is not int for k in ("schema_version", "opset", "sequence_length", "max_batch_size")):
         raise ModelArtifactError("export tensor dimensions must be integers")
+    if "dynamic_sequence" in payload and type(payload["dynamic_sequence"]) is not bool:
+        raise ModelArtifactError("export dynamic_sequence must be a boolean")
     for key in ("onnx_sha256", "source_model_sha256", "tokenizer_sha256"):
         if not isinstance(payload.get(key), str) or not SHA256_PATTERN.fullmatch(payload[key]):
             raise ModelArtifactError("invalid export checksum: " + key)

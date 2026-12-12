@@ -296,6 +296,7 @@ ANALYZER_TEXT_FIELD_INDEX_HEADER = "X-Ru-LLM-Text-Field-Index"
 ANALYSIS_SIGNATURE_SCHEMA = "ru-llm-proxy-analyzer-v1"
 ANALYSIS_SIGNATURE_ENV_NAMES = (
     "PRESIDIO_ANALYZER_NER_BATCH_SIZE",
+    "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING",
     "PRESIDIO_ANALYZER_DETECT_BARE_INN_BY_CHECKSUM",
     "PRESIDIO_ANALYZER_DETECT_PUBLIC_IPS",
     "PRESIDIO_ANALYZER_INTERNAL_DOMAIN_SUFFIXES",
@@ -377,7 +378,12 @@ def _build_analysis_signature() -> str:
             for name in ANALYSIS_SIGNATURE_DISTRIBUTIONS
         },
         "environment": {
-            name: os.getenv(name, "") for name in ANALYSIS_SIGNATURE_ENV_NAMES
+            name: (
+                ("1" if os.getenv(name, "0").strip() == "1" else "0")
+                if name == "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING"
+                else os.getenv(name, "")
+            )
+            for name in ANALYSIS_SIGNATURE_ENV_NAMES
         },
         "sources": sources,
     }
@@ -582,6 +588,7 @@ async def health():
         "ner_device": runtime["device"],
         "ner_precision": runtime["precision"],
         "ner_inference_batch_size": runtime["inference_batch_size"],
+        "ner_dynamic_padding": bool(runtime.get("dynamic_padding", False)),
         "analysis_signature": ANALYSIS_SIGNATURE,
         "capacity": capacity_limiter.snapshot(),
         "triton_transport": ner_recognizer.transport_snapshot(),

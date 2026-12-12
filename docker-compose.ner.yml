@@ -17,6 +17,7 @@ services:
         PIP_PROXY: ${PIP_PROXY:-}
         PYTORCH_INDEX_URL: ${PYTORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
         NER_MODEL_PROXY: ${NER_MODEL_PROXY:-}
+        NER_DYNAMIC_SEQUENCE: ${NER_DYNAMIC_SEQUENCE:-0}
     restart: unless-stopped
     environment:
       - PRESIDIO_ANALYZER_WORKERS=${PRESIDIO_ANALYZER_WORKERS:-1}
@@ -29,6 +30,7 @@ services:
       - PRESIDIO_ANALYZER_DETECT_PUBLIC_IPS=${PRESIDIO_ANALYZER_DETECT_PUBLIC_IPS:-true}
       - PRESIDIO_ANALYZER_TRITON_TIMEOUT_SECONDS=${PRESIDIO_ANALYZER_TRITON_TIMEOUT_SECONDS:-60}
       - PRESIDIO_ANALYZER_NER_BATCH_SIZE=${PRESIDIO_ANALYZER_NER_BATCH_SIZE:-4}
+      - PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-0}
     depends_on:
       nginx:
         condition: service_healthy
@@ -56,6 +58,7 @@ services:
       args: *ner-build-args
     environment:
       TRITON_MODEL_INSTANCES: "2"
+      PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING: ${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-0}
     restart: unless-stopped
     healthcheck:
       test: [CMD, python3, /opt/ru-ner/verify_triton_service.py]

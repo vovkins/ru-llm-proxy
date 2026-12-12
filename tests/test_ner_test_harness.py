@@ -621,6 +621,7 @@ def test_ci_paths_include_every_shared_runtime_test_helper():
     for event in ("push", "pull_request"):
         patterns = triggers[event]["paths"]
         for name in ("model_smoke.py", "ner_integration.py", "ner_test_support.py",
+                     "dynamic_padding_checks.py",
                      "triton_routing_checks.py", "deployment_topology_gate.py",
                      "node_routing_checks.py", "node_timeout_budget_checks.py", "node_role_checks.py",
                      "mock_node_analyzer.py", "mock_syn_blackhole.py", "syn_capability_check.py",
@@ -1330,7 +1331,10 @@ def test_dkb_failure_does_not_skip_base64_boundary_checks(monkeypatch, tmp_path)
 def test_ner_ci_suites_are_independent_without_relaxing_either_gate():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ner-model-integration.yml").read_text())
     suites = workflow["jobs"]["ner-suites"]
-    assert suites["strategy"] == {"fail-fast": False, "matrix": {"variant": ["standard", "logistic"]}}
+    assert suites["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"variant": ["standard", "logistic", "dynamic-padding"]},
+    }
     assert not suites.get("needs") and not suites.get("continue-on-error")
     steps = {step["name"]: step for step in suites["steps"]}
     for name in ("Build pinned Analyzer image", "Build matching Triton image"):
@@ -1339,14 +1343,428 @@ def test_ner_ci_suites_are_independent_without_relaxing_either_gate():
         ("Run fixed model on isolated internal network", "standard", "make test-hf-model-run"),
         ("Run real Analyzer proxy flow", "standard", "make test-ner-proxy"),
         ("Run real Analyzer proxy flow with logistic Base64", "logistic", "bash tests/e2e/test_ner_proxy_flow.sh"),
+        (
+            "Run three-mode dynamic padding integration",
+            "dynamic-padding",
+            "python3 tests/e2e/dynamic_padding_checks.py --report tmp/ner-integration/dynamic-padding-modes.json",
+        ),
     ):
         assert steps[name]["if"] == f"matrix.variant == '{variant}'"
         assert steps[name]["run"] == command
         assert not steps[name].get("continue-on-error")
+    for build_name in (
+        "Build static Analyzer image",
+        "Build static Triton image",
+        "Build static export validator image",
+    ):
+        assert steps[build_name]["if"] == "matrix.variant == 'dynamic-padding'"
+        assert "NER_DYNAMIC_SEQUENCE=0" in steps[build_name]["with"]["build-args"]
+    for build_name in (
+        "Build dynamic Analyzer image",
+        "Build dynamic Triton image",
+        "Build dynamic export validator image",
+    ):
+        assert steps[build_name]["if"] == "matrix.variant == 'dynamic-padding'"
+        assert "NER_DYNAMIC_SEQUENCE=1" in steps[build_name]["with"]["build-args"]
+    run_env = steps["Run three-mode dynamic padding integration"]["env"]
+    assert run_env["ANALYZER_IMAGE"] == "ru-llm-proxy-ner-tests:analyzer-static"
+    assert run_env["NER_TEST_TRITON_IMAGE"] == "ru-llm-proxy-ner-tests:triton-static"
     report = steps["Save bounded test reports without credentials"]
     assert report["if"] == "always()"
     assert "${{ matrix.variant }}" in report["with"]["name"]
     assert report["with"]["path"] == "tmp/ner-integration/*.json"
+
+
+@pytest.fixture
+def dynamic_padding_mode_reports():
+    from presidio.model_contract import DYNAMIC_PADDING_BUCKETS, SEQUENCE_LENGTH
+
+    findings = {"short_identity": [["PERSON", 7, 18]]}
+    smoke_findings = {"short": [["PERSON", 7, 18]]}
+
+    def _mode(name, *, artifact_dyn, client_dyn, sha, sig, seqs, dims):
+        return {
+            "mode": name,
+            "artifact_dynamic_sequence": artifact_dyn,
+            "dynamic_padding": client_dyn,
+            "onnx_sha256": sha,
+            "triton_input_dims": [[dims]] * 3,
+            "analysis_signature": sig,
+            "smoke": {"sequence_lengths": seqs, "findings": smoke_findings},
+            "analyze_findings": findings,
+        }
+
+    return {
+        "static_fixed": _mode(
+            "static_fixed",
+            artifact_dyn=False,
+            client_dyn=False,
+            sha="a" * 64,
+            sig="1" * 64,
+            seqs=[SEQUENCE_LENGTH],
+            dims=SEQUENCE_LENGTH,
+        ),
+        "dynamic_dynamic": _mode(
+            "dynamic_dynamic",
+            artifact_dyn=True,
+            client_dyn=True,
+            sha="b" * 64,
+            sig="2" * 64,
+            seqs=sorted({SEQUENCE_LENGTH, *(b for b in DYNAMIC_PADDING_BUCKETS if b <= SEQUENCE_LENGTH)}),
+            dims=-1,
+        ),
+        "dynamic_fixed_fallback": _mode(
+            "dynamic_fixed_fallback",
+            artifact_dyn=True,
+            client_dyn=False,
+            sha="b" * 64,
+            sig="3" * 64,
+            seqs=[SEQUENCE_LENGTH],
+            dims=-1,
+        ),
+    }
+
+
+def test_dynamic_padding_matrix_checks_enforce_all_invariants(dynamic_padding_mode_reports):
+    import dynamic_padding_checks as dpc
+    from presidio.model_contract import SEQUENCE_LENGTH
+
+    valid = dynamic_padding_mode_reports
+    summary = dpc.verify_mode_matrix(valid)
+    assert summary["parity_verified"] is True
+    assert summary["distinct_cache_signatures"] == 3
+    assert summary["reused_dynamic_onnx_sha256"] == "b" * 64
+
+    # Must reject accidental fixed-only execution in dynamic mode.
+    bad_seqs = {k: dict(v) for k, v in valid.items()}
+    bad_seqs["dynamic_dynamic"] = dict(
+        valid["dynamic_dynamic"],
+        smoke={**valid["dynamic_dynamic"]["smoke"], "sequence_lengths": [SEQUENCE_LENGTH]},
+    )
+    with pytest.raises(AssertionError, match="expected sequence lengths"):
+        dpc.verify_mode_matrix(bad_seqs)
+
+    # Must reject identical cache signatures between dynamic and fixed fallback.
+    bad_sig = {k: dict(v) for k, v in valid.items()}
+    bad_sig["dynamic_fixed_fallback"] = dict(
+        valid["dynamic_fixed_fallback"], analysis_signature="2" * 64
+    )
+    with pytest.raises(AssertionError, match="analysis_signature"):
+        dpc.verify_mode_matrix(bad_sig)
+
+    # Must reject different dynamic ONNX SHAs between dynamic and fallback.
+    bad_sha = {k: dict(v) for k, v in valid.items()}
+    bad_sha["dynamic_fixed_fallback"] = dict(
+        valid["dynamic_fixed_fallback"], onnx_sha256="c" * 64
+    )
+    with pytest.raises(AssertionError, match="same dynamic ONNX"):
+        dpc.verify_mode_matrix(bad_sha)
+
+    # Must reject entity parity drift between modes.
+    bad_parity = {k: dict(v) for k, v in valid.items()}
+    bad_parity["dynamic_dynamic"] = dict(
+        valid["dynamic_dynamic"], analyze_findings={"short_identity": [["PERSON", 7, 17]]}
+    )
+    with pytest.raises(AssertionError, match="Entity parity mismatch"):
+        dpc.verify_mode_matrix(bad_parity)
+
+
+def test_dynamic_padding_matrix_requires_every_bucket(dynamic_padding_mode_reports):
+    import dynamic_padding_checks as dpc
+
+    reports = dynamic_padding_mode_reports
+    reports["dynamic_dynamic"]["smoke"]["sequence_lengths"].remove(128)
+    with pytest.raises(AssertionError, match="expected sequence lengths"):
+        dpc.verify_mode_matrix(reports)
+
+
+def test_dynamic_padding_matrix_requires_distinct_fixed_signatures(dynamic_padding_mode_reports):
+    import dynamic_padding_checks as dpc
+
+    reports = dynamic_padding_mode_reports
+    reports["dynamic_fixed_fallback"]["analysis_signature"] = reports["static_fixed"]["analysis_signature"]
+    with pytest.raises(AssertionError, match="distinct analysis_signature"):
+        dpc.verify_mode_matrix(reports)
+
+
+def test_dynamic_padding_mask_chat_requires_exact_text_restoration(monkeypatch):
+    import dynamic_padding_checks as dpc
+
+    source_text = "Клиент Олег Волков, договор OV-2026/81."
+    values = ("Олег Волков", "OV-2026/81")
+    monkeypatch.setattr(dpc, "_reset_capture", lambda _url: None)
+    monkeypatch.setattr(
+        dpc,
+        "_read_capture",
+        lambda _url: {
+            "provider_requests": 1,
+            "provider_saw_canary": False,
+            "provider_saw_pii_placeholder": True,
+        },
+    )
+
+    # Exact match passes.
+    monkeypatch.setattr(
+        dpc,
+        "_http_json",
+        lambda *_a, **_k: (200, {"choices": [{"message": {"content": source_text}}]}),
+    )
+    dpc._check_mask_chat("http://mask", "http://cap", source_text, values)
+
+    # Mutated surrounding text must fail even when protected values are present.
+    corrupted = "Клиент Олег Волков, дог. OV-2026/81."
+    monkeypatch.setattr(
+        dpc,
+        "_http_json",
+        lambda *_a, **_k: (200, {"choices": [{"message": {"content": corrupted}}]}),
+    )
+    with pytest.raises(RuntimeError, match="exact original text"):
+        dpc._check_mask_chat("http://mask", "http://cap", source_text, values)
+
+
+@pytest.mark.parametrize(
+    "error_body",
+    [
+        {"error": {"code": "pii_blocked"}},
+        {"error": {"code": "422", "message": "Request contains personal data and was blocked by PII policy."}},
+    ],
+    ids=["structured-pii-code", "litellm-422-wrapper"],
+)
+def test_dynamic_padding_json_arguments_use_input_kind_and_tool_call_block(monkeypatch, error_body):
+    import dynamic_padding_checks as dpc
+
+    json_case = next(c for c in dpc.ANALYZE_CORPUS if c["id"] == "json_args")
+    assert json_case["input_kind"] == "json_arguments"
+
+    captured_analyze = {}
+
+    def fake_analyze_http(method, url, payload=None, **_kwargs):
+        captured_analyze.update(method=method, url=url, payload=payload)
+        return 200, {"entities": [{"entity_type": "PERSON", "start": 10, "end": 21}]}
+
+    monkeypatch.setattr(dpc, "_http_json", fake_analyze_http)
+    spans = dpc._analyze_case(
+        "http://analyzer", str(json_case["text"]), input_kind=str(json_case["input_kind"])
+    )
+    assert spans == [["PERSON", 10, 21]]
+    assert captured_analyze["payload"]["input_kind"] == "json_arguments"
+
+    # BLOCK for JSON tool arguments must send the exact same tool_calls payload and require 422 + 0 provider calls.
+    captured_block = {}
+    monkeypatch.setattr(dpc, "_reset_capture", lambda _url: None)
+    monkeypatch.setattr(
+        dpc,
+        "_read_capture",
+        lambda _url: {"provider_requests": 0, "provider_saw_canary": False},
+    )
+
+    def fake_block_http(method, url, payload=None, **_kwargs):
+        captured_block.update(method=method, url=url, payload=payload)
+        return 422, error_body
+
+    monkeypatch.setattr(dpc, "_http_json", fake_block_http)
+    dpc._check_block_json_tool_args("http://block", "http://cap")
+    assert captured_block["payload"] == dpc._json_tool_call_payload()
+    assert captured_block["payload"]["messages"][1]["tool_calls"][0]["function"]["name"] == "lookup_record"
+
+    # Non-zero provider requests on BLOCK must fail.
+    monkeypatch.setattr(
+        dpc,
+        "_read_capture",
+        lambda _url: {"provider_requests": 1, "provider_saw_canary": False},
+    )
+    with pytest.raises(RuntimeError, match="reached provider"):
+        dpc._check_block_json_tool_args("http://block", "http://cap")
+
+
+def test_dynamic_padding_block_rejects_422_from_final_leak_policy(monkeypatch):
+    import dynamic_padding_checks as dpc
+
+    monkeypatch.setattr(dpc, "_reset_capture", lambda _url: None)
+    monkeypatch.setattr(
+        dpc,
+        "_read_capture",
+        lambda _url: {"provider_requests": 0, "provider_saw_canary": False},
+    )
+    monkeypatch.setattr(
+        dpc,
+        "_http_json",
+        lambda *_a, **_k: (422, {"error": {"code": "final_payload_leak_check_blocked"}}),
+    )
+    with pytest.raises(RuntimeError, match="pii_blocked"):
+        dpc._check_block_json_tool_args("http://block", "http://cap")
+
+
+def test_dynamic_padding_x86_benchmark_helpers_and_manual_workflow():
+    import importlib
+    sys.path.insert(0, str(ROOT / "tests/load"))
+    bench = importlib.import_module("dynamic_padding_ab_bench")
+
+    # Triton Prometheus batch counters parsing
+    metrics = (
+        '# HELP nv_inference_count\n'
+        'nv_inference_count{model="tiny2",version="1"} 420\n'
+        'nv_inference_exec_count{model="tiny2",version="1"} 200\n'
+        'nv_inference_count{model="other",version="1"} 999\n'
+    )
+    before = bench.parse_triton_batch_counters(metrics)
+    assert before == (420.0, 200.0)
+    assert bench.compute_avg_triton_batch((100.0, 50.0), (420.0, 200.0)) == 2.133
+    assert bench.compute_avg_triton_batch((100.0, 50.0), (100.0, 50.0)) is None
+
+    # Docker memory unit parsing
+    assert bench._parse_docker_mem_to_mib("512MiB / 16GiB") == 512.0
+    assert bench._parse_docker_mem_to_mib("1.5GiB / 16GiB") == 1536.0
+
+    # Specific 503 failure class extraction must not lose failure_class behind generic code
+    assert (
+        bench.parse_503_failure_class(
+            {"code": "required_ner_unavailable", "failure_class": "triton_overloaded"}, 503
+        )
+        == "required_ner_unavailable:triton_overloaded"
+    )
+    assert (
+        bench.parse_503_failure_class(
+            {"code": "required_ner_unavailable", "failure_class": "analysis_deadline_exceeded"}, 503
+        )
+        == "required_ner_unavailable:analysis_deadline_exceeded"
+    )
+    assert (
+        bench.parse_503_failure_class(
+            {"code": "analyzer_overloaded", "reason": "queue_full"}, 503
+        )
+        == "analyzer_overloaded:queue_full"
+    )
+    assert bench.parse_503_failure_class({"code": "analyzer_overloaded"}, 503) == "analyzer_overloaded"
+
+    # Pre-benchmark runtime verification must reject mismatched mode/geometry/SHA
+    dyn_spec = bench.VariantSpec("pr_dynamic", "a", "t", True, -1)
+    good_identity = {"onnx_sha256": "c" * 64, "revision": "rev1"}
+    good_health = {
+        "ner_onnx_sha256": "c" * 64,
+        "ner_dynamic_padding": True,
+        "analysis_signature": "d" * 64,
+    }
+    bench.verify_variant_runtime(
+        dyn_spec, identity=good_identity, triton_input_dims=[[-1]] * 3, health_info=good_health
+    )
+    with pytest.raises(RuntimeError, match="ner_dynamic_padding"):
+        bench.verify_variant_runtime(
+            dyn_spec,
+            identity=good_identity,
+            triton_input_dims=[[-1]] * 3,
+            health_info={**good_health, "ner_dynamic_padding": False},
+        )
+    with pytest.raises(RuntimeError, match="Triton input dims"):
+        bench.verify_variant_runtime(
+            dyn_spec,
+            identity=good_identity,
+            triton_input_dims=[[386]] * 3,
+            health_info=good_health,
+        )
+
+    # Simultaneous peak RAM must take max(a_t + t_t), NOT max(a) + max(t) across timestamps
+    mem = bench.compute_profile_peak_memory([(400.0, 500.0), (250.0, 700.0)])
+    assert mem == {"analyzer": 400.0, "triton": 700.0, "total": 950.0}
+
+    # Under-load response completeness: incomplete 200 must NOT count as correct_200 / ok_under_60s
+    samples = [
+        {"status": 200, "seconds": 0.05, "correct": True},
+        {"status": 200, "seconds": 0.08, "correct": False},
+        {"status": 200, "seconds": 65.0, "correct": True},
+        {"status": 503, "seconds": 0.2, "failure_class": "required_ner_unavailable:triton_overloaded", "correct": False},
+    ]
+    summary = bench.summarize_profile_samples(
+        samples,
+        elapsed_seconds=2.0,
+        triton_avg_batch=1.8,
+        peak_memory_mib=mem,
+    )
+    assert summary["ok_200"] == 3
+    assert summary["correct_200"] == 2
+    assert summary["invalid_200"] == 1
+    assert summary["ok_under_60s"] == 1
+    assert summary["ok_under_60s_pct"] == 25.0
+    assert summary["status_503_classes"] == {"required_ner_unavailable:triton_overloaded": 1}
+    assert summary["peak_memory_mib"]["total"] == 950.0
+
+    # Expected value coverage check (must include PERSON, ORGANIZATION, and contract/login)
+    prompt = bench.build_profile_texts("short", 1)[0]
+    vals = bench.expected_values_for_text(prompt)
+    assert len(vals) == 3
+    assert any(org in vals for org in bench.BENCH_ORGS)
+    assert bench.spans_cover_values(prompt, [], vals) is False
+    full_spans = [
+        ("PERSON", prompt.index(vals[0]), prompt.index(vals[0]) + len(vals[0])),
+        ("ORGANIZATION", prompt.index(vals[1]), prompt.index(vals[1]) + len(vals[1])),
+        ("CONTRACT_NUMBER", prompt.index(vals[2]), prompt.index(vals[2]) + len(vals[2])),
+    ]
+    assert bench.spans_cover_values(prompt, full_spans, vals) is True
+    # Dropping organization span alone must mark response incomplete
+    assert bench.spans_cover_values(prompt, [full_spans[0], full_spans[2]], vals) is False
+
+    # Mixed warmup (5) and parity (15) slices must cover short, medium, and multi-window long inputs
+    for slice_n in (5, 15):
+        mixed_slice = bench.build_profile_texts("mixed", slice_n, seed=101)
+        lengths = sorted(len(t) for t in mixed_slice)
+        assert lengths[0] < 150 and lengths[-1] > 4000
+        assert any(200 < length < 2000 for length in lengths)
+
+    # Series aggregation + parity check + Markdown rendering
+    def _vrun(name, rps, p95, parity):
+        return {
+            "variant": name,
+            "model_identity": {"revision": "rev1", "onnx_sha256": "a" * 64},
+            "analysis_signature": "b" * 64,
+            "profiles": {
+                "short_c1": {
+                    "rps": rps,
+                    "latency_ms": {"p50": 10.0, "p95": p95, "p99": p95 + 5.0, "max": p95 + 10.0},
+                    "ok_under_60s_pct": 100.0,
+                    "status_503_classes": {},
+                    "triton_avg_batch": 1.5,
+                    "peak_memory_mib": {"analyzer": 300.0, "triton": 600.0, "total": 900.0},
+                }
+            },
+            "parity_findings": parity,
+        }
+
+    s1 = {
+        "main_fixed": _vrun("main_fixed", 30.0, 40.0, [[("PERSON", 0, 5)]]),
+        "pr_dynamic": _vrun("pr_dynamic", 120.0, 12.0, [[("PERSON", 0, 5)]]),
+        "pr_fixed_fallback": _vrun("pr_fixed_fallback", 29.0, 41.0, [[("PERSON", 0, 5)]]),
+    }
+    s2 = {
+        "main_fixed": _vrun("main_fixed", 32.0, 38.0, [[("PERSON", 0, 5)]]),
+        "pr_dynamic": _vrun("pr_dynamic", 124.0, 10.0, [[("PERSON", 0, 5)]]),
+        "pr_fixed_fallback": _vrun("pr_fixed_fallback", 31.0, 39.0, [[("PERSON", 0, 5)]]),
+    }
+    agg = bench.aggregate_series([s1, s2], ["short_c1"])
+    assert agg["parity_ok"] is True
+    assert agg["variants"]["pr_dynamic"]["profiles"]["short_c1"]["rps_mean"] == 122.0
+    md = bench.render_markdown_summary(
+        {
+            "environment": {
+                "machine": "x86_64",
+                "processor": "x86_64",
+                "cpu_count": 4,
+                "series": 2,
+                "triton_instances": 2,
+                "analyzer_workers": 1,
+                "concurrency_limit": 2,
+                "queue_limit": 32,
+            },
+            "profile_names": ["short_c1"],
+            "aggregated": agg,
+        }
+    )
+    assert "main_fixed" in md and "pr_dynamic" in md and "pr_fixed_fallback" in md
+
+    # Workflow manual gate check (must never trigger on pull_request/push)
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ner-model-integration.yml").read_text())
+    x86_job = workflow["jobs"]["x86-benchmark"]
+    assert "workflow_dispatch" in x86_job["if"] and "run_x86_benchmark" in x86_job["if"]
+    assert "x86-benchmark" not in workflow["jobs"]["real-model-integration"]["needs"]
 
 
 @pytest.mark.parametrize("status,expected", [

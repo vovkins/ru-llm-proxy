@@ -53,6 +53,19 @@ except ImportError:
     )
 
 try:
+    from model_contract import (
+        DYNAMIC_PADDING_ENV,
+        bucket_sequence_length,
+        parse_dynamic_padding,
+    )
+except ImportError:
+    from presidio.model_contract import (
+        DYNAMIC_PADDING_ENV,
+        bucket_sequence_length,
+        parse_dynamic_padding,
+    )
+
+try:
     from model_profiles import (
         NERModelProfile,
         parse_o_logit_bias,
@@ -560,6 +573,7 @@ class TritonNERRecognizer:
         self, *, model_directory: Path | None = None,
         tokenizer: Any | None = None, model: Any | None = None,
         inference_batch_size: int | None = None,
+        dynamic_padding: bool | None = None,
         profile: NERModelProfile | None = None,
         o_logit_bias: float | None = None,
         span_postprocessing: str | None = None,
@@ -575,6 +589,7 @@ class TritonNERRecognizer:
                 raise ValueError("inference_batch_size must be an integer") from exc
         if not 1 <= inference_batch_size <= 32:
             raise ValueError("inference_batch_size must be between 1 and 32")
+        self._dynamic_padding = parse_dynamic_padding(dynamic_padding)
         self._profile = profile if profile is not None else ACTIVE_PROFILE
         self._boundary_recheck = resolve_recheck(self._profile.name)
         self._backend_settings = resolve_backend()
@@ -609,6 +624,7 @@ class TritonNERRecognizer:
         return {
             "profile": "cpu", "device": "cpu", "precision": "fp32",
             "inference_batch_size": self._inference_batch_size,
+            "dynamic_padding": self._dynamic_padding,
             "model_profile": self._profile.name, "o_logit_bias": self._o_logit_bias,
             "span_postprocessing": self._span_postprocessing,
             "backend": "triton", "boundary_recheck": self._boundary_recheck,
@@ -795,7 +811,12 @@ class TritonNERRecognizer:
         try:
             tokenizer = ContentTokenizer(self.model_directory)
             config = json.loads((self.model_directory / "config.json").read_text())
-            model = TritonModel(self._backend_settings, manifest, config)
+            model = TritonModel(
+                self._backend_settings,
+                manifest,
+                config,
+                dynamic_padding=self._dynamic_padding,
+            )
             self._validate_runtime_components(tokenizer, model)
             if len(tokenizer) != config["vocab_size"]:
                 raise NERConfigurationError("Tokenizer vocabulary does not match model config")
@@ -2104,7 +2125,12 @@ class TritonNERRecognizer:
         maximum_length = max(len(item) for item in prepared_batches)
         if maximum_length > MAX_CONTENT_TOKENS + 2:
             raise NERConfigurationError('Triton window exceeds content-token contract')
-        maximum_length = MAX_CONTENT_TOKENS + 2
+        if self._dynamic_padding:
+            maximum_length = bucket_sequence_length(
+                maximum_length, MAX_CONTENT_TOKENS + 2
+            )
+        else:
+            maximum_length = MAX_CONTENT_TOKENS + 2
         padded_ids = []
         padded_attention = []
         padded_token_types = []

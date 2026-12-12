@@ -149,7 +149,7 @@ def test_loader_uses_only_verified_tokenizer_and_triton(monkeypatch, tmp_path):
     from presidio.ner import triton_recognizer as module
     from presidio.tests.test_ner import FakeTokenizer
     model, state = fixture_model()
-    monkeypatch.setattr("presidio.ner.triton_model.TritonModel", lambda *_args: model)
+    monkeypatch.setattr("presidio.ner.triton_model.TritonModel", lambda *_args, **_kwargs: model)
     (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 3}))
     monkeypatch.setattr(module, "load_and_verify_runtime_artifact", lambda _path: SimpleNamespace(
         model_id=PROFILES["tiny2"].model_id, revision=PROFILES["tiny2"].revision,
