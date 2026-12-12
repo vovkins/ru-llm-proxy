@@ -65,6 +65,8 @@
 
 Параметры Make не записываются в `.env`, кроме явно выбранного режима защиты.
 Порядок запуска и переключения — в [deployment.md](deployment.md).
+Для обновления LiteLLM 1.98.0 до 1.111.0 см.
+[миграцию PostgreSQL LiteLLM](deployment.md#миграция-postgresql-litellm).
 Для действующей установки: [обновление с v0.6.2](deployment.md#обновление-с-v062-до-v070).
 Переход production 4/2 на 24/12 описан [отдельно](deployment.md#переход-production-с-v050-на-v060).
 
