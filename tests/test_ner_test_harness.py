@@ -1375,9 +1375,9 @@ def test_ner_ci_suites_are_independent_without_relaxing_either_gate():
     assert report["with"]["path"] == "tmp/ner-integration/*.json"
 
 
-def test_dynamic_padding_matrix_checks_enforce_all_invariants():
-    import dynamic_padding_checks as dpc
-    from presidio.model_contract import SEQUENCE_LENGTH
+@pytest.fixture
+def dynamic_padding_mode_reports():
+    from presidio.model_contract import DYNAMIC_PADDING_BUCKETS, SEQUENCE_LENGTH
 
     findings = {"short_identity": [["PERSON", 7, 18]]}
     smoke_findings = {"short": [["PERSON", 7, 18]]}
@@ -1394,7 +1394,7 @@ def test_dynamic_padding_matrix_checks_enforce_all_invariants():
             "analyze_findings": findings,
         }
 
-    valid = {
+    return {
         "static_fixed": _mode(
             "static_fixed",
             artifact_dyn=False,
@@ -1410,7 +1410,7 @@ def test_dynamic_padding_matrix_checks_enforce_all_invariants():
             client_dyn=True,
             sha="b" * 64,
             sig="2" * 64,
-            seqs=[32, 64, 128, 256, SEQUENCE_LENGTH],
+            seqs=sorted({SEQUENCE_LENGTH, *(b for b in DYNAMIC_PADDING_BUCKETS if b <= SEQUENCE_LENGTH)}),
             dims=-1,
         ),
         "dynamic_fixed_fallback": _mode(
@@ -1423,6 +1423,13 @@ def test_dynamic_padding_matrix_checks_enforce_all_invariants():
             dims=-1,
         ),
     }
+
+
+def test_dynamic_padding_matrix_checks_enforce_all_invariants(dynamic_padding_mode_reports):
+    import dynamic_padding_checks as dpc
+    from presidio.model_contract import SEQUENCE_LENGTH
+
+    valid = dynamic_padding_mode_reports
     summary = dpc.verify_mode_matrix(valid)
     assert summary["parity_verified"] is True
     assert summary["distinct_cache_signatures"] == 3
@@ -1432,9 +1439,9 @@ def test_dynamic_padding_matrix_checks_enforce_all_invariants():
     bad_seqs = {k: dict(v) for k, v in valid.items()}
     bad_seqs["dynamic_dynamic"] = dict(
         valid["dynamic_dynamic"],
-        smoke={"sequence_lengths": [SEQUENCE_LENGTH], "findings": smoke_findings},
+        smoke={**valid["dynamic_dynamic"]["smoke"], "sequence_lengths": [SEQUENCE_LENGTH]},
     )
-    with pytest.raises(AssertionError, match="multiple buckets"):
+    with pytest.raises(AssertionError, match="expected sequence lengths"):
         dpc.verify_mode_matrix(bad_seqs)
 
     # Must reject identical cache signatures between dynamic and fixed fallback.
@@ -1460,6 +1467,24 @@ def test_dynamic_padding_matrix_checks_enforce_all_invariants():
     )
     with pytest.raises(AssertionError, match="Entity parity mismatch"):
         dpc.verify_mode_matrix(bad_parity)
+
+
+def test_dynamic_padding_matrix_requires_every_bucket(dynamic_padding_mode_reports):
+    import dynamic_padding_checks as dpc
+
+    reports = dynamic_padding_mode_reports
+    reports["dynamic_dynamic"]["smoke"]["sequence_lengths"].remove(128)
+    with pytest.raises(AssertionError, match="expected sequence lengths"):
+        dpc.verify_mode_matrix(reports)
+
+
+def test_dynamic_padding_matrix_requires_distinct_fixed_signatures(dynamic_padding_mode_reports):
+    import dynamic_padding_checks as dpc
+
+    reports = dynamic_padding_mode_reports
+    reports["dynamic_fixed_fallback"]["analysis_signature"] = reports["static_fixed"]["analysis_signature"]
+    with pytest.raises(AssertionError, match="distinct analysis_signature"):
+        dpc.verify_mode_matrix(reports)
 
 
 def test_dynamic_padding_mask_chat_requires_exact_text_restoration(monkeypatch):
@@ -1497,7 +1522,15 @@ def test_dynamic_padding_mask_chat_requires_exact_text_restoration(monkeypatch):
         dpc._check_mask_chat("http://mask", "http://cap", source_text, values)
 
 
-def test_dynamic_padding_json_arguments_use_input_kind_and_tool_call_block(monkeypatch):
+@pytest.mark.parametrize(
+    "error_body",
+    [
+        {"error": {"code": "pii_blocked"}},
+        {"error": {"code": "422", "message": "Request contains personal data and was blocked by PII policy."}},
+    ],
+    ids=["structured-pii-code", "litellm-422-wrapper"],
+)
+def test_dynamic_padding_json_arguments_use_input_kind_and_tool_call_block(monkeypatch, error_body):
     import dynamic_padding_checks as dpc
 
     json_case = next(c for c in dpc.ANALYZE_CORPUS if c["id"] == "json_args")
@@ -1527,7 +1560,7 @@ def test_dynamic_padding_json_arguments_use_input_kind_and_tool_call_block(monke
 
     def fake_block_http(method, url, payload=None, **_kwargs):
         captured_block.update(method=method, url=url, payload=payload)
-        return 422, {"error": "blocked"}
+        return 422, error_body
 
     monkeypatch.setattr(dpc, "_http_json", fake_block_http)
     dpc._check_block_json_tool_args("http://block", "http://cap")
@@ -1541,6 +1574,24 @@ def test_dynamic_padding_json_arguments_use_input_kind_and_tool_call_block(monke
         lambda _url: {"provider_requests": 1, "provider_saw_canary": False},
     )
     with pytest.raises(RuntimeError, match="reached provider"):
+        dpc._check_block_json_tool_args("http://block", "http://cap")
+
+
+def test_dynamic_padding_block_rejects_422_from_final_leak_policy(monkeypatch):
+    import dynamic_padding_checks as dpc
+
+    monkeypatch.setattr(dpc, "_reset_capture", lambda _url: None)
+    monkeypatch.setattr(
+        dpc,
+        "_read_capture",
+        lambda _url: {"provider_requests": 0, "provider_saw_canary": False},
+    )
+    monkeypatch.setattr(
+        dpc,
+        "_http_json",
+        lambda *_a, **_k: (422, {"error": {"code": "final_payload_leak_check_blocked"}}),
+    )
+    with pytest.raises(RuntimeError, match="pii_blocked"):
         dpc._check_block_json_tool_args("http://block", "http://cap")
 
 

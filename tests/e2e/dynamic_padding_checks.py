@@ -35,6 +35,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
 
 import model_smoke
+from check_path_span_proxy import _is_pii_blocked_error
 from ner_test_support import (
     IMAGE_TAGS,
     docker,
@@ -43,7 +44,7 @@ from ner_test_support import (
     interruption,
     write_report,
 )
-from presidio.model_contract import SEQUENCE_LENGTH, reject_removed_settings
+from presidio.model_contract import DYNAMIC_PADDING_BUCKETS, SEQUENCE_LENGTH, reject_removed_settings
 
 MASTER_KEY = "sk-test-master"
 COMPOSE_FILE = ROOT / "tests/e2e/docker-compose.ner-proxy.yml"
@@ -391,6 +392,8 @@ def _check_block_payload(
     )
     if status != 422:
         raise RuntimeError(f"BLOCK request expected 422, got {status}")
+    if not _is_pii_blocked_error(body):
+        raise RuntimeError("BLOCK request expected a pii_blocked response")
     serialized = json.dumps(body, ensure_ascii=False)
     if any(value in serialized for value in values):
         raise RuntimeError("BLOCK response leaked raw protected values")
@@ -591,19 +594,16 @@ def verify_mode_matrix(mode_reports: dict[str, dict]) -> dict:
     assert static_fixed["smoke"]["sequence_lengths"] == [SEQUENCE_LENGTH]
     assert dyn_fixed["smoke"]["sequence_lengths"] == [SEQUENCE_LENGTH]
     dyn_seqs = dyn_dyn["smoke"]["sequence_lengths"]
-    assert len(dyn_seqs) >= 3 and any(s < SEQUENCE_LENGTH for s in dyn_seqs), (
-        f"dynamic mode must exercise multiple buckets shorter than {SEQUENCE_LENGTH}, got {dyn_seqs}"
+    expected_dyn_seqs = sorted(
+        {length for length in DYNAMIC_PADDING_BUCKETS if length <= SEQUENCE_LENGTH} | {SEQUENCE_LENGTH}
     )
-    assert SEQUENCE_LENGTH in dyn_seqs, (
-        f"dynamic mode must also exercise full-window {SEQUENCE_LENGTH}, got {dyn_seqs}"
+    assert sorted(dyn_seqs) == expected_dyn_seqs, (
+        f"dynamic mode expected sequence lengths {expected_dyn_seqs}, got {dyn_seqs}"
     )
 
-    # Cache signatures must separate dynamic from fixed modes.
-    assert dyn_dyn["analysis_signature"] != static_fixed["analysis_signature"], (
-        "dynamic and static fixed must have different analysis_signature"
-    )
-    assert dyn_dyn["analysis_signature"] != dyn_fixed["analysis_signature"], (
-        "dynamic and fixed fallback on the same artifact must have different analysis_signature"
+    distinct_signatures = {report["analysis_signature"] for report in mode_reports.values()}
+    assert len(distinct_signatures) == len(required), (
+        "all three modes must have distinct analysis_signature values"
     )
 
     # Exact cross-mode parity of classes, boundaries, and coverage.
@@ -624,13 +624,7 @@ def verify_mode_matrix(mode_reports: dict[str, dict]) -> dict:
     return {
         "reused_dynamic_onnx_sha256": dyn_dyn["onnx_sha256"],
         "static_onnx_sha256": static_fixed["onnx_sha256"],
-        "distinct_cache_signatures": len(
-            {
-                static_fixed["analysis_signature"],
-                dyn_dyn["analysis_signature"],
-                dyn_fixed["analysis_signature"],
-            }
-        ),
+        "distinct_cache_signatures": len(distinct_signatures),
         "dynamic_sequence_lengths": dyn_seqs,
         "parity_verified": True,
     }
