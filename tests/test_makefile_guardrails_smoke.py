@@ -17,7 +17,7 @@ class GuardrailsSmokeMakefileTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.makefile = Path("Makefile").read_text(encoding="utf-8")
-        cls.readme = Path("README.md").read_text(encoding="utf-8")
+        cls.readme = Path("docs/README.md").read_text(encoding="utf-8")
         cls.monitoring = Path("docs/monitoring.md").read_text(encoding="utf-8")
         cls.architecture = Path("docs/architecture.md").read_text(encoding="utf-8")
         match = re.search(

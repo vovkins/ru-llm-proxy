@@ -56,13 +56,13 @@ def test_optional_provider_examples_are_separate_from_default_config():
     optional = (
         ROOT / "examples" / "litellm-config.optional-providers.yaml"
     ).read_text(encoding="utf-8")
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    index = (ROOT / "docs/README.md").read_text(encoding="utf-8")
     examples = (ROOT / "docs" / "examples.md").read_text(encoding="utf-8")
     configuration = (ROOT / "docs" / "configuration.md").read_text(encoding="utf-8")
 
     assert "openai/<validated-openai-model-id>" in optional
     assert "anthropic/<validated-anthropic-model-id>" in optional
-    assert "examples/litellm-config.optional-providers.yaml" in readme
+    assert "examples/litellm-config.optional-providers.yaml" in index
     assert "examples/litellm-config.optional-providers.yaml" in examples
     assert "`OPENAI_API_KEY` | Пусто" in configuration
     assert "`ANTHROPIC_API_KEY` | Пусто" in configuration

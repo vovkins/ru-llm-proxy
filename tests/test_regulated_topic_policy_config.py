@@ -92,7 +92,7 @@ def test_docs_explain_regulated_topic_policy_boundaries():
         ), path
         assert "исход" in text, path
 
-    assert "REGULATED_TOPIC_POLICY_MODE" in docs["README.md"]
+    assert "REGULATED_TOPIC_POLICY_MODE" in (ROOT / "docs/protection/README.md").read_text()
     assert "docs/compliance.md" in docs["README.md"]
 
 

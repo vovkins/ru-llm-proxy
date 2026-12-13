@@ -74,8 +74,10 @@ def test_docs_define_compliance_gate_boundaries():
     monitoring = (ROOT / "docs" / "monitoring.md").read_text()
     compliance = (ROOT / "docs" / "compliance.md").read_text()
 
-    for text in (readme, monitoring):
-        assert "docs/compliance.md" in text
+    assert "docs/compliance.md" in readme
+    index = (ROOT / "docs/README.md").read_text()
+    for text in (index, monitoring):
+        assert "compliance.md" in text
         assert "test-egress-security" in text
         assert "test-observability-gates" in text
 

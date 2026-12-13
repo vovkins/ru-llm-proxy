@@ -89,7 +89,7 @@ def test_docs_document_final_payload_leak_check():
     monitoring = (ROOT / "docs" / "monitoring.md").read_text()
     litellm_config = (ROOT / "litellm-config.yaml").read_text()
 
-    assert "FINAL_PAYLOAD_LEAK_CHECK_MODE" in readme
+    assert "FINAL_PAYLOAD_LEAK_CHECK_MODE" in (ROOT / "docs/protection/README.md").read_text()
     assert "docs/examples.md" in readme
 
     for text in (examples, monitoring):

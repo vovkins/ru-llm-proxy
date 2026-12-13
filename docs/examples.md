@@ -5,6 +5,9 @@
 [configuration.md](configuration.md), правила выдачи ключей — в
 [admin-access.md](admin-access.md).
 
+Выберите [API и способ передачи истории](api.md). Примеры с `/v1` вызывают
+внешнюю модель и могут расходовать квоту. Обращения к Analyzer не вызывают LLM.
+
 ## Подготовка
 
 ```bash
@@ -104,7 +107,7 @@ curl -s "$API_URL/v1/messages" \
     "messages": [{"role":"user","content":"Скажи короткое приветствие"}]
   }' | jq
 
-MESSAGES_MODEL=<validated-messages-alias> \
+MESSAGES_MODEL=anthropic-example-standard \
   make client-auth-smoke STACK=litellm-presidio
 ```
 

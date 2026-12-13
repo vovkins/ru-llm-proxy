@@ -76,7 +76,8 @@ def test_docs_explain_synthetic_pii_allowlist_boundaries():
         assert "промышлен" in text.lower(), path
         assert "synthetic/test" in text.lower() or "синтетическ" in text.lower(), path
 
-    assert "Список разрешённых синтетических тестовых персональных данных" in docs["README.md"]
+    assert "docs/configuration.md" in docs["README.md"]
+    assert "SYNTHETIC_PII_ALLOWLIST_MODE=off" in docs["docs/compliance.md"]
     assert "example.test" in docs["docs/examples.md"]
     assert "^.*$" in docs["docs/examples.md"]
 
