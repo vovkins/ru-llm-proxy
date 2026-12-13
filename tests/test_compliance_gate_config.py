@@ -97,8 +97,11 @@ def test_docs_define_compliance_gate_boundaries():
         "policy_result",
         "redaction_count",
         "error_code",
-        "#29",
-        "#31",
+        "request_id",
+        "text_field_index",
+        "gateway_guardrail_request_shape",
+        "presidio_analyzer_phase",
+        "presidio_ner_inference",
     ):
         assert required in compliance
 

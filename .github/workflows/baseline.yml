@@ -22,7 +22,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install lightweight validation dependencies
-        run: python -m pip install --upgrade pip pyyaml pytest "regex>=2026.1,<2027"
+        run: python -m pip install --upgrade pip -r tests/requirements-static.txt
 
       - name: Validate shell syntax
         run: |
