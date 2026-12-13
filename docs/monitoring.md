@@ -657,7 +657,7 @@ SSO/обратного прокси для `/ui` и Admin API, штатные ж
 запросов.
 
 ```bash
-make guardrails-list
+make guardrails-list STACK=litellm-presidio
 make guardrails-smoke STACK=litellm-presidio
 ```
 
@@ -730,6 +730,10 @@ Read-only администратор не смог изменить настро
 
 ## Обновление LiteLLM
 
+Администратору: [обновление по версии](upgrades/README.md), включая
+[миграцию PostgreSQL LiteLLM](deployment.md#миграция-postgresql-litellm).
+Ниже приведён список для разработчика, меняющего версию зависимости.
+
 Основа LiteLLM закреплена по версии `1.111.0` и SHA-256 в
 `litellm/Dockerfile`; тестовые зависимости и образы используют ту же версию.
 Перед обновлением измените тег и digest в Dockerfile и тестовых Compose-файлах,
@@ -758,7 +762,8 @@ make update-litellm STACK=litellm-presidio
 7. Проверить `make test-final-leak-proxy`.
 8. Проверить `make routing-smoke STACK=litellm-presidio`.
 9. Выполнить `make monitor-smoke STACK=litellm-presidio` и запрос с PII.
-10. Если есть регрессия, вернуть прежний тег или digest и пересоздать `litellm`.
+10. При регрессии оставьте вход закрытым. [Проверьте совместимость схемы БД](upgrades/README.md#до-и-после-работ)
+    перед возвратом версии: один старый образ не отменяет миграции.
 
 Изменения `presidio/Dockerfile` или зависимостей Analyzer требуют `make build`;
 изменения `.env` или `litellm-config.yaml` — пересоздания соответствующего

@@ -84,10 +84,8 @@ make health STACK=litellm-presidio
 `TOPOLOGY=production` включает CPU-пул из двух LiteLLM, 24 Analyzer и 12 Triton через
 тот же Nginx. Выбор BLOCK/MASK, ресурсы и переключение описаны в
 [руководстве по развёртыванию](docs/deployment.md).
-Для действующей установки используйте [обновление с v0.6.2 до v0.7.0](docs/deployment.md#обновление-с-v062-до-v070),
-с подключением второго узла по необходимости и отдельным откатом версии.
-[Переход с v0.5.0 на production 24/12](docs/deployment.md#переход-production-с-v050-на-v060)
-сохранён как инструкция для прежнего профиля.
+Для действующей установки сначала [выберите процедуру обновления](docs/upgrades/README.md).
+Инструкции в `main` могут отличаться от опубликованного выпуска.
 
 Первая сборка скачивает `ru_core_news_sm` и закреплённую ревизию
 `Katerina-Bir/rubert-tiny2-secret-detection`; веса занимают около 116 МБ. Во время
@@ -110,8 +108,16 @@ make virtual-key-create STACK=litellm-presidio \
   KEY_ALIAS=local-client MODELS=standard,zai DURATION=30d
 ```
 
+Команда печатает строку `RU_LLM_PROXY_TOKEN=...`, но не задаёт переменную
+в текущей оболочке. В Bash введите только значение после `=`. Следующий запрос
+с синтетическими данными обращается к внешней модели и расходует квоту.
+
 ```bash
-curl http://localhost:4000/v1/chat/completions \
+read -rs -p "Ключ прокси: " RU_LLM_PROXY_TOKEN
+printf '\n'
+export RU_LLM_PROXY_TOKEN
+: "${RU_LLM_PROXY_TOKEN:?Введите пользовательский ключ}"
+curl --fail-with-body http://localhost:4000/v1/chat/completions \
   -H "Authorization: Bearer $RU_LLM_PROXY_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -121,6 +127,9 @@ curl http://localhost:4000/v1/chat/completions \
     ]
   }'
 ```
+
+При успешном запросе ожидайте HTTP 200 и текст в `choices[0].message.content`.
+В режиме BLOCK найденные данные приводят к 422 до вызова провайдера.
 
 `LITELLM_MASTER_KEY` предназначен только для администрирования. Не передавайте
 его пользователям и клиентским приложениям. Дополнительные запросы приведены в

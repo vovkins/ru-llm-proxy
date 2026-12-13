@@ -758,9 +758,10 @@ def test_production_upgrade_guide_covers_existing_installation_without_reset():
                      "make build STACK=", "make restart STACK=", "make health STACK=",
                      "make metrics STACK=", "повторные `setup`, OAuth-вход и `down -v` не требуются"):
         assert fragment in migration
-    anchor = "deployment.md#переход-production-с-v050-на-v060"
+    catalog = (ROOT / "docs/upgrades/README.md").read_text()
+    assert "deployment.md#переход-production-с-v050-на-v060" in catalog
     for name in ("README.md", "docs/air-gapped.md", "docs/codex-lb.md", "docs/configuration.md"):
-        assert anchor in (ROOT / name).read_text()
+        assert "upgrades/README.md" in (ROOT / name).read_text()
 
 
 def test_deployment_docs_do_not_recommend_replaying_analyzer_503():

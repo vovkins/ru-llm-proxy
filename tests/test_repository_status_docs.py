@@ -150,3 +150,30 @@ def test_tiny2_current_status_preserves_owner_acceptance_and_limits():
     coverage = (ROOT / "docs/research/ner-migration-test-coverage.md").read_text(encoding="utf-8")
     assert "Владелец принял переход" in coverage
     assert "18 отклонений" in coverage and "20 известных ухудшений покрытия" in coverage
+
+
+def test_current_entry_points_distinguish_release_and_topology():
+    catalog = (ROOT / "docs/upgrades/README.md").read_text()
+    assert "releases/latest" in catalog
+    assert "deployment.md#миграция-postgresql-litellm" in catalog
+    assert "deployment.md#возврат-к-одному-узлу" in catalog
+    assert "Старый образ не откатывает схему БД" in catalog
+    monitoring = (ROOT / "docs/monitoring.md").read_text()
+    assert "вернуть прежний тег или digest и пересоздать" not in monitoring
+    assert "глобальный обзор" in monitoring
+    assert "metadata.error_information" in monitoring
+
+
+def test_getting_started_and_recovery_contracts():
+    readme = (ROOT / "README.md").read_text()
+    assert readme.index("RU_LLM_PROXY_TOKEN:?") < readme.index("Authorization: Bearer")
+    for name in ("examples.md", "monitoring.md"):
+        assert "make guardrails-list" not in (ROOT / "docs" / name).read_text().splitlines()
+    clients = (ROOT / "docs/clients/README.md").read_text()
+    assert "GLM" in clients and "previous_response_id" in clients
+    assert "Базовый состав требует добавленной модели" not in clients
+    architecture = (ROOT / "docs/architecture.md").read_text()
+    assert "A+B" in architecture
+    assert "резервное правило" in architecture
+    assert "Неоднозначная граница конкретного текста отклоняет" not in architecture
+    assert "30 с в functional и 45 с в production" in (ROOT / ".env.example").read_text()

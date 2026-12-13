@@ -67,13 +67,12 @@
 Порядок запуска и переключения — в [deployment.md](deployment.md).
 Для обновления LiteLLM 1.98.0 до 1.111.0 см.
 [миграцию PostgreSQL LiteLLM](deployment.md#миграция-postgresql-litellm).
-Для действующей установки: [обновление с v0.6.2](deployment.md#обновление-с-v062-до-v070).
-Переход production 4/2 на 24/12 описан [отдельно](deployment.md#переход-production-с-v050-на-v060).
+Другие переходы: [выбор инструкции по версии](upgrades/README.md).
 
 | Параметр | По умолчанию | Допустимые значения | На что влияет |
 | --- | --- | --- | --- |
 | `STACK` | Требуется для команд стенда | `litellm-presidio`, `litellm-presidio-codex-lb` | Выбирает состав; второй включает первый и добавляет codex-lb с его базой |
-| `TOPOLOGY` | `functional` | `functional`, `production` | Один экземпляр или CPU-пул на одном сервере |
+| `TOPOLOGY` | `functional` | `functional`, `production` | По одной реплике или CPU-пул (один узел либо роли primary/compute) |
 | `ENV_FILE` | `.env` | Путь к файлу | Источник секретов и настроек Compose |
 | `TOPOLOGY_ENV` | Пусто | Путь к файлу | Переопределяет только ресурсы и количества из production-пресета; в functional запрещён |
 | `STACK_START_TIMEOUT` | `180` | Положительное целое, секунд | Ожидание готовности каждого этапа запуска |
