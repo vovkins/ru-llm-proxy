@@ -747,9 +747,8 @@ def test_documentation_and_mock_gate_cover_context_contract():
 
 
 def test_production_upgrade_guide_covers_existing_installation_without_reset():
-    doc = (ROOT / "docs/deployment.md").read_text()
-    migration = doc.split("#### Переход production с v0.5.0 на v0.6.0", 1)[1].split(
-        "### Возврат к предыдущему выпуску", 1)[0]
+    doc = (ROOT / "docs/upgrades/history.md").read_text()
+    migration = doc.split("## Переход production с v0.5.0 на v0.6.0", 1)[1].split("\n## ", 1)[0]
     for fragment in ("4 по 2 CPU / 4 GiB", "24 по 1 CPU / 2 GiB",
                      "2 по 2 CPU / 2 GiB", "12 по 2 CPU / 4 GiB", "32 / 45 с",
                      "git switch --detach v0.6.0", "TOPOLOGY_ENV",
@@ -759,7 +758,7 @@ def test_production_upgrade_guide_covers_existing_installation_without_reset():
                      "make metrics STACK=", "повторные `setup`, OAuth-вход и `down -v` не требуются"):
         assert fragment in migration
     catalog = (ROOT / "docs/upgrades/README.md").read_text()
-    assert "deployment.md#переход-production-с-v050-на-v060" in catalog
+    assert "history.md#переход-production-с-v050-на-v060" in catalog
     for name in ("README.md", "docs/air-gapped.md", "docs/codex-lb.md", "docs/configuration.md"):
         assert "upgrades/README.md" in (ROOT / name).read_text()
 

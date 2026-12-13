@@ -19,4 +19,4 @@
 | Секреты | [Пароли из знаков](../password-punctuation.md), [политики Base64](../base64-logistic.md), [дополнительный обработчик env](../env-assignment-masking-local.md) |
 | Замены | [Словарные подстановки](../configuration.md#словарные-подстановки), [коллизии](../dictionary-collision-resolution.md), [поток и инструменты Messages](../anthropic-restoration.md) |
 
-[Что доказывают тесты](../compliance.md) · [Ограничения доступа к журналам](../monitoring.md#доступ-к-monitor-и-logs)
+[Что доказывают тесты](../compliance.md) · [Ограничения доступа к журналам](../admin-access.md#доступ-к-monitor-и-logs)

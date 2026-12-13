@@ -144,10 +144,9 @@ class GuardrailsSmokeMakefileTest(unittest.TestCase):
         self.assertIn("принадлежащих проверке Redis-сопоставлений", self.monitoring)
         self.assertIn("docker compose exec -T redis", self.monitoring)
         self.assertIn("CURL_CONNECT_TIMEOUT", self.monitoring)
-        checklist = self.monitoring.split(
+        checklist = Path("docs/upgrades/litellm.md").read_text(encoding="utf-8").split(
             "Минимальный проверочный список обновления:", 1
         )[1]
-        checklist = checklist.split("## Ссылки", 1)[0]
         self.assertIn("локальном окружении Docker Compose", checklist)
         self.assertIn("`make guardrails-smoke STACK=litellm-presidio`", checklist)
         self.assertLess(

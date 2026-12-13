@@ -5,7 +5,7 @@
 русскоязычном тексте и аргументах инструментов. Пользователь получает свой
 ключ с лимитами, ключи провайдеров остаются на сервере.
 
-[Подключить клиент](docs/clients/README.md) · [Установить в production](docs/deployment.md) · [Обновить](docs/upgrades/README.md) · [Разобрать 503](docs/monitoring.md#разбор-всплеска-и-http-503) · [Все руководства](docs/README.md)
+[Подключить клиент](docs/clients/README.md) · [Установить в production](docs/deployment.md) · [Обновить](docs/upgrades/README.md) · [Разобрать 503](docs/troubleshooting.md#разбор-всплеска-и-http-503) · [Все руководства](docs/README.md)
 
 ## Как это работает
 

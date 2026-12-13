@@ -8,8 +8,8 @@
 
 | Задача | Где смотреть |
 | --- | --- |
-| Поменять состав серверов без смены версии | [Подключить B](../deployment.md#подключение-b-к-работающему-production) или [вернуть один узел](../deployment.md#возврат-к-одному-узлу) |
-| Обновить только LiteLLM с 1.98.0 до 1.111.0 в этой ветке | [Миграция PostgreSQL на шлюзе](../deployment.md#миграция-postgresql-litellm) |
+| Поменять состав серверов без смены версии | [Подключить B](../two-node.md#подключение-b-к-работающему-production) или [вернуть один узел](../two-node.md#возврат-к-одному-узлу) |
+| Обновить только LiteLLM с 1.98.0 до 1.111.0 в этой ветке | [Миграция PostgreSQL на шлюзе](litellm.md) |
 | Обновить только пул подписок | [Копия БД и ключа шифрования codex-lb](../codex-lb.md#резервное-копирование), [обновление](../codex-lb.md#обновление) |
 | Вернуть выпуск приложения | [Проверить совместимость всего комплекта](../deployment.md#возврат-к-предыдущему-выпуску) и условия конкретного перехода |
 
@@ -24,10 +24,11 @@
 | v0.7.5 | [v0.7.6](https://github.com/vovkins/ru-llm-proxy/releases/tag/v0.7.6): пересоздание шлюзов с прежним образом относится только к этому переходу |
 | v0.7.4 | [v0.7.5](https://github.com/vovkins/ru-llm-proxy/releases/tag/v0.7.5) |
 | v0.7.3 | [v0.7.4](https://github.com/vovkins/ru-llm-proxy/releases/tag/v0.7.4) |
-| v0.7.2 | [v0.7.3](https://github.com/vovkins/ru-llm-proxy/releases/tag/v0.7.3): [Redis mapping v4 и активные диалоги](../deployment.md#обновление-с-v072-redis-mapping-v4) |
+| v0.7.2 | [v0.7.3](https://github.com/vovkins/ru-llm-proxy/releases/tag/v0.7.3): [Redis mapping v4 и активные диалоги](history.md#обновление-с-v072-redis-mapping-v4) |
 | v0.7.0 или v0.7.1 | [v0.7.1](https://github.com/vovkins/ru-llm-proxy/releases/tag/v0.7.1), затем [v0.7.2](https://github.com/vovkins/ru-llm-proxy/releases/tag/v0.7.2) |
-| v0.6.2 | [v0.7.0 на одном сервере](../deployment.md#обновление-с-v062-до-v070), [обратный переход](../deployment.md#откат-версии-на-v062) |
-| v0.5.0 | [v0.6.0: смена ресурсов production](../deployment.md#переход-production-с-v050-на-v060) |
+| v0.6.2 | [v0.7.0 на одном сервере](history.md#обновление-с-v062-до-v070), [обратный переход](history.md#откат-версии-на-v062) |
+| v0.6.1 | [v0.6.2: обновление всех реплик](history.md#исправления-v061-и-v062) |
+| v0.5.0 | [v0.6.0: смена ресурсов production](history.md#переход-production-с-v050-на-v060) |
 
 ## До и после работ
 

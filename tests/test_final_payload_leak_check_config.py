@@ -113,6 +113,7 @@ def test_docs_document_final_payload_leak_check():
     assert "присваиваний секретов в стиле `.env`" in examples
     assert "откатывает маскированный текст" in architecture
     assert "ключевые вопросы" in monitoring
-    assert "При регрессии оставьте вход закрытым" in monitoring
-    assert "совместимость схемы БД" in monitoring
+    upgrade = (ROOT / "docs/upgrades/litellm.md").read_text()
+    assert "При регрессии оставьте вход закрытым" in upgrade
+    assert "совместимость схемы БД" in upgrade
     assert "grep -E '^(litellm_|ru_)'" in examples
