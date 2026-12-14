@@ -249,10 +249,7 @@ def verify_window_edge_geometry(
     boundary_search_tokens: int = 64,
 ) -> dict[str, object]:
     """Verify WINDOW_EDGE_NOTE places target_value strictly across Window 0's end boundary."""
-    presidio_dir = str(ROOT / "presidio")
-    if presidio_dir not in sys.path:
-        sys.path.insert(0, presidio_dir)
-    from presidio.ner.triton_recognizer import plan_token_windows
+    from presidio.ner.text_processing import plan_token_windows
 
     encoded = tokenizer(WINDOW_EDGE_NOTE)
     offsets = encoded["offset_mapping"]
