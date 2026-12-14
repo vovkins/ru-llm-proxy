@@ -225,7 +225,7 @@ async def test_profile_timeout_reaches_router_and_owned_http_client(manager, api
         timeout=config['router_settings']['timeout'], num_retries=0)
     try:
         for streaming in (False, True):
-            assert router._get_timeout({'stream': streaming}, {}) == 600
+            assert router._core_deployment_call_timeout({'stream': streaming}) == 600
         kwargs = {'model': 'test', 'stream': True,
                   'litellm_metadata': {upstream.TRANSPORT_ID: 'timeout-server-id'}}
         stream = await (router.acompletion(messages=[{'role': 'user', 'content': 'safe'}], **kwargs)
@@ -443,10 +443,11 @@ async def test_stock_responses_to_chat_bridge_protects_inner_chat_transport(
         else:
             assert not error
             if mode != "cancel":
-                # The stock bridge maps a real Chat length finish to completed too.
-                # This proves terminal transport evidence, not an untruncated answer.
-                assert events[-1]["type"] == "response.completed"
-                assert events[-1]["response"]["status"] == ("incomplete" if mode == "length" else "completed")
+                # LiteLLM 1.111 preserves the semantically accurate terminal
+                # envelope; transport evidence still says nothing about completeness.
+                kind = "incomplete" if mode == "length" else "completed"
+                assert events[-1]["type"] == "response." + kind
+                assert events[-1]["response"]["status"] == kind
     finally:
         await value.close_request("bridge-server-id")
         litellm.callbacks = before
@@ -767,19 +768,28 @@ async def test_stock_chat_to_responses_bridge_keeps_transport_protection(manager
     router = litellm.Router(model_list=[{"model_name": "test", "litellm_params": {
         "model": "openai/gpt-5.6-luna", "api_base": "http://test.invalid/v1", "api_key": "synthetic-test", "max_retries": 0}}], num_retries=0)
     try:
-        stream = await router.acompletion(model="test", stream=True, messages=[{"role": "user", "content": "safe"}],
-            litellm_metadata={upstream.TRANSPORT_ID: "a"})
+        stream = None
         if mode in {"eof", "partial"}:
             events, error = [], None
             try:
+                # LiteLLM 1.111 may read the first outward chunk before
+                # returning from acompletion, so acquisition belongs here too.
+                stream = await router.acompletion(
+                    model="test", stream=True, messages=[{"role": "user", "content": "safe"}],
+                    litellm_metadata={upstream.TRANSPORT_ID: "a"})
                 async for event in stream:
                     events.append(event)
             except Exception as exc:
                 error = exc
             assert error and not any(c.finish_reason for event in events for c in event.choices)
-        elif mode != "cancel":
-            assert [event async for event in stream]
-        await stream.aclose()
+        else:
+            stream = await router.acompletion(
+                model="test", stream=True, messages=[{"role": "user", "content": "safe"}],
+                litellm_metadata={upstream.TRANSPORT_ID: "a"})
+            if mode != "cancel":
+                assert [event async for event in stream]
+        if stream is not None:
+            await stream.aclose()
         assert requests[0].url.path.endswith("/responses")
         await value.close_request("a")
         assert wires and all(w.closed == 1 for w in wires)
@@ -810,9 +820,16 @@ async def test_stock_router_requires_all_requested_choices_to_finish(manager, co
             events = [event async for event in protected]
             assert events
         else:
-            with pytest.raises(IncompleteUpstreamStream, match="done_without_terminal"):
+            with pytest.raises(litellm.APIConnectionError) as caught:
                 async for event in protected:
                     events.append(event)
+            chain = []
+            current = caught.value
+            while current is not None:
+                chain.append(current)
+                current = current.__cause__ or current.__context__
+            assert any(isinstance(error, IncompleteUpstreamStream)
+                       and error.reason == "done_without_terminal" for error in chain)
             assert not any(c.index == 1 and c.finish_reason for event in events for c in event.choices)
         await stream.aclose()
         await value.close_request("a")

@@ -32,6 +32,9 @@ ZCode.
 
 ## Проверка
 
+Сначала выполните [тест подключения](README.md#проверка-подключения) в ZCode.
+На сервере администратор может дополнительно проверить авторизацию и маскирование:
+
 ```bash
 CHAT_MODEL=glm-5.3-flash make client-auth-smoke STACK=litellm-presidio
 CHAT_MODEL=glm-5.3-flash make guardrails-smoke STACK=litellm-presidio

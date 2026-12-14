@@ -74,8 +74,10 @@ def test_docs_define_compliance_gate_boundaries():
     monitoring = (ROOT / "docs" / "monitoring.md").read_text()
     compliance = (ROOT / "docs" / "compliance.md").read_text()
 
-    for text in (readme, monitoring):
-        assert "docs/compliance.md" in text
+    assert "docs/compliance.md" in readme
+    index = (ROOT / "docs/README.md").read_text()
+    for text in (index, monitoring):
+        assert "compliance.md" in text
         assert "test-egress-security" in text
         assert "test-observability-gates" in text
 
@@ -95,8 +97,11 @@ def test_docs_define_compliance_gate_boundaries():
         "policy_result",
         "redaction_count",
         "error_code",
-        "#29",
-        "#31",
+        "request_id",
+        "text_field_index",
+        "gateway_guardrail_request_shape",
+        "presidio_analyzer_phase",
+        "presidio_ner_inference",
     ):
         assert required in compliance
 

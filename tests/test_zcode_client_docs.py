@@ -15,10 +15,11 @@ def test_zcode_client_doc_is_linked_from_top_level_docs():
     docs_index = read_repo_file("docs/README.md")
     examples = read_repo_file("docs/examples.md")
 
-    assert "docs/clients/zcode.md" in readme
+    assert "(docs/clients/README.md)" in readme
+    assert "(zcode.md)" in read_repo_file("docs/clients/README.md")
     assert "clients/zcode.md" in docs_index
     assert "clients/zcode.md" in examples
-    assert "ZCode" in readme
+    assert "ZCode" in docs_index
     assert "ZCode" in examples
 
 

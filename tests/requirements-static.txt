@@ -1,0 +1,4 @@
+pytest
+pyyaml
+regex>=2026.1,<2027
+markdown-it-py>=3,<5

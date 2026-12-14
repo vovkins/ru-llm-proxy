@@ -9,7 +9,7 @@ import litellm
 import pytest
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.responses.main import GenericResponseOutputItem, OutputText
-from litellm.llms.anthropic.experimental_pass_through.responses_adapters.transformation import LiteLLMAnthropicToResponsesAPIAdapter
+from litellm.llms.anthropic.messages.responses_adapters.transformation import LiteLLMAnthropicToResponsesAPIAdapter
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm_guardrails.anthropic_restoration import normalize_messages_bridge_output
 from litellm_guardrails.pii_guardrail import RuPIIGuardrail
@@ -140,13 +140,28 @@ def messages_chat_bridge_request(**overrides):
 def test_stock_chat_bridge_keeps_text_and_tool_without_null_placeholder(text, with_tool):
     arguments = '{"path":"a.ts","lines":[1,2]}' if with_tool else None
     response = stock_chat_bridge_reply(text, arguments)
-    first = response.output[0].model_dump(mode='json')
-    original_tool = response.output[1] if with_tool else None
+
+    def output_item(kind):
+        return next((item for item in response.output
+                     if getattr(item, 'type', None) == kind
+                     or isinstance(item, dict) and item.get('type') == kind), None)
+
+    message = output_item('message')
+    original_tool = output_item('function_call')
+    first = message.model_dump(mode='json') if message is not None else None
     normalize_messages_bridge_output(messages_chat_bridge_request(), response, 'aresponses')
 
-    assert response.output[0] == ({**first, 'content': []} if text is None else first)
+    normalized_message = output_item('message')
+    if text is None:
+        # LiteLLM 1.111 omits the invalid null-text message entirely.
+        assert normalized_message is None
+    else:
+        normalized = (normalized_message.model_dump(mode='json')
+                      if hasattr(normalized_message, 'model_dump') else normalized_message)
+        assert normalized == first
     if with_tool:
-        assert response.output[1] is original_tool and original_tool.arguments == arguments
+        normalized_tool = output_item('function_call')
+        assert normalized_tool is original_tool and original_tool.arguments == arguments
     reply = LiteLLMAnthropicToResponsesAPIAdapter().translate_response(response)
     types = (['text'] if text is not None else []) + (['tool_use'] if with_tool else [])
     assert [block['type'] for block in reply['content']] == types
@@ -161,6 +176,12 @@ def test_stock_chat_bridge_keeps_text_and_tool_without_null_placeholder(text, wi
 @pytest.mark.parametrize('case', ['no_tool', 'annotated', 'native_responses', 'stream'])
 def test_null_text_outside_exact_tool_only_chat_bridge_still_fails(case):
     response = stock_chat_bridge_reply(None, None if case == 'no_tool' else '{}')
+    # Newer LiteLLM omits this malformed item, so inject the legacy shape to
+    # retain direct coverage of the proxy's null-text rejection contract.
+    response.output.insert(0, GenericResponseOutputItem(
+        type='message', id='msg-null', status='completed', role='assistant',
+        content=[OutputText(type='output_text', text=None, annotations=[])],
+    ))
     request = messages_chat_bridge_request(
         stream=case == 'stream', use_chat_completions_api=case != 'native_responses',
     )

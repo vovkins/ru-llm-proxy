@@ -1,5 +1,8 @@
 # Мониторинг и эксплуатация
 
+Для разбора конкретного отказа начните с [диагностики по симптому](troubleshooting.md).
+Для выбора нагрузки используйте [измерения на одном и двух серверах](capacity.md).
+
 Документ предназначен для команды эксплуатации. Настройки перечислены в
 [configuration.md](configuration.md), доказательные проверки — в
 [compliance.md](compliance.md).
@@ -176,6 +179,7 @@ make monitor-smoke STACK=litellm-presidio
 
 ### codex-lb
 
+[Управление подписками и резервные копии](codex-lb.md).
 Штатные метрики `codex-lb` дополняют, но не заменяют метрики LiteLLM:
 
 | Метрика | Назначение |
@@ -378,64 +382,9 @@ Analyzer проверяет тот же комплект и контрольно
 
 ### Разбор всплеска и HTTP 503
 
-Сначала сохраните время, `request_id`, модель, API, режим потока, код ошибки,
-`reason`/`failure_class` и `Retry-After`, если они есть. Не прикладывайте токены,
-текст запроса, содержимое Redis или OAuth-файлы. Общего сообщения
-`pii guardrail unavailable` недостаточно для установления причины.
-
-Для отказов guardrail возьмите серверный UUID из HTTP-заголовка
-`X-Ru-Llm-Proxy-Request-Id` и найдите `event=gateway_guardrail_audit` с тем же
-`request_id` и `status=blocked` в журналах LiteLLM. При сбое восстановления
-может быть и более ранняя запись `status=allowed` с тем же ID: исходящий запрос
-уже прошёл проверку, а ошибка возникла при обработке ответа. В обращении к
-администратору достаточно указать UUID, время и HTTP-статус.
-
-Заголовок возвращается для `pii_blocked`, `pre_egress_policy_blocked`,
-`final_payload_leak_check_blocked`, `regulated_topic_policy_blocked`,
-`guardrail_dependency_unavailable`, `analyzer_overloaded`, `analyzer_unavailable`
-и `pii_preprocessing_timeout` в Chat Completions, Responses и Messages. Он не
-добавляется на успешные ответы, ошибки провайдера и другие отказы (например,
-`pii_history_storage_unavailable`). Если SSE уже начался с HTTP 200, последующий
-сбой не может изменить отправленные заголовки.
-
-При временных `503` от guardrail (`analyzer_overloaded`, повторяемый
-`analyzer_unavailable` и `guardrail_dependency_unavailable`) Chat Completions,
-Responses и Messages возвращают `Retry-After`. Например, значение `2` означает,
-что клиенту рекомендуется подождать две секунды перед повтором. Сам заголовок
-не запускает повтор и не гарантирует, что следующая попытка будет успешной.
-При сбое чтения Redis на этапе восстановления модель уже могла обработать
-запрос: повтор POST может вызвать её снова. Для `pii_preprocessing_timeout` и
-неповторяемых отказов Analyzer guardrail не добавляет `Retry-After`.
-
-| Признак | Что произошло | Действие |
-| --- | --- | --- |
-| `analyzer_overloaded`, `queue_full` | Все места ожидания этого процесса заняты | Снизить всплеск или повторить с задержкой; проверить размер новых полей и распределение по репликам |
-| `analyzer_overloaded`, `queue_timeout` | Место выполнения не освободилось вовремя | Сопоставить ожидание с длительностью анализа; одна длинная очередь не добавляет CPU |
-| `window_boundary_unresolved` | Analyzer v0.7.3 или старше не подтвердил границу сущности | Проверить версии Analyzer; на старой версии сохранить счётчики события без текста запроса и не повторять вслепую |
-| В Analyzer `required_ner_unavailable`, у клиента `analyzer_unavailable` | Отказ обязательной NER; подробность в `failure_class` | Проверить каждый Triton и внутренний маршрут Nginx через `make health` |
-| `triton_unavailable` / `triton_overloaded` | Сетевой отказ или отказ очереди Triton | Проверить готовность, очередь, ресурсы модели; соблюдать `Retry-After` |
-| `triton_contract_invalid` | Не совпал доверенный комплект или формат тензоров | Исправить поставку и перезапустить; слепые повторы бесполезны |
-| `analysis_deadline_exceeded` / `pii_preprocessing_timeout` | Истёк бюджет документа или всей предварительной обработки | Проверить размер нового текста и конкуренцию; не повторять безусловно тот же большой ввод |
-| NER `ready`, но есть отказы очереди | Модель исправна, не хватает доступных мест | Готовность не является обещанием свободной вычислительной ёмкости |
-
-Один элемент очереди Analyzer — одно поле, не весь пользовательский диалог.
-По умолчанию на процесс есть 2 активных места и 32 ожидающих; ожидание до 30 с
-в functional и 45 с в production.
-До этого возможна задержка пула HTTPX LiteLLM, после — ожидание пакета в Triton.
-Ограничения относятся к разным уровням: 30/45 с не являются полным временем ответа.
-В production Nginx допускает до двух попыток анализа при отдельных ошибках;
-он не повторяет уже отправленный POST в Triton. Задержки попыток могут складываться.
-
-Сравните по репликам `capacity_active`, `capacity_waiting`,
-`queue_wait_seconds`, время фаз и число NER-окон. Дополните их штатными метриками
-Triton с внутреннего `8002/metrics` и загрузкой CPU/памяти контейнеров.
-Очередь 32/45 с проверена в production на [длительной нагрузке и всплесках](research/production-steady-cache-corrected.md),
-не на любом размере контекста или числе потребителей.
-После обнаруженного обрыва отменённое ожидание удаляется из очереди, активная
-работа останавливается кооперативно. Но посредник может задержать сигнал, а
-принятое вычисление Triton — завершиться. Измерения и отдельные открытые
-наблюдения сохранены в [#110](https://github.com/vovkins/ru-llm-proxy/issues/110)
-и [#116](https://github.com/vovkins/ru-llm-proxy/issues/116).
+[Сопоставьте серверный request_id с аудитом и проверьте причину](troubleshooting.md#разбор-всплеска-и-http-503).
+До повтора учитывайте, что ошибка при восстановлении возникает уже после вызова провайдера.
+HTTP 200 не гарантирует успешного завершения SSE.
 
 ## Политики в мониторинге
 
@@ -517,6 +466,71 @@ sum(rate(ru_final_payload_leak_check_blocked_total[5m])) > 0
 `call_type`, `policy_mode`, `policy_result`, `redaction_count`, `entity_counts`,
 а при ошибке — `block_reason`, `error_code` и ограниченные правила/категории.
 
+В поставляемом образе LiteLLM откройте **Logs → запрос → Evaluation Details**
+и раскройте нужную pre-call или post-call карточку `ru-llm-proxy`. При
+`store_prompts_in_spend_logs: true` раздел **Raw Guardrail Response** показывает
+безопасную сводку: например, `pre_egress_policy_blocked`, правило
+`env_secret_assignment` и число его срабатываний; при сбое — код и операцию,
+например `fail_closed` / `mapping_load`. При `store_prompts_in_spend_logs: false`
+LiteLLM заменяет это поле на `REDACTED_BY_LITELM` и в PostgreSQL, и в штатном UI.
+Поля `guardrail_action`, `guardrail_status`, `violation_categories`,
+`masked_entity_count` и `ru_guardrail_report` сохраняются и доступны через Logs
+API и Export Log, но произвольную сводку `ru_guardrail_report` штатный viewer не
+отображает.
+
+Идентификаторы встроенных правил включаются только из фиксированного списка.
+Настраиваемые ID словарных и регулируемых правил в новые записи не входят: для
+словарной политики сохраняются действие и общее число применённых подстановок.
+Прежние строки в PostgreSQL автоматически не переписываются и должны защищаться
+доступом к БД и Logs API.
+
+**Masked Entities** штатная карточка показывает только для фактических замен.
+Счётчики сущностей, обнаруженных перед блокировкой, и состояние анализа остаются
+в `ru_guardrail_report` для Logs API и Export Log. Post-call карточка
+восстановления не повторяет pre-call счётчики.
+
+Эти данные передаются в стандартной записи LiteLLM: `guardrail_action`,
+`guardrail_status`, `violation_categories`, `masked_entity_count` и
+версионированная сводка `ru_guardrail_report`. Маскирование и словарные замены
+получают статус `guardrail_flagged`, поэтому Guardrails Monitor показывает их
+как `flagged`, а не `blocked`; статус `guardrail_intervened` зарезервирован для
+блокирующих решений. Сводка содержит состояние анализа, счётчики обнаруженных
+типов сущностей, разрешённые коды правил и
+диагностику (`error_code`, `failure_operation`, `error_type`) из фиксированных
+значений. Известные метки SSE приводятся к публичным типам ошибок proxy, а
+неизвестные сохраняются как `upstream_error`, без исходной метки и текста
+исключения. В словарной карточке вместо ID сохраняется
+`dictionary_substitution_count`, включая подстановки с `restore: false`.
+Классификация в `ru_pii_guardrail_pre_calls` и `gateway_guardrail_audit`
+сохраняет прежнюю семантику. При `store_prompts_in_spend_logs: false`
+LiteLLM редактирует `messages`, `response` и `guardrail_response` в
+spend-логе; при `true` эти поля могут сохранять исходные данные и доступ к
+ним необходимо ограничить отдельно. Сводка guardrail не публикует исходные
+значения при обоих вариантах настройки.
+
+#### Доступ к Monitor и Logs
+
+[Кому доступны карточки, глобальные счётчики и текст ошибок](admin-access.md#доступ-к-monitor-и-logs).
+Очистка карточки не означает очистку ошибок провайдера и журнала процесса.
+
+### Запись карточек
+
+Proxy игнорирует переданный клиентом массив
+`metadata.standard_logging_guardrail_information`: карточки формируются только
+по фактическим серверным решениям. Повторная доставка одного события
+дедуплицируется по имени guardrail и режиму. Все карточки включаются в первую
+штатную spend-запись после завершения цепочки guardrail; отдельный `UPDATE`
+для дозаписи карточек не используется. Если соответствующие success- или
+error-логи отключены настройками LiteLLM, обходной записи не выполняется.
+
+Dashboard LiteLLM не модифицируется. Для сквозной проверки используйте
+`make test-guardrail-ui` (Docker, Node 20+, доступный Node-модуль `playwright`
+и Chromium, либо `CHROME_CHANNEL=chrome`). Тест создаёт отдельный PostgreSQL и
+проверяет БД, Logs API, штатные карточки и JSON-экспорт в обоих режимах
+`store_prompts_in_spend_logs`. Отдельный сценарий отклоняет настоящий `INSERT`
+в PostgreSQL и проверяет MASK, BLOCK и очистку Redis во время сбоя, а также
+обычную запись и штатные повторные попытки LiteLLM после его снятия.
+
 Каждое обращение к Analyzer получает тот же серверный `request_id` и порядковый
 `text_field_index`. Analyzer проверяет формат этих заголовков и не принимает в
 журнал произвольные значения клиента. `presidio_analyzer_request` содержит
@@ -578,7 +592,7 @@ SSO/обратного прокси для `/ui` и Admin API, штатные ж
 запросов.
 
 ```bash
-make guardrails-list
+make guardrails-list STACK=litellm-presidio
 make guardrails-smoke STACK=litellm-presidio
 ```
 
@@ -600,6 +614,10 @@ Responses сохраняются выбор инструмента по имен
 ошибкой, даже если в нём восстановлен email. Такая инструкция проверяет
 обратимость замены, но не устраняет возможные отказы модели принимать
 плейсхолдеры в произвольных пользовательских задачах.
+
+### Доступ к Logs и Guardrails Monitor
+
+[Матрица прав на просмотр и экспорт](admin-access.md#доступ-к-monitor-и-logs).
 
 ## Клиенты зависимостей
 
@@ -626,43 +644,7 @@ Responses сохраняются выбор инструмента по имен
 
 ## Обновление LiteLLM
 
-Основа LiteLLM закреплена по версии `1.98.0` и SHA-256 в
-`litellm/Dockerfile`; тестовые зависимости и образы используют ту же версию.
-Перед обновлением измените тег и digest в Dockerfile и тестовых Compose-файлах,
-а также версию `litellm` в `tests/requirements-guardrails.txt`. Проверьте
-`make test-guardrail` и `make test-flow` с пересобранным тестовым образом.
-
-Для применения обновления достаточно пересобрать производный образ LiteLLM и
-пересоздать его контейнер; весь проект пересобирать не нужно:
-
-```bash
-make update-litellm STACK=litellm-presidio
-```
-
-Без изменения закреплённой основы эта команда не устанавливает новый выпуск.
-Перед обновлением сохраните PostgreSQL, где находятся пользователи, ключи,
-бюджеты и статистика.
-
-Минимальный проверочный список обновления:
-
-1. Записать текущий тег и digest из `litellm/Dockerfile` для отката.
-2. Сделать резервную копию PostgreSQL.
-3. Выполнить `make update-litellm STACK=litellm-presidio`.
-4. Проверить `make health STACK=litellm-presidio`.
-5. Проверить `make guardrails-list STACK=litellm-presidio`.
-6. Проверить `make guardrails-smoke STACK=litellm-presidio` в локальном окружении Docker Compose.
-7. Проверить `make test-final-leak-proxy`.
-8. Проверить `make routing-smoke STACK=litellm-presidio`.
-9. Выполнить `make monitor-smoke STACK=litellm-presidio` и запрос с PII.
-10. Если есть регрессия, вернуть прежний тег или digest и пересоздать `litellm`.
-
-Изменения `presidio/Dockerfile` или зависимостей Analyzer требуют `make build`;
-изменения `.env` или `litellm-config.yaml` — пересоздания соответствующего
-сервиса.
-
-`codex-lb` закреплён отдельно и не обновляется командой `make update-litellm`.
-Его обновление, резервное копирование и откат описаны в
-[codex-lb.md](codex-lb.md#обновление).
+[Обновить выпуск](upgrades/README.md) · [Миграция PostgreSQL и проверка зависимости](upgrades/litellm.md).
 
 ## Ссылки
 

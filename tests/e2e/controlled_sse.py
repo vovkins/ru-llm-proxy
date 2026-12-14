@@ -7,6 +7,7 @@ import uuid
 
 PLACEHOLDER = "<PHONE_NUMBER_1>"
 OPAQUE = "opaque_<PHONE_NUMBER_1>_unchanged"
+CHAT_ROLE_PREAMBLE = "SSE_CHAT_ROLE_PREAMBLE"
 TEXT = f"safe {PLACEHOLDER} tail"
 ARGUMENTS = '{"phone":"<PHONE_NUMBER_1>","note":"quote\\\" slash\\u002f"}'
 PHASES_TEXT = ("stream_first", "stream_text", "stream_placeholder",
@@ -21,6 +22,7 @@ class Events:
         self.tool = tool
         self.sequence = 0
         self.created = int(time.time())
+        self.chat_id = "chatcmpl_" + uuid.uuid4().hex
         self.response_id = "resp_" + uuid.uuid4().hex
 
     def event(self, kind, **fields):
@@ -43,7 +45,7 @@ class Events:
         return self.chat(delta)
 
     def chat(self, delta, finish=None):
-        return {"id": "chatcmpl_sse_test", "object": "chat.completion.chunk",
+        return {"id": self.chat_id, "object": "chat.completion.chunk",
                 "created": self.created, "model": "mock-chat",
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
@@ -95,6 +97,8 @@ def write_stream(handler, payload, contains):
         return True
 
     try:
+        if not events.responses and contains(payload, CHAT_ROLE_PREAMBLE):
+            emit(events.chat({"role": "assistant"}))
         if not held("stream_first"):
             return
         if events.responses:

@@ -337,7 +337,7 @@ def test_ci_and_docs_describe_transport_and_safe_migration():
     assert "tests/test_node_role_config.py" in (ROOT / "Makefile").read_text()
     for filename in (".gitignore", ".dockerignore"):
         assert "deploy/nodes.local.json" in (ROOT / filename).read_text().splitlines()
-    docs = (ROOT / "docs/deployment.md").read_text()
+    docs = (ROOT / "docs/two-node.md").read_text()
     assert "местные пулы" in docs
     migration = docs.split("### Подключение B к работающему production", 1)[1].split(
         "### Готовность и диагностика двух узлов", 1
@@ -347,7 +347,7 @@ def test_ci_and_docs_describe_transport_and_safe_migration():
     assert "**не** `down -v`" in migration and "те же постоянные тома" in migration
     limits = " ".join(migration.split())
     assert "не максимальная плотность и не SLA" in limits
-    assert "400 пользователей остаются за рамками приёмки" in limits
+    assert "(capacity.md)" in limits and "400 одновременно активных пользователей не подтверждён" in limits
     assert "Полученные HTTP 503/429/504" in docs
     assert "deploy/generated/" in docs and "Nginx A" in docs
     compute = (ROOT / ".env.compute.example").read_text()

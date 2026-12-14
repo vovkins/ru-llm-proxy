@@ -7,33 +7,25 @@ ROOT = Path(__file__).resolve().parents[1]
 FINAL_NER_VALIDATION_REVISION = "561fd2cb38667138db829341d2a5c712f5741395"
 
 
-def test_readme_status_does_not_list_merged_work_as_pending():
+def test_readme_routes_new_and_existing_users_to_the_right_guides():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    status_section = readme.split("## Статус проекта", 1)[1].split(
-        "## Что защищает прокси",
-        1,
-    )[0]
-
-    assert "В работе / не слито" not in status_section
-    assert "PR #22" not in status_section
-    assert "PR #23" not in status_section
-    assert "#15" not in status_section
-    assert "#17" not in status_section
-    assert "PR #15" not in status_section
-    assert "issue #15" not in status_section
-    assert "PR #17" not in status_section
-    assert "issue #17" not in status_section
-    assert "переиспользуемые Redis/httpx-клиенты защитного обработчика" in status_section
-    assert "откалиброванные пороги русскоязычных распознавателей" in status_section
+    for path in ("clients/README.md", "deployment.md", "upgrades/README.md", "monitoring.md"):
+        assert f"(docs/{path}" in readme
+    assert "releases/latest" in readme
+    assert "В работе / не слито" not in readme
+    assert "v0.6.2" not in readme
+    assert "MASK" in readme and "BLOCK" in readme and "pii_blocked" in readme
+    assert "пропуски" in readme
 
 
-def test_readme_describes_current_inn_policy():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-
-    assert "до слияния #15/#23" not in readme
-    assert "PRESIDIO_ANALYZER_DETECT_BARE_INN_BY_CHECKSUM=true" in readme
-    assert "12-значный ИНН с корректной контрольной суммой" in readme
-    assert "10-значный ИНН требует контекст" in readme
+def test_configuration_describes_current_inn_policy():
+    config = (ROOT / "docs/configuration.md").read_text(encoding="utf-8")
+    rule = next(line for line in config.splitlines()
+                if line.startswith("| `PRESIDIO_ANALYZER_DETECT_BARE_INN_BY_CHECKSUM`"))
+    assert "| `true` |" in rule
+    assert "12-значный ИНН с корректной контрольной суммой" in rule
+    assert "10-значный ИНН" in rule and "требует контекст" in rule
+    assert "score_threshold=0.35" in rule
 
 
 def test_responses_client_docs_match_shipped_glm_bridge_and_retry_contract():
@@ -52,13 +44,10 @@ def test_responses_client_docs_match_shipped_glm_bridge_and_retry_contract():
 
 def test_readme_status_does_not_overstate_anthropic_messages_coverage():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    status_section = readme.split("## Статус проекта", 1)[1].split(
-        "## Что защищает прокси",
-        1,
-    )[0]
-
-    assert "Anthropic-compatible `messages[].content`" not in status_section
-    assert "базовые текстовые блоки `content` в Anthropic Messages" in status_section
+    api = (ROOT / "docs/api.md").read_text(encoding="utf-8")
+    assert "Messages" in readme and "не означает полную совместимость Claude Code" in readme
+    for field in ("content[].text", "tool_use.input", "message_stop"):
+        assert field in api
 
 
 def test_claude_code_docs_do_not_overstate_basic_auth_smoke():
@@ -75,7 +64,7 @@ def test_claude_code_docs_do_not_overstate_basic_auth_smoke():
     assert "базовая быстрая проверка авторизации Anthropic Messages" in docs
     assert "не проверяет параметр `?beta=true` Claude Code" in docs
     assert "быструю проверку шлюза Claude Code" in docs
-    assert "базовые проверки протоколов `/v1`" in readme
+    assert "Chat Completions" in readme and "Responses" in readme
     assert "Дополнительный базовый пример Anthropic Messages API" in examples
     assert "Полный контракт шлюза для Claude Code строже этого примера" in examples
 
@@ -133,8 +122,9 @@ def test_tiny2_current_status_preserves_owner_acceptance_and_limits():
         assert "Приёмка качества остаётся за владельцем" not in content
         assert "ограничени" in content
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "Целевой механизм NER — Tiny2/Triton на CPU" in readme
-    assert "ёмкость 400 пользователей на целевом сервере ещё не подтверждена" in readme
+    assert "Tiny2/Triton на CPU" in readme
+    deployment = (ROOT / "docs/deployment.md").read_text(encoding="utf-8")
+    assert "не гарантия ёмкости 400" in deployment
     quality = (ROOT / "docs/research/tiny2-quality-comparison.md").read_text(encoding="utf-8")
     current = quality.split("<summary>История Э9", 1)[0]
     assert "Переход принят владельцем с ограничениями" in current
@@ -150,3 +140,32 @@ def test_tiny2_current_status_preserves_owner_acceptance_and_limits():
     coverage = (ROOT / "docs/research/ner-migration-test-coverage.md").read_text(encoding="utf-8")
     assert "Владелец принял переход" in coverage
     assert "18 отклонений" in coverage and "20 известных ухудшений покрытия" in coverage
+
+
+def test_current_entry_points_distinguish_release_and_topology():
+    catalog = (ROOT / "docs/upgrades/README.md").read_text()
+    assert "releases/latest" in catalog
+    assert "(litellm.md)" in catalog
+    assert "two-node.md#возврат-к-одному-узлу" in catalog
+    assert "Старый образ не откатывает схему БД" in catalog
+    monitoring = (ROOT / "docs/monitoring.md").read_text()
+    assert "вернуть прежний тег или digest и пересоздать" not in monitoring
+    assert "admin-access.md#доступ-к-monitor-и-logs" in monitoring
+    access = (ROOT / "docs/admin-access.md").read_text()
+    assert "глобальный обзор" in access and "org_admin" in access
+    assert "metadata.error_information" in access and "store_prompts_in_spend_logs: false" in access
+
+
+def test_getting_started_and_recovery_contracts():
+    readme = (ROOT / "README.md").read_text()
+    assert readme.index("RU_LLM_PROXY_TOKEN:?") < readme.index("Authorization: Bearer")
+    for name in ("examples.md", "monitoring.md"):
+        assert "make guardrails-list" not in (ROOT / "docs" / name).read_text().splitlines()
+    clients = (ROOT / "docs/clients/README.md").read_text()
+    assert "GLM" in clients and "previous_response_id" in clients
+    assert "Базовый состав требует добавленной модели" not in clients
+    architecture = (ROOT / "docs/architecture.md").read_text()
+    assert "A+B" in architecture
+    assert "резервное правило" in architecture
+    assert "Неоднозначная граница конкретного текста отклоняет" not in architecture
+    assert "30 с в functional и 45 с в production" in (ROOT / ".env.example").read_text()

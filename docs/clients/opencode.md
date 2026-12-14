@@ -5,6 +5,8 @@ OpenCode использует пользовательского провайд�
 
 ## Настройка
 
+Добавьте провайдера в конфигурацию OpenCode. В существующем файле сохраните остальные провайдеры.
+
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
@@ -31,7 +33,8 @@ OpenCode использует пользовательского провайд�
 
 ## Проверка
 
-OpenCode вызывает `POST /v1/chat/completions`:
+Выберите `ru-llm-proxy/glm-5.3-flash` и выполните [тест подключения](README.md#проверка-подключения).
+Администратор отдельно проверяет маршрут `POST /v1/chat/completions` на сервере:
 
 ```bash
 make client-auth-smoke STACK=litellm-presidio

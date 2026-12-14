@@ -17,7 +17,7 @@ class GuardrailsSmokeMakefileTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.makefile = Path("Makefile").read_text(encoding="utf-8")
-        cls.readme = Path("README.md").read_text(encoding="utf-8")
+        cls.readme = Path("docs/README.md").read_text(encoding="utf-8")
         cls.monitoring = Path("docs/monitoring.md").read_text(encoding="utf-8")
         cls.architecture = Path("docs/architecture.md").read_text(encoding="utf-8")
         match = re.search(
@@ -144,10 +144,9 @@ class GuardrailsSmokeMakefileTest(unittest.TestCase):
         self.assertIn("принадлежащих проверке Redis-сопоставлений", self.monitoring)
         self.assertIn("docker compose exec -T redis", self.monitoring)
         self.assertIn("CURL_CONNECT_TIMEOUT", self.monitoring)
-        checklist = self.monitoring.split(
+        checklist = Path("docs/upgrades/litellm.md").read_text(encoding="utf-8").split(
             "Минимальный проверочный список обновления:", 1
         )[1]
-        checklist = checklist.split("## Ссылки", 1)[0]
         self.assertIn("локальном окружении Docker Compose", checklist)
         self.assertIn("`make guardrails-smoke STACK=litellm-presidio`", checklist)
         self.assertLess(

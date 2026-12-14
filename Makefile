@@ -141,6 +141,7 @@ test: test-unit test-static
 test-static: test-routing-diagnostics
 	@echo "🧪 Static and lightweight regression tests"
 	$(PYTHON_LOCAL) -m pytest -p no:cacheprovider -q \
+		tests/test_documentation.py \
 		tests/test_analyzer_capacity_config.py \
 		tests/test_air_gapped_config.py \
 		tests/test_analyzer_image_contract.py \
@@ -240,6 +241,10 @@ ner-evaluate: require-stack require-deployment
 test-guardrail:
 	@echo "🧪 LiteLLM guardrail unit tests"
 	$(call run-unit,guardrail-tests,litellm_guardrails/tests)
+
+.PHONY: test-guardrail-ui
+test-guardrail-ui:
+	bash tests/e2e/test_guardrail_ui.sh
 
 test-flow:
 	@echo "🧪 Deterministic guardrail-flow test"

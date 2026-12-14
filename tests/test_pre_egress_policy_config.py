@@ -27,7 +27,7 @@ def test_litellm_guardrail_info_documents_pre_egress_policy_mode():
 
 def test_docs_distinguish_pre_egress_policy_from_pii_modes():
     docs = {
-        "README.md": (ROOT / "README.md").read_text(),
+        "docs/protection/README.md": (ROOT / "docs/protection/README.md").read_text(),
         "docs/examples.md": (ROOT / "docs" / "examples.md").read_text(),
         "docs/architecture.md": (ROOT / "docs" / "architecture.md").read_text(),
         "docs/monitoring.md": (ROOT / "docs" / "monitoring.md").read_text(),
@@ -46,8 +46,9 @@ def test_docs_distinguish_pre_egress_policy_from_pii_modes():
     for path in ("docs/examples.md", "docs/architecture.md"):
         text = docs[path]
         assert "до `POST /api/v1/analyze`" in text, path
-    assert "#28, вторичная DLP-проверка" in architecture
-    assert "docs/examples.md" in docs["README.md"]
+    assert "FINAL_PAYLOAD_LEAK_CHECK_MODE" in architecture
+    assert "final_payload_leak_check_blocked" in architecture
+    assert "docs/examples.md" in (ROOT / "README.md").read_text()
     assert "detail.error" in docs["docs/examples.md"]
     assert "provider_specific_fields.error" in docs["docs/examples.md"]
     assert "error.param.pre_egress_policy" in docs["docs/examples.md"]

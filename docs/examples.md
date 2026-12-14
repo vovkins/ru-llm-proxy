@@ -5,6 +5,9 @@
 [configuration.md](configuration.md), правила выдачи ключей — в
 [admin-access.md](admin-access.md).
 
+Выберите [API и способ передачи истории](api.md). Примеры с `/v1` вызывают
+внешнюю модель и могут расходовать квоту. Обращения к Analyzer не вызывают LLM.
+
 ## Подготовка
 
 ```bash
@@ -104,7 +107,7 @@ curl -s "$API_URL/v1/messages" \
     "messages": [{"role":"user","content":"Скажи короткое приветствие"}]
   }' | jq
 
-MESSAGES_MODEL=<validated-messages-alias> \
+MESSAGES_MODEL=anthropic-example-standard \
   make client-auth-smoke STACK=litellm-presidio
 ```
 
@@ -206,8 +209,10 @@ curl -s http://localhost:5001/api/v1/health | jq
 ```
 
 Рабочее состояние содержит `"ner_state":"ready"` и
-`"ner_warmed_up":true`. Ошибка обязательной модели возвращает безопасный `503`
-и сохраняет `unhealthy` до перезапуска.
+`"ner_warmed_up":true`. При отказе обязательной модели возможен `503`.
+После временного сетевого сбоя Analyzer повторно проверит комплект и выполнит
+контрольное вычисление. При несовместимости модели нужен перезапуск после
+исправления причины. См. [отказы Triton](ner-triton.md#отказы-и-ограничения).
 
 ## Режим блокировки PII
 
@@ -375,7 +380,7 @@ make routing-smoke STACK=litellm-presidio
 ## Метрики и защитные слои
 
 ```bash
-make guardrails-list
+make guardrails-list STACK=litellm-presidio
 make guardrails-smoke STACK=litellm-presidio
 curl -L -s "$API_URL/metrics" | grep -E '^(litellm_|ru_)' | head
 ```

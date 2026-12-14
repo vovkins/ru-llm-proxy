@@ -59,6 +59,10 @@ def _canary_values(cases):
 
 
 def _request(base_url, path, payload, *, stream=False, timeout=60):
+    if stream and path == "/v1/chat/completions":
+        # Keep provider usage visible through LiteLLM's streaming wrapper and
+        # post-call hooks; otherwise its outer aggregation can fall back to BPE.
+        payload = dict(payload, stream_options={**payload.get("stream_options", {}), "include_usage": True})
     request = urllib.request.Request(
         base_url + path,
         data=json.dumps(payload, ensure_ascii=False).encode(),

@@ -83,7 +83,9 @@ def test_primary_docs_link_production_egress_controls():
 
     for path, text in docs.items():
         assert "docs/egress-controls.md" in text, path
-        assert "deploy/kubernetes/egress" in text, path
+        if path != "README.md":
+            assert "deploy/kubernetes/egress" in text, path
+    assert "deploy/kubernetes/egress" in (ROOT / "docs/README.md").read_text()
 
 
 def test_static_suite_runs_production_egress_controls_regression():
