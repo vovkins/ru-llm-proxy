@@ -2053,6 +2053,45 @@ def test_x86_benchmark_workflow_validates_base_ref_and_main_dynamic_combinations
     assert '[ "$INCLUDE_MAIN_DYNAMIC" = "true" ] && [ -n "$BASE_REF" ]' in run_script
 
 
+def test_upgrade_rollback_rehearsal_helpers_and_manual_workflow():
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    import upgrade_rollback_rehearsal as reh
+
+    text = reh.SHORT_PROBE
+    ents = [
+        {"entity_type": "PERSON", "start": text.index("Олег Волков"), "end": text.index("Олег Волков") + len("Олег Волков")},
+        {"entity_type": "ORGANIZATION", "start": text.index("ООО Север"), "end": text.index("ООО Север") + len("ООО Север")},
+        {"entity_type": "CONTRACT_NUMBER", "start": text.index("OV-2026/81"), "end": text.index("OV-2026/81") + len("OV-2026/81")},
+    ]
+    assert reh.spans_cover_values(text, ents, reh.SHORT_VALUES) is True
+    assert reh.spans_cover_values(text, ents[:2], reh.SHORT_VALUES) is False
+
+    sha = "a" * 64
+    sig = "b" * 64
+    assert reh._verify_health_contract(
+        {"ner_onnx_sha256": sha, "ner_dynamic_padding": True, "analysis_signature": sig},
+        expected_sha=sha, expected_dynamic=True, label="ok",
+    ) == sig
+    with pytest.raises(RuntimeError, match="ner_onnx_sha256"):
+        reh._verify_health_contract(
+            {"ner_onnx_sha256": "c" * 64, "ner_dynamic_padding": True, "analysis_signature": sig},
+            expected_sha=sha, expected_dynamic=True, label="bad_sha",
+        )
+    md = reh.render_markdown({
+        "status": "passed",
+        "main_identity": {"revision": "1" * 40, "onnx_sha256": "a" * 64},
+        "pr_identity": {"revision": "2" * 40, "onnx_sha256": "b" * 64},
+        "single_node": {"topology": "single_node", "phases": {"old_release": {"status": "passed", "redis_marker": "preserved"}}},
+        "ab_two_node": {"topology": "ab_two_node", "phases": {"ab_full_rollback": {"status": "passed", "redis_marker": "preserved"}}},
+    })
+    assert "single_node" in md and "ab_two_node" in md and "preserved" in md
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ner-model-integration.yml").read_text())
+    job = workflow["jobs"]["upgrade-rollback-rehearsal"]
+    assert "workflow_dispatch" in job["if"] and "run_upgrade_rehearsal" in job["if"]
+    assert "upgrade-rollback-rehearsal" not in workflow["jobs"]["real-model-integration"]["needs"]
+
+
 @pytest.mark.parametrize("status,expected", [
     ("success", 0), ("failure", 1), ("cancelled", 1), ("skipped", 1), ("", 1),
 ])
