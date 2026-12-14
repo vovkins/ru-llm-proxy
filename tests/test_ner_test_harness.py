@@ -1404,6 +1404,20 @@ def dynamic_padding_mode_reports():
             "onnx_sha256": sha,
             "triton_input_dims": [[dims]] * 3,
             "analysis_signature": sig,
+            "window_edge_geometry": {
+                "window_edge_text": {
+                    "total_tokens": 603,
+                    "window_0_end": 512,
+                    "window_1_start": 448,
+                    "entity_token_range": [511, 512],
+                },
+                "window_edge_json_args_note": {
+                    "total_tokens": 603,
+                    "window_0_end": 512,
+                    "window_1_start": 448,
+                    "entity_token_range": [511, 512],
+                },
+            },
             "smoke": {"sequence_lengths": seqs, "findings": smoke_findings},
             "analyze_findings": findings,
         }
@@ -1942,6 +1956,101 @@ def test_window_edge_note_straddles_window_0_boundary():
     geom = dpc.verify_window_edge_geometry(word_tok)
     assert geom["window_0_end"] == 512
     assert geom["entity_token_range"][0] < 512 <= geom["entity_token_range"][1]
+
+
+def test_dynamic_padding_matrix_and_image_probe_enforce_window_edge_geometry(
+    monkeypatch, dynamic_padding_mode_reports
+):
+    """CI mode matrix and image probe must reject missing or non-straddling window-edge geometry."""
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    import dynamic_padding_checks as dpc
+
+    bad_geom = {k: dict(v) for k, v in dynamic_padding_mode_reports.items()}
+    bad_geom["dynamic_dynamic"] = dict(
+        bad_geom["dynamic_dynamic"],
+        window_edge_geometry={
+            "window_edge_text": {
+                "total_tokens": 603,
+                "window_0_end": 510,
+                "window_1_start": 446,
+                "entity_token_range": [513, 514],
+            },
+            "window_edge_json_args_note": {
+                "total_tokens": 603,
+                "window_0_end": 510,
+                "window_1_start": 446,
+                "entity_token_range": [513, 514],
+            },
+        },
+    )
+    with pytest.raises(AssertionError, match="window_edge_geometry invalid"):
+        dpc.verify_mode_matrix(bad_geom)
+
+    captured = {}
+
+    def fake_probe(image, *cmd):
+        captured["image"] = image
+        captured["cmd"] = cmd
+        return SimpleNamespace(
+            stdout=json.dumps(
+                {
+                    "window_edge_text": {
+                        "total_tokens": 603,
+                        "window_0_end": 512,
+                        "window_1_start": 448,
+                        "entity_token_range": [511, 512],
+                    },
+                    "window_edge_json_args_note": {
+                        "total_tokens": 603,
+                        "window_0_end": 512,
+                        "window_1_start": 448,
+                        "entity_token_range": [511, 512],
+                    },
+                }
+            )
+        )
+
+    monkeypatch.setattr(dpc, "offline_probe", fake_probe)
+    out = dpc.verify_window_edge_in_image("img-analyzer")
+    assert captured["image"] == "img-analyzer"
+    payload = json.loads(captured["cmd"][-1])
+    assert payload["texts"]["window_edge_text"] == dpc.WINDOW_EDGE_NOTE
+    assert payload["texts"]["window_edge_json_args_note"] == dpc.WINDOW_EDGE_TOOL_ARGS["note"]
+    assert out["window_edge_text"]["entity_token_range"] == [511, 512]
+
+
+@pytest.mark.parametrize(
+    "bench_mode,include_main_dynamic,base_ref,expected_rc",
+    [
+        ("padding", "false", "", 0),
+        ("padding", "true", "", 1),
+        ("padding", "true", "main", 0),
+        ("cross-model", "false", "", 1),
+        ("cross-model", "true", "", 1),
+        ("cross-model", "false", "main", 0),
+        ("cross-model", "true", "main", 0),
+    ],
+)
+def test_x86_benchmark_workflow_validates_base_ref_and_main_dynamic_combinations(
+    bench_mode, include_main_dynamic, base_ref, expected_rc
+):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ner-model-integration.yml").read_text())
+    x86_steps = {step["name"]: step for step in workflow["jobs"]["x86-benchmark"]["steps"]}
+    validate_step = x86_steps["Validate benchmark inputs"]
+    result = subprocess.run(
+        ["bash", "-e", "-c", validate_step["run"]],
+        env={
+            **os.environ,
+            "BENCH_MODE": bench_mode,
+            "INCLUDE_MAIN_DYNAMIC": include_main_dynamic,
+            "BASE_REF": base_ref,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == expected_rc, result.stderr
+    run_script = x86_steps["Run paired 3-mode x86 benchmark"]["run"]
+    assert '[ "$INCLUDE_MAIN_DYNAMIC" = "true" ] && [ -n "$BASE_REF" ]' in run_script
 
 
 @pytest.mark.parametrize("status,expected", [

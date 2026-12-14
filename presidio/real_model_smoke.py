@@ -8,6 +8,12 @@ import json
 from model_contract import SEQUENCE_LENGTH
 from ner import MODEL_ID, MODEL_REVISION, TritonNERRecognizer
 from ner.text_processing import normalize_for_ner
+from ner.triton_recognizer import (
+    MAX_CONTENT_TOKENS,
+    WINDOW_BOUNDARY_SEARCH_TOKENS,
+    WINDOW_OVERLAP_TOKENS,
+    plan_token_windows,
+)
 
 
 def _attach_shape_recorder(recognizer: TritonNERRecognizer) -> list[list[int]]:
@@ -86,6 +92,15 @@ def main() -> None:
         long_text,
         score_threshold=0.35,
     )
+    window_edge_text = (
+        "сведения " * 510
+        + "куратор Марина Орлова, договор OV-2026/77. "
+        + "данные " * 80
+    )
+    window_edge_results = recognizer.analyze(
+        window_edge_text,
+        score_threshold=0.35,
+    )
     unicode_text = "Клиент Сергеи\u0306 Петров согласовал документ."
     unicode_results = recognizer.analyze(
         unicode_text,
@@ -112,6 +127,7 @@ def main() -> None:
         "bucket_256": (bucket_256_text, bucket_256_results),
         "bucket_386": (bucket_386_text, bucket_386_results),
         "long": (long_text, long_results),
+        "window_edge": (window_edge_text, window_edge_results),
         "unicode": (unicode_text, unicode_results),
         "json_args": (json_args_text, json_args_results),
     }
@@ -127,6 +143,16 @@ def main() -> None:
         for result in long_results
     ):
         raise RuntimeError("long-window NER did not detect the expected tail entity")
+
+    edge_target = "Марина Орлова"
+    edge_start = window_edge_text.index(edge_target)
+    if not any(
+        result.entity_type == "PERSON"
+        and result.start == edge_start
+        and result.end == edge_start + len(edge_target)
+        for result in window_edge_results
+    ):
+        raise RuntimeError("window-edge NER did not detect the seam-crossing entity")
 
     normalized_name = "Сергей Петров"
     if not any(
@@ -172,6 +198,38 @@ def main() -> None:
             f"long fixture must exceed one window ({SEQUENCE_LENGTH - 2} tokens), got {token_counts['long']}"
         )
 
+    edge_norm = normalize_for_ner(window_edge_text).text
+    edge_enc = recognizer._tokenizer(edge_norm)
+    edge_offsets = edge_enc["offset_mapping"]
+    edge_windows = plan_token_windows(
+        edge_norm,
+        edge_offsets,
+        max_content_tokens=MAX_CONTENT_TOKENS,
+        overlap_tokens=WINDOW_OVERLAP_TOKENS,
+        boundary_search_tokens=WINDOW_BOUNDARY_SEARCH_TOKENS,
+    )
+    edge_norm_start = edge_norm.index(edge_target)
+    edge_norm_end = edge_norm_start + len(edge_target)
+    edge_tokens = [
+        idx for idx, (tok_start, tok_end) in enumerate(edge_offsets)
+        if tok_start < edge_norm_end and tok_end > edge_norm_start
+    ]
+    if (
+        len(edge_windows) < 2
+        or not edge_tokens
+        or not (edge_tokens[0] < edge_windows[0].end_token <= edge_tokens[-1])
+    ):
+        raise RuntimeError(
+            f"window_edge fixture must straddle Window 0 end_token; "
+            f"windows={edge_windows}, entity_tokens={edge_tokens}"
+        )
+    window_edge_geometry = {
+        "total_tokens": len(edge_offsets),
+        "window_0_end": edge_windows[0].end_token,
+        "window_1_start": edge_windows[1].start_token,
+        "entity_token_range": [edge_tokens[0], edge_tokens[-1]],
+    }
+
     entity_types = {
         scenario: sorted({result.entity_type for result in results})
         for scenario, (_text, results) in result_sets.items()
@@ -201,6 +259,7 @@ def main() -> None:
                 "input_shapes": observed_shapes,
                 "sequence_lengths": sequence_lengths,
                 "token_counts": token_counts,
+                "window_edge_geometry": window_edge_geometry,
                 "result_counts": result_counts,
                 "entity_types": entity_types,
                 "findings": findings,

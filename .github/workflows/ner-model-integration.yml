@@ -392,6 +392,21 @@ jobs:
       - name: Check out PR checkout
         uses: actions/checkout@v5
 
+      - name: Validate benchmark inputs
+        env:
+          BENCH_MODE: ${{ inputs.benchmark_mode || 'padding' }}
+          BASE_REF: ${{ inputs.base_ref }}
+          INCLUDE_MAIN_DYNAMIC: ${{ inputs.include_main_dynamic }}
+        run: |
+          if [ "$BENCH_MODE" = "cross-model" ] && [ -z "$BASE_REF" ]; then
+            echo "benchmark_mode=cross-model requires non-empty base_ref" >&2
+            exit 1
+          fi
+          if [ "$INCLUDE_MAIN_DYNAMIC" = "true" ] && [ -z "$BASE_REF" ]; then
+            echo "include_main_dynamic=true requires non-empty base_ref" >&2
+            exit 1
+          fi
+
       - name: Check out base ref for paired comparison
         if: inputs.base_ref != ''
         uses: actions/checkout@v5
@@ -520,11 +535,14 @@ jobs:
               args+=(--main-expected-revision "$MAIN_EXPECTED_REV")
             fi
           fi
-          if [ "$INCLUDE_MAIN_DYNAMIC" = "true" ]; then
+          if [ "$INCLUDE_MAIN_DYNAMIC" = "true" ] && [ -n "$BASE_REF" ]; then
             args+=(
               --main-dynamic-analyzer-image ru-llm-proxy-bench:main-analyzer-dynamic
               --main-dynamic-triton-image ru-llm-proxy-bench:main-triton-dynamic
             )
+          elif [ "$INCLUDE_MAIN_DYNAMIC" = "true" ]; then
+            echo "include_main_dynamic=true requires non-empty base_ref" >&2
+            exit 1
           fi
           if [ "$INCLUDE_XLARGE" = "true" ]; then
             args+=(--include-xlarge)

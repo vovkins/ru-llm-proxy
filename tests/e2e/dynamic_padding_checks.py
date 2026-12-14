@@ -42,6 +42,7 @@ from ner_test_support import (
     identities,
     image_id,
     interruption,
+    offline_probe,
     write_report,
 )
 from presidio.model_contract import DYNAMIC_PADDING_BUCKETS, SEQUENCE_LENGTH, reject_removed_settings
@@ -281,6 +282,77 @@ def verify_window_edge_geometry(
         "window_1_start": windows[1].start_token,
         "entity_token_range": [entity_tokens[0], entity_tokens[-1]],
     }
+
+
+def verify_window_edge_in_image(
+    analyzer_image: str,
+    *,
+    target_value: str = "Марина Орлова",
+) -> dict[str, dict[str, object]]:
+    """Verify WINDOW_EDGE_NOTE and WINDOW_EDGE_TOOL_ARGS['note'] straddle Window 0 using the pinned image tokenizer."""
+    probe_code = "\n".join([
+        "import json, sys",
+        "from ner.tokenization import ContentTokenizer",
+        "from ner.text_processing import normalize_for_ner",
+        "from ner.triton_recognizer import (",
+        "    MAX_CONTENT_TOKENS, WINDOW_BOUNDARY_SEARCH_TOKENS, WINDOW_OVERLAP_TOKENS,",
+        "    TritonNERRecognizer, plan_token_windows,",
+        ")",
+        "payload = json.loads(sys.argv[1])",
+        "tok = ContentTokenizer(TritonNERRecognizer().model_directory)",
+        "out = {}",
+        "for key, text in payload['texts'].items():",
+        "    norm = normalize_for_ner(text).text",
+        "    enc = tok(norm)",
+        "    offsets = enc['offset_mapping']",
+        "    wins = plan_token_windows(",
+        "        norm, offsets,",
+        "        max_content_tokens=MAX_CONTENT_TOKENS,",
+        "        overlap_tokens=WINDOW_OVERLAP_TOKENS,",
+        "        boundary_search_tokens=WINDOW_BOUNDARY_SEARCH_TOKENS,",
+        "    )",
+        "    target = payload['target']",
+        "    s = norm.index(target)",
+        "    e = s + len(target)",
+        "    etoks = [i for i, (ts, te) in enumerate(offsets) if ts < e and te > s]",
+        "    if len(wins) < 2 or not etoks or not (etoks[0] < wins[0].end_token <= etoks[-1]):",
+        "        raise RuntimeError(f'{key}: target tokens {etoks} do not straddle w0.end={wins[0].end_token if wins else None}')",
+        "    out[key] = {",
+        "        'total_tokens': len(offsets),",
+        "        'window_0_end': wins[0].end_token,",
+        "        'window_1_start': wins[1].start_token,",
+        "        'entity_token_range': [etoks[0], etoks[-1]],",
+        "    }",
+        "print(json.dumps(out, sort_keys=True))",
+    ])
+    payload = json.dumps(
+        {
+            "target": target_value,
+            "texts": {
+                "window_edge_text": WINDOW_EDGE_NOTE,
+                "window_edge_json_args_note": json.loads(
+                    json.dumps(WINDOW_EDGE_TOOL_ARGS, ensure_ascii=False)
+                )["note"],
+            },
+        },
+        ensure_ascii=False,
+    )
+    result = offline_probe(analyzer_image, "python", "-c", probe_code, payload)
+    geometry = json.loads(result.stdout.strip().splitlines()[-1])
+    for key in ("window_edge_text", "window_edge_json_args_note"):
+        item = geometry.get(key)
+        if not isinstance(item, dict):
+            raise RuntimeError(f"Missing pinned-tokenizer window geometry for {key}")
+        tok_range = item.get("entity_token_range")
+        w0_end = item.get("window_0_end")
+        if (
+            not isinstance(tok_range, list)
+            or len(tok_range) != 2
+            or not isinstance(w0_end, int)
+            or not (tok_range[0] < w0_end <= tok_range[1])
+        ):
+            raise RuntimeError(f"Invalid pinned-tokenizer window geometry for {key}: {item!r}")
+    return geometry
 
 ALL_CANARIES = tuple(
     dict.fromkeys(
@@ -538,6 +610,7 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
     export_id = image_id(spec.export_tag)
     litellm_id = image_id(litellm_image)
     identity = identities({"presidio-analyzer": analyzer_id, "ner-triton": triton_id})
+    window_edge_geometry = verify_window_edge_in_image(analyzer_id)
 
     smoke_report = model_smoke.run(
         analyzer_id,
@@ -662,6 +735,7 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
         "triton_input_dims": smoke_report["triton_input_dims"],
         "analysis_signature": analysis_signature,
         "export_verification": export_ver,
+        "window_edge_geometry": window_edge_geometry,
         "smoke": {
             "dynamic_padding": smoke_report["inference"]["dynamic_padding"],
             "sequence_lengths": smoke_report["inference"]["sequence_lengths"],
@@ -732,11 +806,28 @@ def verify_mode_matrix(mode_reports: dict[str, dict]) -> dict:
                 f"Smoke entity parity mismatch between static_fixed and {other_name}"
             )
 
+    # Every mode must prove the pinned tokenizer cuts WINDOW_EDGE_NOTE across Window 0.
+    for mode_name, mode_report in mode_reports.items():
+        geom = mode_report.get("window_edge_geometry")
+        if not isinstance(geom, dict):
+            raise AssertionError(f"{mode_name} missing window_edge_geometry verification")
+        for key in ("window_edge_text", "window_edge_json_args_note"):
+            item = geom.get(key)
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("window_0_end"), int)
+                or not isinstance(item.get("entity_token_range"), list)
+                or len(item["entity_token_range"]) != 2
+                or not (item["entity_token_range"][0] < item["window_0_end"] <= item["entity_token_range"][1])
+            ):
+                raise AssertionError(f"{mode_name} window_edge_geometry invalid for {key}: {item!r}")
+
     return {
         "reused_dynamic_onnx_sha256": dyn_dyn["onnx_sha256"],
         "static_onnx_sha256": static_fixed["onnx_sha256"],
         "distinct_cache_signatures": len(distinct_signatures),
         "dynamic_sequence_lengths": dyn_seqs,
+        "window_edge_geometry_verified": True,
         "parity_verified": True,
     }
 
