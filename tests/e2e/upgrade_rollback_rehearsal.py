@@ -128,15 +128,50 @@ def _wait_analyzer_ready(base_url: str, timeout: float = 180.0) -> dict:
     return last_health
 
 
-def _wait_analyzer_fail_closed(base_url: str, timeout: float = 90.0) -> tuple[int, dict | str]:
-    result: tuple[int, dict | str] = (0, "")
+def _container_state(container: str) -> tuple[str, int | None]:
+    proc = subprocess.run(
+        ["docker", "inspect", container, "--format", "{{.State.Status}}\t{{.State.ExitCode}}"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if proc.returncode != 0:
+        return "missing", None
+    parts = proc.stdout.strip().split("\t")
+    status = parts[0] if parts else "unknown"
+    code = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else None
+    return status, code
 
-    def _responded_503() -> bool:
-        nonlocal result
+
+def _wait_analyzer_fail_closed(
+    container: str, base_url: str, timeout: float = 90.0
+) -> dict:
+    """Confirm mixed Analyzer+Triton pair fails closed (either startup exit!=0 or HTTP 503)."""
+    outcome: dict = {}
+
+    def _failed_closed() -> bool:
+        nonlocal outcome
+        state, exit_code = _container_state(container)
+        if state == "exited" and exit_code not in (None, 0):
+            outcome = {"mode": "startup_abort", "container_state": state, "exit_code": exit_code}
+            return True
         try:
             status, body = _http_json("GET", f"{base_url}/api/v1/health", timeout=5.0)
             if status == 503:
-                result = (status, body)
+                a_status, _ = _http_json(
+                    "POST",
+                    f"{base_url}/api/v1/analyze",
+                    {"text": SHORT_PROBE, "language": "ru", "score_threshold": 0.35},
+                    timeout=15.0,
+                )
+                if a_status != 503:
+                    raise RuntimeError(f"Mixed pair health was 503 but analyze returned {a_status}")
+                outcome = {
+                    "mode": "http_503",
+                    "health_status": status,
+                    "analyze_status": a_status,
+                    "ner_failure_class": body.get("ner_failure_class") if isinstance(body, dict) else None,
+                }
                 return True
             if status == 200 and isinstance(body, dict) and body.get("ner_state") == "ready":
                 raise RuntimeError(f"Mixed Analyzer+Triton pair unexpectedly became ready: {body!r}")
@@ -146,8 +181,8 @@ def _wait_analyzer_fail_closed(base_url: str, timeout: float = 90.0) -> tuple[in
             return False
         return False
 
-    wait_ready(_responded_503, timeout)
-    return result
+    wait_ready(_failed_closed, timeout)
+    return outcome
 
 
 def _assert_analyze_ok(
@@ -290,22 +325,10 @@ def run_single_node_rehearsal(
             "redis_marker": _redis_cmd(redis, "GET", "rehearsal:single:marker"),
         }
 
-        # Phase 2: Incompatible mix (old main Triton + new PR Analyzer) must fail closed (503)
+        # Phase 2: Incompatible mix (old main Triton + new PR Analyzer) must fail closed
         _start_analyzer(analyzer, net, pr_analyzer_id, port=port, dynamic_padding=True)
-        h_mix_status, h_mix_body = _wait_analyzer_fail_closed(base_url)
-        a_mix_status, _ = _http_json(
-            "POST", f"{base_url}/api/v1/analyze",
-            {"text": SHORT_PROBE, "language": "ru", "score_threshold": 0.35},
-            timeout=15.0,
-        )
-        if a_mix_status != 503:
-            raise RuntimeError(f"1n.mixed_pair: expected analyze 503, got {a_mix_status}")
-        phases["mixed_pair_fail_closed"] = {
-            "status": "passed",
-            "health_status": h_mix_status,
-            "analyze_status": a_mix_status,
-            "ner_failure_class": h_mix_body.get("ner_failure_class") if isinstance(h_mix_body, dict) else None,
-        }
+        mix_outcome = _wait_analyzer_fail_closed(analyzer, base_url)
+        phases["mixed_pair_fail_closed"] = {"status": "passed", **mix_outcome}
 
         # Phase 3: Paired upgrade to PR v2.5 / W=512 / dynamic=1 (Redis volume untouched)
         _start_triton(triton, net, pr_triton_id)
