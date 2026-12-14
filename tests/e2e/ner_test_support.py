@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import time
 import uuid
 
@@ -44,16 +45,45 @@ def offline_probe(image, *command, entrypoint=None):
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
 
 
-def identities(images):
-    """Compare both built artifacts with this checkout, not the server with itself."""
-    from presidio.model_artifact import load_manifest
-    from presidio.onnx_artifact import validate_export_manifest
+def _validate_export_manifest_for_root(export_payload, contract_root):
+    """Validate export metadata against contract_root's own model_contract and model_manifest."""
+    target_root = Path(contract_root).resolve()
+    if target_root == ROOT.resolve():
+        from presidio.model_artifact import load_manifest
+        from presidio.onnx_artifact import validate_export_manifest
 
+        return validate_export_manifest(export_payload, load_manifest(ROOT / "presidio/model_manifest.json"))
+
+    validator = (
+        "import json, sys; from pathlib import Path; "
+        "root = Path(sys.argv[1]); sys.path.insert(0, str(root / 'presidio')); "
+        "from model_artifact import load_manifest; from onnx_artifact import validate_export_manifest; "
+        "payload = json.loads(sys.stdin.read()); "
+        "validated = validate_export_manifest(payload, load_manifest(root / 'presidio/model_manifest.json')); "
+        "print(json.dumps(validated))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", validator, str(target_root)],
+        input=json.dumps(export_payload),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip().splitlines()
+        msg = detail[-1] if detail else "unknown error"
+        raise RuntimeError(f"Export metadata failed contract validation for {target_root}: {msg}")
+    return json.loads(proc.stdout)
+
+
+def identities(images, *, contract_root=ROOT):
+    """Compare both built artifacts with contract_root's checkout, not the server with itself."""
     code = (
         "from pathlib import Path; print(Path('/opt/ner-export/export-manifest.json').read_text())"
     )
     result = offline_probe(images["presidio-analyzer"], "python", "-c", code)
-    artifact = validate_export_manifest(json.loads(result.stdout), load_manifest(ROOT / "presidio/model_manifest.json"))
+    artifact = _validate_export_manifest_for_root(json.loads(result.stdout), contract_root)
     expected = {"model_id": artifact["source_model_id"], "revision": artifact["source_revision"],
                 "onnx_sha256": artifact["onnx_sha256"]}
     result = offline_probe(images["ner-triton"], "/opt/ru-ner/verify_triton_service.py", "--identity-only", entrypoint="python3")

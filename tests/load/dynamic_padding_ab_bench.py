@@ -60,6 +60,7 @@ class VariantSpec:
     dynamic_padding: bool
     expected_triton_dim: int
     expected_revision: str | None = None
+    contract_root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -719,7 +720,10 @@ def _run_variant_series(
 ) -> dict:
     analyzer_id = image_id(spec.analyzer_tag)
     triton_id = image_id(spec.triton_tag)
-    identity = identities({"presidio-analyzer": analyzer_id, "ner-triton": triton_id})
+    identity = identities(
+        {"presidio-analyzer": analyzer_id, "ner-triton": triton_id},
+        contract_root=spec.contract_root or ROOT,
+    )
 
     profile_results: dict[str, dict] = {}
     last_health: dict = {}
@@ -910,6 +914,7 @@ def main() -> None:
     parser.add_argument("--pr-triton-image", default="ru-llm-proxy-bench:pr-triton-dynamic")
     parser.add_argument("--main-expected-revision", default=None)
     parser.add_argument("--main-expected-seq-len", type=int, default=SEQUENCE_LENGTH)
+    parser.add_argument("--main-contract-root", type=Path, default=None)
     parser.add_argument("--pr-expected-revision", default=None)
     parser.add_argument("--pr-expected-seq-len", type=int, default=SEQUENCE_LENGTH)
     parser.add_argument("--include-xlarge", action="store_true")
@@ -927,6 +932,10 @@ def main() -> None:
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, interruption)
 
+    if args.mode == "cross-model" and args.main_contract_root is None:
+        parser.error("--mode cross-model requires --main-contract-root pointing to the base checkout")
+    main_contract_root = args.main_contract_root if args.mode == "cross-model" else None
+
     variants = [
         VariantSpec(
             "main_fixed",
@@ -935,6 +944,7 @@ def main() -> None:
             False,
             args.main_expected_seq_len if args.mode == "cross-model" else SEQUENCE_LENGTH,
             args.main_expected_revision if args.mode == "cross-model" else None,
+            contract_root=main_contract_root,
         ),
     ]
     if args.main_dynamic_analyzer_image and args.main_dynamic_triton_image:
@@ -946,6 +956,7 @@ def main() -> None:
                 True,
                 -1,
                 args.main_expected_revision if args.mode == "cross-model" else None,
+                contract_root=main_contract_root,
             )
         )
     variants.extend([

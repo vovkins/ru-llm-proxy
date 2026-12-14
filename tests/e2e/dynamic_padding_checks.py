@@ -116,11 +116,12 @@ JSON_TOOL_ARGS = {
     "count": 42,
 }
 
-# Multi-window note placing protected values across the W=512 window seam (tokens ~511..515).
+# Multi-window note placing "Марина Орлова" strictly across the W=512 window cut
+# (Tiny2 content tokens 511..512 across Window 0 end_token=512; total 603 tokens).
 WINDOW_EDGE_NOTE = (
-    "Служебная запись проверки маршрута без секретных параметров. " * 51
-    + "Куратор: Марина Орлова, договор OV-2026/77. "
-    + "Дополнительные служебные сведения. " * 20
+    "сведения " * 510
+    + "куратор Марина Орлова, договор OV-2026/77. "
+    + "данные " * 80
 )
 
 WINDOW_EDGE_TOOL_ARGS = {
@@ -236,6 +237,50 @@ def measure_corpus_token_counts(tokenizer) -> dict[str, int]:
         ids = encoded["input_ids"] if isinstance(encoded, dict) else encoded.ids
         counts[str(case["id"])] = len(ids)
     return counts
+
+
+def verify_window_edge_geometry(
+    tokenizer,
+    *,
+    target_value: str = "Марина Орлова",
+    max_content_tokens: int = 512,
+    overlap_tokens: int = 64,
+    boundary_search_tokens: int = 64,
+) -> dict[str, object]:
+    """Verify WINDOW_EDGE_NOTE places target_value strictly across Window 0's end boundary."""
+    presidio_dir = str(ROOT / "presidio")
+    if presidio_dir not in sys.path:
+        sys.path.insert(0, presidio_dir)
+    from presidio.ner.triton_recognizer import plan_token_windows
+
+    encoded = tokenizer(WINDOW_EDGE_NOTE)
+    offsets = encoded["offset_mapping"]
+    windows = plan_token_windows(
+        WINDOW_EDGE_NOTE,
+        offsets,
+        max_content_tokens=max_content_tokens,
+        overlap_tokens=overlap_tokens,
+        boundary_search_tokens=boundary_search_tokens,
+    )
+    if len(windows) < 2:
+        raise ValueError(f"WINDOW_EDGE_NOTE must span at least 2 windows, got {len(windows)}")
+    start_char = WINDOW_EDGE_NOTE.index(target_value)
+    end_char = start_char + len(target_value)
+    entity_tokens = [
+        idx for idx, (tok_start, tok_end) in enumerate(offsets)
+        if tok_start < end_char and tok_end > start_char
+    ]
+    w0_end = windows[0].end_token
+    if not entity_tokens or not (entity_tokens[0] < w0_end <= entity_tokens[-1]):
+        raise ValueError(
+            f"Expected {target_value!r} tokens {entity_tokens} to straddle Window 0 end_token={w0_end}"
+        )
+    return {
+        "total_tokens": len(offsets),
+        "window_0_end": w0_end,
+        "window_1_start": windows[1].start_token,
+        "entity_token_range": [entity_tokens[0], entity_tokens[-1]],
+    }
 
 ALL_CANARIES = tuple(
     dict.fromkeys(

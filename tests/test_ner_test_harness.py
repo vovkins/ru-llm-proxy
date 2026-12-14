@@ -1837,6 +1837,111 @@ def test_dynamic_padding_x86_benchmark_helpers_and_manual_workflow():
         step_with = bench_steps[step_name]["with"]
         assert "NER_DYNAMIC_SEQUENCE=0" in step_with["build-args"]
         assert "'.'" in step_with["context"] and "'./presidio/Dockerfile'" in step_with["file"]
+    run_bench_script = bench_steps["Run paired 3-mode x86 benchmark"]["run"]
+    assert "--main-contract-root ./base-main" in run_bench_script
+
+
+def test_cross_model_identities_validates_against_base_contract_root(monkeypatch, tmp_path):
+    """Cross-model benchmark must validate main images against base checkout's own contract."""
+    import shutil
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    sys.path.insert(0, str(ROOT / "tests/load"))
+    import ner_test_support as support
+    import dynamic_padding_ab_bench as bench
+
+    # Build an isolated synthetic base checkout with W=384 / seq_len=386 and a distinct revision.
+    base_root = tmp_path / "base-main"
+    base_presidio = base_root / "presidio"
+    base_presidio.mkdir(parents=True)
+    for fname in ("model_artifact.py", "onnx_artifact.py"):
+        shutil.copy2(ROOT / "presidio" / fname, base_presidio / fname)
+    base_rev = "1" * 40
+    contract_src = (ROOT / "presidio/model_contract.py").read_text(encoding="utf-8")
+    manifest = json.loads((ROOT / "presidio/model_manifest.json").read_text(encoding="utf-8"))
+    contract_src = contract_src.replace(manifest["revision"], base_rev)
+    contract_src = contract_src.replace("SEQUENCE_LENGTH = 514", "SEQUENCE_LENGTH = 386")
+    (base_presidio / "model_contract.py").write_text(contract_src, encoding="utf-8")
+    manifest["revision"] = base_rev
+    (base_presidio / "model_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    hashes = {f["path"]: f["sha256"] for f in manifest["files"]}
+    from presidio.model_contract import MODEL_VARIANT
+    from presidio.onnx_artifact import label_digest
+    export_payload = {
+        "schema_version": 2,
+        "model_profile": "tiny2",
+        "precision": "fp32",
+        "source_model_id": manifest["model_id"],
+        "source_revision": base_rev,
+        "source_variant": MODEL_VARIANT,
+        "opset": 17,
+        "sequence_length": 386,
+        "max_batch_size": 32,
+        "input_names": ["input_ids", "attention_mask", "token_type_ids"],
+        "label_contract_sha256": label_digest(),
+        "onnx_sha256": "a" * 64,
+        "source_model_sha256": hashes["model.safetensors"],
+        "tokenizer_sha256": hashes["tokenizer.json"],
+        "source_files": manifest["files"],
+        "versions": {
+            "python": "3.12", "torch": "2.6", "transformers": "4.49",
+            "onnx": "1.17", "onnxruntime": "1.20", "tokenizers": "0.21",
+        },
+    }
+    triton_identity = {
+        "model_id": manifest["model_id"],
+        "revision": base_rev,
+        "onnx_sha256": "a" * 64,
+    }
+
+    def fake_probe(image, *cmd, entrypoint=None):
+        payload = triton_identity if entrypoint == "python3" else export_payload
+        return SimpleNamespace(stdout=json.dumps(payload))
+
+    monkeypatch.setattr(support, "offline_probe", fake_probe)
+
+    # Against PR checkout ROOT, base export must be rejected (wrong revision & sequence_length=386 != 514)
+    with pytest.raises(Exception):
+        support.identities({"presidio-analyzer": "img-a", "ner-triton": "img-t"}, contract_root=ROOT)
+
+    # Against base_root's own contract, validation must succeed and return base_rev identity
+    got = support.identities({"presidio-analyzer": "img-a", "ner-triton": "img-t"}, contract_root=base_root)
+    assert got == triton_identity
+
+    # Verify _run_variant_series forwards spec.contract_root to identities()
+    seen_roots = []
+    monkeypatch.setattr(bench, "image_id", lambda tag: f"sha256:{'b' * 64}")
+    def fake_identities(images, *, contract_root=bench.ROOT):
+        seen_roots.append(contract_root)
+        return triton_identity
+    monkeypatch.setattr(bench, "identities", fake_identities)
+    monkeypatch.setattr(
+        bench, "_run_profile_isolated",
+        lambda *a, **kw: ({"rps": 1.0}, {"analysis_signature": "c" * 64, "ner_dynamic_padding": False}, [[386]] * 3, []),
+    )
+    spec = bench.VariantSpec("main_fixed", "a", "t", False, 386, expected_revision=base_rev, contract_root=base_root)
+    bench._run_variant_series(
+        spec,
+        (bench.ProfileSpec("short_c1", 1, 1, "short"),),
+        nginx_image="nginx", analyzer_port=15101, triton_instances=1, analyzer_workers=1,
+        concurrency_limit=1, queue_limit=4, triton_cpus=None, analyzer_cpus=None, parity_texts=[],
+    )
+    assert seen_roots == [base_root]
+
+
+def test_window_edge_note_straddles_window_0_boundary():
+    """WINDOW_EDGE_NOTE must place Марина Орлова right across Window 0's end_token=512 cut."""
+    import re
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    import dynamic_padding_checks as dpc
+
+    def word_tok(text: str) -> dict:
+        spans = [(m.start(), m.end()) for m in re.finditer(r"[^\s,./-]+|[,./-]", text)]
+        return {"input_ids": list(range(len(spans))), "offset_mapping": spans}
+
+    geom = dpc.verify_window_edge_geometry(word_tok)
+    assert geom["window_0_end"] == 512
+    assert geom["entity_token_range"][0] < 512 <= geom["entity_token_range"][1]
 
 
 @pytest.mark.parametrize("status,expected", [
