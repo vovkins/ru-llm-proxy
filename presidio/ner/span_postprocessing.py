@@ -725,6 +725,8 @@ class _ValueBoundaries:
 _PII_SPLIT_WORD_TYPES = frozenset({"PERSON", "ORGANIZATION", "LOCATION"})
 _MAX_SPLIT_WORD_PREFIX = 4
 _MIN_SPLIT_WORD_SPAN = 4
+_SPLIT_WORD_LEFT_FORBIDDEN = frozenset("_\\/@#$")
+_SPLIT_WORD_RIGHT_FORBIDDEN = frozenset("_(/[]=")
 
 
 def _is_cyrillic_letter(ch: str) -> bool:
@@ -761,22 +763,43 @@ def _expand_split_word_left(
             return span
     elif (
         text[new_start - 1].isalnum()
-        or text[new_start - 1] in "_\\"
+        or text[new_start - 1] in _SPLIT_WORD_LEFT_FORBIDDEN
     ):
         return span
-    word_end = start
-    while word_end < end and text[word_end].isalpha():
-        word_end += 1
-    full_word = text[new_start:word_end]
-    if not (
-        all(_is_cyrillic_letter(ch) for ch in full_word)
-        or all(_is_ascii_letter(ch) for ch in full_word)
+    # Inspect the full lexeme including characters past `end` so trailing code
+    # suffixes (e.g. `testvalueID`, `toolmeadow()`, `name_v2`) never get expanded.
+    lexeme_end = start
+    while lexeme_end < len(text) and text[lexeme_end].isalpha():
+        lexeme_end += 1
+    if lexeme_end > end:
+        return span
+    if lexeme_end == len(text):
+        if not document_edges[1]:
+            return span
+    elif (
+        text[lexeme_end].isalnum()
+        or text[lexeme_end] in _SPLIT_WORD_RIGHT_FORBIDDEN
     ):
         return span
-    if not (
-        full_word.isupper()
-        or (full_word[0].isupper() and full_word[1:].islower())
-        or full_word.islower()
+    full_word = text[new_start:lexeme_end]
+    is_cyrillic = all(_is_cyrillic_letter(ch) for ch in full_word)
+    is_ascii = (not is_cyrillic) and all(_is_ascii_letter(ch) for ch in full_word)
+    if not (is_cyrillic or is_ascii):
+        return span
+    is_upper = full_word.isupper()
+    is_title = full_word[0].isupper() and full_word[1:].islower()
+    if is_ascii:
+        # All-lowercase ASCII tokens (e.g. `toolmeadow`, `testvalue`) are ambiguous code identifiers.
+        if not (is_upper or is_title):
+            return span
+    elif not (is_upper or is_title or full_word.islower()):
+        return span
+    if (
+        new_start > 0
+        and text[new_start - 1] == "."
+        and new_start >= 2
+        and (text[new_start - 2].isalnum() or text[new_start - 2] in "_)")
+        and full_word.islower()
     ):
         return span
     return (new_start, end, label, score)

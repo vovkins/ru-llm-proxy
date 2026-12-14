@@ -1308,3 +1308,42 @@ def test_tiny2_profile_validates_its_own_manifest_identity():
     assert recognizer.model_directory == tiny2.directory
     assert recognizer.runtime_info()["model_profile"] == "tiny2"
     assert recognizer.runtime_info()["o_logit_bias"] == 1.0
+
+
+def test_org_field_location_window_boundary_is_not_promoted_under_organization_filter():
+    from presidio.ner.triton_recognizer import (
+        EntityPrediction,
+        WindowEntityPrediction,
+        _filter_window_predictions,
+    )
+
+    text = "Название организации: СЕВЕРНЫЙ КОНТУР."
+    start = text.index("СЕВЕРНЫЙ КОНТУР")
+    end = start + len("СЕВЕРНЫЙ КОНТУР")
+    entity = EntityPrediction("LOCATION", start, end, 0.9)
+    span = ((start, end),)
+
+    # Complete interior finding passes for ORGANIZATION retyping; window-cut finding does not.
+    interior = WindowEntityPrediction(
+        entity=entity, window_index=0, touches_left_boundary=False, touches_right_boundary=False
+    )
+    cut = WindowEntityPrediction(
+        entity=entity, window_index=0, touches_left_boundary=False, touches_right_boundary=True
+    )
+
+    kept_org = _filter_window_predictions(
+        [interior, cut],
+        score_threshold=0.35,
+        requested_entities={"ORGANIZATION"},
+        supporting_org_location_spans=span,
+    )
+    assert [p.touches_internal_boundary for p in kept_org] == [False]
+
+    # Under LOCATION filter, both LOCATION findings are preserved natively.
+    kept_loc = _filter_window_predictions(
+        [interior, cut],
+        score_threshold=0.35,
+        requested_entities={"LOCATION"},
+        supporting_org_location_spans=(),
+    )
+    assert len(kept_loc) == 2

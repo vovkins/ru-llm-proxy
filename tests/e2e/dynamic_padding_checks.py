@@ -116,6 +116,20 @@ JSON_TOOL_ARGS = {
     "count": 42,
 }
 
+# Multi-window note placing protected values across the W=512 window seam (tokens ~511..515).
+WINDOW_EDGE_NOTE = (
+    "Служебная запись проверки маршрута без секретных параметров. " * 51
+    + "Куратор: Марина Орлова, договор OV-2026/77. "
+    + "Дополнительные служебные сведения. " * 20
+)
+
+WINDOW_EDGE_TOOL_ARGS = {
+    "note": WINDOW_EDGE_NOTE,
+    "owner": "Олег Волков",
+    "contract": "OV-2026/77",
+    "count": 42,
+}
+
 ANALYZE_CORPUS: tuple[dict[str, object], ...] = (
     {
         "id": "short_bucket_32",
@@ -196,7 +210,32 @@ ANALYZE_CORPUS: tuple[dict[str, object], ...] = (
         "mask": False,
         "block": False,
     },
+    {
+        "id": "window_edge_text",
+        "text": WINDOW_EDGE_NOTE,
+        "values": ("Марина Орлова", "OV-2026/77"),
+        "mask": True,
+        "block": True,
+    },
+    {
+        "id": "window_edge_json_args",
+        "text": json.dumps(WINDOW_EDGE_TOOL_ARGS, ensure_ascii=False),
+        "input_kind": "json_arguments",
+        "values": ("Марина Орлова", "Олег Волков", "OV-2026/77"),
+        "mask": False,
+        "block": False,
+    },
 )
+
+
+def measure_corpus_token_counts(tokenizer) -> dict[str, int]:
+    """Return actual tokenized content lengths for ANALYZE_CORPUS cases."""
+    counts: dict[str, int] = {}
+    for case in ANALYZE_CORPUS:
+        encoded = tokenizer(str(case["text"]))
+        ids = encoded["input_ids"] if isinstance(encoded, dict) else encoded.ids
+        counts[str(case["id"])] = len(ids)
+    return counts
 
 ALL_CANARIES = tuple(
     dict.fromkeys(
@@ -319,8 +358,8 @@ def _check_mask_chat(mask_url: str, capture_url: str, text: str, values: tuple[s
         raise RuntimeError("MASK chat provider did not receive a PII placeholder")
 
 
-def _json_tool_call_payload() -> dict:
-    raw_args = json.dumps(JSON_TOOL_ARGS, ensure_ascii=False)
+def _json_tool_call_payload(args: dict | None = None) -> dict:
+    raw_args = json.dumps(JSON_TOOL_ARGS if args is None else args, ensure_ascii=False)
     return {
         "model": "mock-chat",
         "messages": [
@@ -354,12 +393,15 @@ def _json_tool_call_payload() -> dict:
     }
 
 
-def _check_mask_json_tool_args(mask_url: str, capture_url: str) -> None:
+def _check_mask_json_tool_args(
+    mask_url: str, capture_url: str, args: dict | None = None
+) -> None:
+    expected_args = JSON_TOOL_ARGS if args is None else args
     _reset_capture(capture_url)
     status, body = _http_json(
         "POST",
         f"{mask_url}/v1/chat/completions",
-        _json_tool_call_payload(),
+        _json_tool_call_payload(expected_args),
         headers={"Authorization": f"Bearer {MASTER_KEY}"},
         timeout=120.0,
     )
@@ -385,7 +427,7 @@ def _check_mask_json_tool_args(mask_url: str, capture_url: str) -> None:
         raise RuntimeError("Masked JSON tool arguments contain no PII placeholders")
     message = body["choices"][0]["message"]
     restored_raw = message["tool_calls"][0]["function"]["arguments"]
-    if json.loads(restored_raw) != JSON_TOOL_ARGS:
+    if json.loads(restored_raw) != expected_args:
         raise RuntimeError("Restored JSON tool arguments did not match original JSON")
 
 
@@ -431,12 +473,17 @@ def _check_block_chat(
     )
 
 
-def _check_block_json_tool_args(block_url: str, capture_url: str) -> None:
+def _check_block_json_tool_args(
+    block_url: str,
+    capture_url: str,
+    args: dict | None = None,
+    values: tuple[str, ...] = ("Олег Волков", "ООО Север", "Mix3d-Value!", "OV-2026/81"),
+) -> None:
     _check_block_payload(
         block_url,
         capture_url,
-        _json_tool_call_payload(),
-        ("Олег Волков", "ООО Север", "Mix3d-Value!", "OV-2026/81"),
+        _json_tool_call_payload(args),
+        values,
     )
 
 
@@ -527,6 +574,8 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
                 mask_cases_passed.append(str(case["id"]))
         _check_mask_json_tool_args(mask_url, capture_url)
         mask_cases_passed.append("json_tool_args")
+        _check_mask_json_tool_args(mask_url, capture_url, WINDOW_EDGE_TOOL_ARGS)
+        mask_cases_passed.append("window_edge_json_tool_args")
 
         block_cases_passed = []
         for case in ANALYZE_CORPUS:
@@ -540,6 +589,13 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
                 block_cases_passed.append(str(case["id"]))
         _check_block_json_tool_args(block_url, capture_url)
         block_cases_passed.append("json_tool_args")
+        _check_block_json_tool_args(
+            block_url,
+            capture_url,
+            WINDOW_EDGE_TOOL_ARGS,
+            ("Марина Орлова", "Олег Волков", "OV-2026/77"),
+        )
+        block_cases_passed.append("window_edge_json_tool_args")
     finally:
         down = subprocess.run(
             ["docker", *compose_cmd, "down", "-v", "--remove-orphans"],

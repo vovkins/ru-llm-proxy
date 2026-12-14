@@ -119,6 +119,29 @@ on:
         description: "Optional base ref for fixed-control comparison (empty = same checkout/model contract)"
         type: string
         default: ""
+      benchmark_mode:
+        description: "Benchmark comparison mode: padding (same model) or cross-model (main vs PR)"
+        type: choice
+        options:
+          - padding
+          - cross-model
+        default: padding
+      include_main_dynamic:
+        description: "Include main dynamic variant in cross-model benchmark (requires base_ref)"
+        type: boolean
+        default: false
+      include_xlarge:
+        description: "Include separate xlarge multi-window profile"
+        type: boolean
+        default: false
+      main_expected_revision:
+        description: "Expected HF revision for main images in cross-model mode"
+        type: string
+        default: ""
+      main_expected_seq_len:
+        description: "Expected fixed sequence length for main images in cross-model mode (e.g. 386)"
+        type: string
+        default: "386"
       series:
         description: "Number of interleaved ABC/CBA benchmark series"
         type: string
@@ -418,6 +441,32 @@ jobs:
           tags: ru-llm-proxy-bench:main-triton
           cache-from: type=gha,scope=presidio-analyzer
 
+      - name: Build main dynamic Analyzer image
+        if: inputs.include_main_dynamic == true && inputs.base_ref != ''
+        uses: docker/build-push-action@v7
+        with:
+          context: ./base-main
+          file: ./base-main/presidio/Dockerfile
+          target: analyzer
+          load: true
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=1
+          tags: ru-llm-proxy-bench:main-analyzer-dynamic
+          cache-from: type=gha,scope=presidio-analyzer
+
+      - name: Build main dynamic Triton image
+        if: inputs.include_main_dynamic == true && inputs.base_ref != ''
+        uses: docker/build-push-action@v7
+        with:
+          context: ./base-main
+          file: ./base-main/presidio/Dockerfile
+          target: ner-triton
+          load: true
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=1
+          tags: ru-llm-proxy-bench:main-triton-dynamic
+          cache-from: type=gha,scope=presidio-analyzer
+
       - name: Build PR dynamic Analyzer image
         uses: docker/build-push-action@v7
         with:
@@ -445,11 +494,34 @@ jobs:
       - name: Run paired 3-mode x86 benchmark
         env:
           BENCH_SERIES: ${{ inputs.series || '2' }}
+          BENCH_MODE: ${{ inputs.benchmark_mode || 'padding' }}
+          INCLUDE_MAIN_DYNAMIC: ${{ inputs.include_main_dynamic }}
+          INCLUDE_XLARGE: ${{ inputs.include_xlarge }}
+          MAIN_EXPECTED_REV: ${{ inputs.main_expected_revision }}
+          MAIN_EXPECTED_SEQ: ${{ inputs.main_expected_seq_len || '386' }}
         run: |
-          python3 tests/load/dynamic_padding_ab_bench.py \
-            --series "$BENCH_SERIES" \
-            --report tmp/x86-bench/report.json \
+          args=(
+            --mode "$BENCH_MODE"
+            --series "$BENCH_SERIES"
+            --report tmp/x86-bench/report.json
             --markdown tmp/x86-bench/summary.md
+          )
+          if [ "$BENCH_MODE" = "cross-model" ]; then
+            args+=(--main-expected-seq-len "$MAIN_EXPECTED_SEQ")
+            if [ -n "$MAIN_EXPECTED_REV" ]; then
+              args+=(--main-expected-revision "$MAIN_EXPECTED_REV")
+            fi
+          fi
+          if [ "$INCLUDE_MAIN_DYNAMIC" = "true" ]; then
+            args+=(
+              --main-dynamic-analyzer-image ru-llm-proxy-bench:main-analyzer-dynamic
+              --main-dynamic-triton-image ru-llm-proxy-bench:main-triton-dynamic
+            )
+          fi
+          if [ "$INCLUDE_XLARGE" = "true" ]; then
+            args+=(--include-xlarge)
+          fi
+          python3 tests/load/dynamic_padding_ab_bench.py "${args[@]}"
           cat tmp/x86-bench/summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload x86 benchmark artifacts

@@ -1783,6 +1783,45 @@ def test_dynamic_padding_x86_benchmark_helpers_and_manual_workflow():
     )
     assert "main_fixed" in md and "pr_dynamic" in md and "pr_fixed_fallback" in md
 
+    # Cross-model mode: verifies per-variant expected revision, CPU peak parsing, xlarge, and group parity
+    assert bench._parse_docker_cpu_pct("184.50%") == 184.5
+    assert bench._parse_docker_cpu_pct("bad") is None
+    assert bench.compute_profile_peak_cpu([(40.0, 120.0), (25.0, 160.0)]) == {
+        "analyzer": 40.0, "triton": 160.0, "total": 185.0
+    }
+    rev_spec = bench.VariantSpec("main_fixed", "a", "t", False, 386, expected_revision="rev_old")
+    with pytest.raises(RuntimeError, match="expected model revision"):
+        bench.verify_variant_runtime(
+            rev_spec,
+            identity={"onnx_sha256": "c" * 64, "revision": "rev_new"},
+            triton_input_dims=[[386]] * 3,
+            health_info={**good_health, "ner_dynamic_padding": False},
+        )
+    s_cross = {
+        "main_fixed": _vrun("main_fixed", 25.0, 50.0, [[("PERSON", 0, 4)]]),
+        "main_dynamic": _vrun("main_dynamic", 60.0, 20.0, [[("PERSON", 0, 4)]]),
+        "pr_dynamic": _vrun("pr_dynamic", 110.0, 15.0, [[("PERSON", 0, 5)]]),
+        "pr_fixed_fallback": _vrun("pr_fixed_fallback", 28.0, 48.0, [[("PERSON", 0, 5)]]),
+    }
+    agg_cross = bench.aggregate_series([s_cross], ["short_c1"], mode="cross-model")
+    assert agg_cross["parity_ok"] is True
+    assert agg_cross["parity_groups"] == {"pr": True, "main": True}
+    assert len(bench.build_profile_texts("xlarge", 1)[0]) > 20000
+
+    # Fixture tokenization length helpers
+    from tests.e2e import dynamic_padding_checks as dpc_mod
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    import ner_protocol_checks as npc_mod
+    fake_tok = lambda text: {"input_ids": text.split()}
+    corpus_toks = dpc_mod.measure_corpus_token_counts(fake_tok)
+    assert "bucket_386" in corpus_toks and "window_edge_text" in corpus_toks
+    assert "window_edge_json_args" in corpus_toks
+    assert corpus_toks["window_edge_text"] > 400
+    profile_toks = bench.measure_profile_token_counts(fake_tok)
+    assert profile_toks["xlarge"]["max_tokens"] > profile_toks["long"]["max_tokens"] > profile_toks["short"]["max_tokens"]
+    proto_toks = npc_mod.measure_window_fixture_tokens(fake_tok, max_content_tokens=400)
+    assert "window_numbered_insert" in proto_toks
+
     # Workflow manual gate check (must never trigger on pull_request/push)
     workflow = yaml.safe_load((ROOT / ".github/workflows/ner-model-integration.yml").read_text())
     x86_job = workflow["jobs"]["x86-benchmark"]
@@ -1790,6 +1829,8 @@ def test_dynamic_padding_x86_benchmark_helpers_and_manual_workflow():
     assert "x86-benchmark" not in workflow["jobs"]["real-model-integration"]["needs"]
     dispatch_inputs = workflow[True]["workflow_dispatch"]["inputs"]
     assert dispatch_inputs["base_ref"]["default"] == ""
+    assert dispatch_inputs["benchmark_mode"]["default"] == "padding"
+    assert set(dispatch_inputs["benchmark_mode"]["options"]) == {"padding", "cross-model"}
     bench_steps = {step["name"]: step for step in x86_job["steps"]}
     assert bench_steps["Check out base ref for paired comparison"]["if"] == "inputs.base_ref != ''"
     for step_name in ("Build main fixed Analyzer image", "Build main fixed Triton image"):

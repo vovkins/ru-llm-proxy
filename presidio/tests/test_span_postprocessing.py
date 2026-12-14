@@ -2230,7 +2230,10 @@ def test_window_merge_plain_text_requires_whole_standalone_command(
         ("Ф.И.О. = МАРИЯ ИВАНОВА.", (11, 22, "PERSON", 0.91), "МАРИЯ ИВАНОВА"),
         ("Ф.И.О. = ИВАН ПЕТРОВ.", (11, 20, "PERSON", 0.91), "ИВАН ПЕТРОВ"),
         ("Название организации: СЕВЕРНЫЙ КОНТУР.", (24, 37, "LOCATION", 0.90), "СЕВЕРНЫЙ КОНТУР"),
+        ("Договор с ООО Сбербанк.", (15, 22, "ORGANIZATION", 0.90), "Сбербанк"),
         ("Сотрудник Иванов зашел", (12, 16, "PERSON", 0.88), "Иванов"),
+        ("Client Maria Ivanova confirmed.", (8, 20, "PERSON", 0.89), "Maria Ivanova"),
+        ("Organization Northwind LLC.", (16, 26, "ORGANIZATION", 0.87), "Northwind LLC"),
     ],
 )
 def test_split_word_left_repair_recovers_leading_wordpiece_subword(text, span, expected):
@@ -2243,20 +2246,34 @@ def test_split_word_left_repair_recovers_leading_wordpiece_subword(text, span, e
     [
         # Short 2-char subword noise inside an ordinary word is not expanded.
         ("SELECT 'Молоко'", (12, 14, "PERSON", 0.7), (True, True)),
+        # Trailing identifier characters past `end` (camelCase / uppercase suffix) veto expansion.
+        ("testvalueID", (4, 9, "PERSON", 0.85), (True, True)),
+        ("const testvalueID = 1;", (10, 15, "PERSON", 0.85), (True, True)),
+        # Function calls and all-lowercase ASCII code identifiers must not be expanded.
+        ("toolmeadow()", (4, 10, "PERSON", 0.85), (True, True)),
+        ("Toolmeadow()", (4, 10, "PERSON", 0.85), (True, True)),
+        ("return toolmeadow;", (11, 17, "PERSON", 0.85), (True, True)),
+        ("obj.testmeadow = 1", (8, 14, "ORGANIZATION", 0.85), (True, True)),
+        ("testvalue[0]", (4, 9, "PERSON", 0.85), (True, True)),
         # camelCase code identifier is not expanded across case transition.
         ("const userIvanov = 1;", (10, 16, "PERSON", 0.8), (True, True)),
         # Acronym prefix glued to TitleCase word is not expanded.
         ("CEOJohn", (3, 7, "PERSON", 0.8), (True, True)),
-        # JSON escape letter before lowercase word must not be absorbed.
+        # JSON escape letter before lowercase or capitalized word must not be absorbed.
         (r'{"name":"\nиванов иван"}', (11, 22, "PERSON", 0.85), (True, True)),
-        # Mixed script prefix must not be absorbed into Cyrillic name.
+        (r'{"name":"\tИванов"}', (11, 17, "PERSON", 0.85), (True, True)),
+        # Mixed script prefix must not be absorbed into Cyrillic or Latin name.
         ("fooиванов иван", (3, 14, "PERSON", 0.85), (True, True)),
-        # snake_case identifier bordering '_' is not expanded.
+        ("ивJohn", (2, 6, "PERSON", 0.85), (True, True)),
+        # snake_case identifier bordering '_' on either side is not expanded.
         ("my_ivanov_data", (5, 9, "PERSON", 0.8), (True, True)),
-        # Digit prefix bordering identifier is not expanded.
+        ("testvalue_id", (4, 9, "PERSON", 0.8), (True, True)),
+        # Digit prefix or suffix bordering identifier is not expanded.
         ("id99ivanov", (6, 10, "PERSON", 0.8), (True, True)),
-        # Artificial chunk start without left document edge is not expanded.
+        ("testvalue2", (4, 9, "PERSON", 0.8), (True, True)),
+        # Artificial chunk start or end without document edge is not expanded.
         ("МАРИЯ ИВАНОВА", (2, 13, "PERSON", 0.9), (False, True)),
+        ("Иванов", (2, 6, "PERSON", 0.9), (True, False)),
     ],
 )
 def test_split_word_left_repair_skips_code_noise_and_chunk_edges(text, span, document_edges):

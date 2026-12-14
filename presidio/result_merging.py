@@ -729,9 +729,11 @@ def merge_results(
                 )
             )
 
+    organization_allowed = not requested_entities or "ORGANIZATION" in requested_entities
     valid_results, name_decisions = _refine_names(
         text, valid_results, frozenset(sentence_starts), score_threshold, _strings=strings,
-        allow_legal_completion=not requested_entities or "ORGANIZATION" in requested_entities,
+        allow_legal_completion=organization_allowed,
+        allow_organization_retype=organization_allowed,
     )
     decisions.extend(name_decisions)
     # Declared containers keep their span from the cascade even when the request
@@ -1265,7 +1267,10 @@ def _refine_names(
     results: list[RecognizerResult],
     sentence_starts: frozenset[int],
     score_threshold: float,
-    *, _strings: StringSpans | None = None, allow_legal_completion: bool = True,
+    *,
+    _strings: StringSpans | None = None,
+    allow_legal_completion: bool = True,
+    allow_organization_retype: bool = True,
 ) -> tuple[list[RecognizerResult], list[MergeDecision]]:
     decisions = []
     boundaries = sorted(sentence_starts)
@@ -1290,6 +1295,7 @@ def _refine_names(
     results, context_decisions = _refine_explicit_name_values(
         text, results, score_threshold, _strings=_strings,
         allow_legal_completion=allow_legal_completion,
+        allow_organization_retype=allow_organization_retype,
     )
     decisions.extend(context_decisions)
     refined = []
@@ -1409,7 +1415,10 @@ def _refine_names(
 
 def _refine_explicit_name_values(
     text: str, results: list[RecognizerResult], score_threshold: float,
-    *, _strings: StringSpans | None = None, allow_legal_completion: bool = True,
+    *,
+    _strings: StringSpans | None = None,
+    allow_legal_completion: bool = True,
+    allow_organization_retype: bool = True,
 ) -> tuple[list[RecognizerResult], list[MergeDecision]]:
     decisions = []
     if not any(
@@ -1451,9 +1460,12 @@ def _refine_explicit_name_values(
             ]
             if _spans_overlap(context.start, context.end, r.start, r.end)
         ]
+        allow_org_location = (
+            context.explicit_organization_field and allow_organization_retype
+        )
         allowed_fragment_types = (
             _NAME_FRAGMENT_TYPES | {"LOCATION"}
-            if context.explicit_organization_field
+            if allow_org_location
             else _NAME_FRAGMENT_TYPES
         )
         fragments = [
@@ -1467,7 +1479,7 @@ def _refine_explicit_name_values(
             context.entity_type == "PERSON"
             or any(r.entity_type in _NAME_TYPES for r in fragments)
             or (
-                context.explicit_organization_field
+                allow_org_location
                 and any(r.entity_type == "LOCATION" for r in fragments)
             )
         ):

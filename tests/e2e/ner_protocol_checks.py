@@ -58,6 +58,30 @@ WINDOW_PERSON_CONTROL_UNCONFIRMED = ("[agent]\n" + "пример " * 505
                                      + "\nЗапись Коммит\n[source]\n`artifact.md` " + "данные " * 150)
 
 
+def measure_window_fixture_tokens(tokenizer, *, max_content_tokens: int = 512) -> dict[str, int]:
+    """Return actual tokenized lengths of window-edge protocol fixtures and verify they cross the window."""
+    def _len(text: str) -> int:
+        encoded = tokenizer(text)
+        ids = encoded["input_ids"] if isinstance(encoded, dict) else encoded.ids
+        return len(ids)
+
+    counts = {
+        "window_numbered_insert": _len(WINDOW_NUMBERED_INSERT),
+        "window_numbered_unclosed": _len(WINDOW_NUMBERED_UNCLOSED),
+        "window_person_control_unconfirmed": _len(WINDOW_PERSON_CONTROL_UNCONFIRMED),
+    }
+    for name, text in WINDOW_PROSE_CASES:
+        counts[name] = _len(text)
+    for name, _candidate, text in WINDOW_PERSON_CONTROL_CASES:
+        counts[name] = _len(text)
+    too_short = {k: v for k, v in counts.items() if v <= max_content_tokens}
+    if too_short:
+        raise ValueError(
+            f"Window protocol fixtures must exceed {max_content_tokens} tokens, got {too_short}"
+        )
+    return counts
+
+
 def response_snapshot(body, stream):
     if not stream:
         return body

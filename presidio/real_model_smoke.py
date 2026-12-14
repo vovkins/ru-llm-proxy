@@ -7,6 +7,7 @@ import json
 
 from model_contract import SEQUENCE_LENGTH
 from ner import MODEL_ID, MODEL_REVISION, TritonNERRecognizer
+from ner.text_processing import normalize_for_ner
 
 
 def _attach_shape_recorder(recognizer: TritonNERRecognizer) -> list[list[int]]:
@@ -158,6 +159,19 @@ def main() -> None:
                 f"fixed padding expected only sequence length {SEQUENCE_LENGTH}, got {sequence_lengths}"
             )
 
+    token_counts = {
+        scenario: len(recognizer._tokenizer(normalize_for_ner(text).text)["input_ids"])
+        for scenario, (text, _results) in result_sets.items()
+    }
+    if not (256 < token_counts["bucket_386"] + 2 <= 386):
+        raise RuntimeError(
+            f"bucket_386 fixture must land in (256..386] total tokens, got {token_counts['bucket_386'] + 2}"
+        )
+    if token_counts["long"] <= SEQUENCE_LENGTH - 2:
+        raise RuntimeError(
+            f"long fixture must exceed one window ({SEQUENCE_LENGTH - 2} tokens), got {token_counts['long']}"
+        )
+
     entity_types = {
         scenario: sorted({result.entity_type for result in results})
         for scenario, (_text, results) in result_sets.items()
@@ -186,6 +200,7 @@ def main() -> None:
                 "warmed_up": recognizer.is_warmed_up(),
                 "input_shapes": observed_shapes,
                 "sequence_lengths": sequence_lengths,
+                "token_counts": token_counts,
                 "result_counts": result_counts,
                 "entity_types": entity_types,
                 "findings": findings,
