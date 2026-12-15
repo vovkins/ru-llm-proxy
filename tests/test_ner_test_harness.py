@@ -2104,14 +2104,21 @@ def test_upgrade_rollback_rehearsal_helpers_and_manual_workflow():
     assert "workflow_dispatch" in job["if"] and "run_upgrade_rehearsal" in job["if"]
     assert "upgrade-rollback-rehearsal" not in workflow["jobs"]["real-model-integration"]["needs"]
 
-    # Fail-closed contract verification must require contract mismatch, rejecting OOM or arbitrary crash.
+    # Fail-closed contract verification must require specific Analyzer<->Triton contract mismatch,
+    # rejecting OOM, arbitrary crashes, and unrelated NERConfigurationError causes (e.g. tokenizer vocab).
     ok_abort = reh.verify_fail_closed_contract_error(
         "startup_abort",
         exit_code=3,
-        logs="Traceback...\nNERConfigurationError: Triton model dims mismatch",
+        logs="Traceback...\nNERConfigurationError: Triton identity does not match the trusted artifact",
     )
     assert ok_abort["contract_error_verified"] is True
-    assert ok_abort["matched_error"] == "NERConfigurationError"
+    assert ok_abort["matched_error"] == "NERConfigurationError: Triton identity does not match the trusted artifact"
+    ok_tensor = reh.verify_fail_closed_contract_error(
+        "startup_abort",
+        exit_code=3,
+        logs="NERConfigurationError: Triton tensor contract is invalid",
+    )
+    assert ok_tensor["contract_error_verified"] is True
     ok_http = reh.verify_fail_closed_contract_error(
         "http_503",
         health_body={"ner_failure_class": "triton_contract_invalid"},
@@ -2119,11 +2126,27 @@ def test_upgrade_rollback_rehearsal_helpers_and_manual_workflow():
     assert ok_http["contract_error_verified"] is True
     with pytest.raises(RuntimeError, match="OOM/SIGKILL"):
         reh.verify_fail_closed_contract_error("startup_abort", exit_code=137, logs="Killed")
-    with pytest.raises(RuntimeError, match="without contract mismatch marker"):
+    with pytest.raises(RuntimeError, match="without NERConfigurationError"):
         reh.verify_fail_closed_contract_error("startup_abort", exit_code=1, logs="MemoryError")
-    with pytest.raises(RuntimeError, match="contract mismatch failure class"):
+    with pytest.raises(RuntimeError, match="unrelated reason"):
+        reh.verify_fail_closed_contract_error(
+            "startup_abort",
+            exit_code=3,
+            logs="NERConfigurationError: Tokenizer vocabulary does not match model config",
+        )
+    with pytest.raises(RuntimeError, match="unrelated reason"):
+        reh.verify_fail_closed_contract_error(
+            "startup_abort",
+            exit_code=3,
+            logs="NERConfigurationError: local NER model identity does not match code",
+        )
+    with pytest.raises(RuntimeError, match="Triton contract mismatch failure class"):
         reh.verify_fail_closed_contract_error(
             "http_503", health_body={"ner_failure_class": "triton_unavailable"}
+        )
+    with pytest.raises(RuntimeError, match="Triton contract mismatch failure class"):
+        reh.verify_fail_closed_contract_error(
+            "http_503", health_body={"ner_failure_class": "ner_configuration_error"}
         )
 
     # Rehearsal must test both incompatible pairs and never claim cache_isolated on mixed A+B pool.
@@ -2272,6 +2295,53 @@ def test_mask_and_analyze_completeness_checks_reject_partial_and_repeated_leaks(
             "Учётная запись: <LOGIN_1>; повтор: иван.петров.",
             (val,),
         )
+
+    # Negative: exposed character repeated later in text must NOT be bound to the later occurrence
+    # (both in plain text and in JSON, with and without replacement_spans).
+    tricky = "Учётная запись: иван.петров, тест: в и Олег Волков."
+    tricky_vals = ("иван.петров", "Олег Волков")
+    tricky_leaked = "Учётная запись: <PERSON_1>в<PERSON_2>."
+    with pytest.raises(RuntimeError, match="ambiguous|exposed"):
+        dpc.verify_masked_provider_text(tricky, tricky_leaked, tricky_vals)
+    tricky_spans = [
+        ["LOGIN", tricky.index("иван.петров"), tricky.index("иван.петров") + len("иван.петров")],
+        ["PERSON", tricky.index("Олег Волков"), tricky.index("Олег Волков") + len("Олег Волков")],
+    ]
+    dpc.verify_masked_provider_text(
+        tricky,
+        "Учётная запись: <LOGIN_1>, тест: в и <PERSON_1>.",
+        tricky_vals,
+        replacement_spans=tricky_spans,
+    )
+    with pytest.raises(RuntimeError, match="anchored replacement spans"):
+        dpc.verify_masked_provider_text(
+            tricky,
+            tricky_leaked,
+            tricky_vals,
+            replacement_spans=tricky_spans,
+        )
+    tricky_json_orig = {"note": tricky, "count": 42}
+    tricky_json_leaked = json.dumps({"note": tricky_leaked, "count": 42}, ensure_ascii=False)
+    tricky_json_raw = json.dumps(tricky_json_orig, ensure_ascii=False)
+    tricky_json_spans = [
+        ["LOGIN", tricky_json_raw.index("иван.петров"), tricky_json_raw.index("иван.петров") + len("иван.петров")],
+        ["PERSON", tricky_json_raw.index("Олег Волков"), tricky_json_raw.index("Олег Волков") + len("Олег Волков")],
+    ]
+    with pytest.raises(RuntimeError, match="ambiguous|exposed"):
+        dpc.verify_masked_json_tool_args(tricky_json_orig, tricky_json_leaked, {"note": tricky_vals})
+    with pytest.raises(RuntimeError, match="anchored replacement spans"):
+        dpc.verify_masked_json_tool_args(
+            tricky_json_orig,
+            tricky_json_leaked,
+            {"note": tricky_vals},
+            replacement_spans=tricky_json_spans,
+        )
+    dpc.verify_masked_json_tool_args(
+        tricky_json_orig,
+        json.dumps({"note": "Учётная запись: <LOGIN_1>, тест: в и <PERSON_1>.", "count": 42}, ensure_ascii=False),
+        {"note": tricky_vals},
+        replacement_spans=tricky_json_spans,
+    )
 
     # JSON tool args: must fail if provider saw partial value even when restored JSON matches exact original.
     orig_args = {"note": text, "count": 42}

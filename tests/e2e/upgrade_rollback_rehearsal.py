@@ -144,14 +144,14 @@ def _container_state(container: str) -> tuple[str, int | None]:
     return status, code
 
 
-CONTRACT_ERROR_MARKERS = (
-    "NERConfigurationError",
-    "triton_contract_invalid",
+TRITON_CONTRACT_REASON_MARKERS = (
+    "Triton identity does not match the trusted artifact",
+    "Triton tensor contract is invalid",
+    "Dynamic padding requires an ONNX export with dynamic sequence axis",
+    "Triton configuration must contain identity parameters",
 )
 CONTRACT_HTTP_FAILURE_CLASSES = frozenset({
     "triton_contract_invalid",
-    "triton_config_error",
-    "ner_configuration_error",
 })
 
 
@@ -172,23 +172,31 @@ def verify_fail_closed_contract_error(
     logs: str = "",
     health_body: dict | str | None = None,
 ) -> dict:
-    """Confirm fail-closed rejection is specifically a contract mismatch (not OOM or arbitrary crash)."""
+    """Confirm fail-closed rejection is specifically an Analyzer<->Triton contract mismatch."""
     if mode == "startup_abort":
         if exit_code in (None, 0):
             raise RuntimeError(f"Expected non-zero exit code for startup_abort, got {exit_code!r}")
         if exit_code == 137:
             raise RuntimeError("Analyzer exited with 137 (OOM/SIGKILL), not a contract mismatch error")
-        matched = next((marker for marker in CONTRACT_ERROR_MARKERS if marker in logs), None)
-        if matched is None:
+        if "NERConfigurationError" not in logs:
             raise RuntimeError(
-                f"Analyzer exited with code {exit_code} without contract mismatch marker "
-                f"{CONTRACT_ERROR_MARKERS}"
+                f"Analyzer exited with code {exit_code} without NERConfigurationError"
+            )
+        matched_reason = next(
+            (marker for marker in TRITON_CONTRACT_REASON_MARKERS if marker in logs),
+            None,
+        )
+        if matched_reason is None:
+            raise RuntimeError(
+                f"Analyzer raised NERConfigurationError (exit {exit_code}) for an unrelated "
+                f"reason rather than an Analyzer/Triton contract mismatch; expected one of "
+                f"{TRITON_CONTRACT_REASON_MARKERS}"
             )
         return {
             "mode": "startup_abort",
             "exit_code": exit_code,
             "contract_error_verified": True,
-            "matched_error": matched,
+            "matched_error": f"NERConfigurationError: {matched_reason}",
         }
     if mode == "http_503":
         failure_class = (
@@ -196,12 +204,10 @@ def verify_fail_closed_contract_error(
             if isinstance(health_body, dict)
             else None
         )
-        if not isinstance(failure_class, str) or (
-            failure_class not in CONTRACT_HTTP_FAILURE_CLASSES
-            and "contract" not in failure_class.lower()
-        ):
+        if failure_class not in CONTRACT_HTTP_FAILURE_CLASSES:
             raise RuntimeError(
-                f"HTTP 503 health did not report a contract mismatch failure class: {failure_class!r}"
+                f"HTTP 503 health did not report a Triton contract mismatch failure class "
+                f"{sorted(CONTRACT_HTTP_FAILURE_CLASSES)}: got {failure_class!r}"
             )
         return {
             "mode": "http_503",

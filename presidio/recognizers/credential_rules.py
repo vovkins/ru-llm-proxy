@@ -274,35 +274,88 @@ _ACCOUNT_FIELD_STOPWORDS = frozenset(
     {
         "активна",
         "активен",
+        "активирована",
+        "аннулирована",
+        "архивирована",
         "будет",
+        "валидна",
         "введите",
         "включена",
+        "восстановлена",
+        "временная",
         "временно",
+        "выдана",
         "выключена",
         "данные",
+        "деактивирована",
+        "действительна",
+        "действует",
+        "действующая",
         "добавьте",
+        "договор",
         "доступа",
+        "доступна",
         "заблокирована",
+        "заведена",
+        "закрыта",
+        "заморожена",
+        "зарегистрирована",
         "значение",
+        "изменена",
         "используется",
+        "истекла",
+        "комментарий",
+        "корпоративная",
         "логин",
+        "назначена",
+        "настроена",
         "неактивна",
+        "невалидна",
+        "недействительна",
+        "недоступна",
         "неизвестно",
         "нет",
+        "обновлена",
+        "одобрена",
         "описание",
+        "организация",
+        "основная",
+        "отклонена",
         "отключена",
+        "открыта",
+        "отозвана",
         "отсутствует",
+        "оформлена",
         "пароль",
         "передайте",
+        "передана",
+        "перенесена",
+        "подтверждена",
         "пока",
         "поле",
+        "примеч",
+        "примечание",
         "пример",
+        "приостановлена",
         "проверена",
-        "подтверждена",
+        "продлена",
+        "просрочена",
         "пусто",
+        "разблокирована",
+        "резервная",
+        "роль",
+        "сброшена",
+        "служебная",
         "смотрите",
+        "согласована",
         "создана",
+        "списана",
+        "статус",
+        "сформирована",
+        "телефон",
         "тест",
+        "тестовая",
+        "техническая",
         "требуется",
         "удалена",
         "укажите",
@@ -311,13 +364,22 @@ _ACCOUNT_FIELD_STOPWORDS = frozenset(
         "deleted",
         "disabled",
         "empty",
+        "expired",
+        "issued",
         "locked",
         "pending",
+        "revoked",
+        "role",
+        "status",
+        "suspended",
         "unknown",
     }
 )
 _CYRILLIC_WORD_ONLY_RE = re.compile(r"^[А-Яа-яЁё]+$")
 _SAME_LINE_CYRILLIC_PROSE_TAIL_RE = re.compile(r"^[ \t\u00a0]+[А-Яа-яЁё]{2,}")
+_ADJACENT_FIELD_TAIL_RE = re.compile(
+    r"^[ \t\u00a0]+[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}[ \t\u00a0]*[:=]"
+)
 _ENV_TEMPLATE_PLACEHOLDER_RE = re.compile(
     r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[A-Za-z_][A-Za-z0-9_.]*\}\})$"
 )
@@ -453,10 +515,13 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
             return False
         if rule_id == "credential.kv.account":
             quoted = len(raw_value) >= 2 and _QUOTE_PAIRS.get(raw_value[0]) == raw_value[-1]
+            if not quoted and raw_value.endswith(":"):
+                return False
             if (
                 not quoted
                 and _CYRILLIC_WORD_ONLY_RE.fullmatch(value) is not None
                 and _SAME_LINE_CYRILLIC_PROSE_TAIL_RE.match(tail) is not None
+                and _ADJACENT_FIELD_TAIL_RE.match(tail) is None
             ):
                 return False
         return True

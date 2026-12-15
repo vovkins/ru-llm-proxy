@@ -233,6 +233,14 @@ LOGIN_REGRESSION_CASES: tuple[dict[str, object], ...] = (
         "block": True,
         "json_tool_args": False,
     },
+    {
+        "id": "login_account_adjacent_field_no_sep",
+        "text": "Учётная запись: андрей статус: активен.",
+        "values": ("андрей",),
+        "mask": True,
+        "block": True,
+        "json_tool_args": True,
+    },
 )
 
 LOGIN_NEGATIVE_CASES: tuple[dict[str, str], ...] = (
@@ -247,6 +255,10 @@ LOGIN_NEGATIVE_CASES: tuple[dict[str, str], ...] = (
     {
         "id": "login_account_neg_empty",
         "text": "Учётная запись:\nСтатус: активно.",
+    },
+    {
+        "id": "login_account_neg_status_issued",
+        "text": "Учётная запись: выдана.",
     },
     {
         "id": "password_env_placeholder",
@@ -573,14 +585,32 @@ def verify_analyze_spans(
     return cov
 
 
+def _anchored_span_regex(original_text: str, sorted_spans: list[list]) -> re.Pattern[str]:
+    parts: list[str] = []
+    cursor = 0
+    for entity_type, start, end in sorted_spans:
+        parts.append(re.escape(original_text[cursor:start]))
+        parts.append(rf"<{re.escape(entity_type)}_[1-9][0-9]*>")
+        cursor = end
+    parts.append(re.escape(original_text[cursor:]))
+    return re.compile(r"\A" + "".join(parts) + r"\Z", re.DOTALL)
+
+
 def verify_masked_provider_text(
     original_text: str,
     provider_text: str,
     protected_values: tuple[str, ...],
     *,
+    replacement_spans: list[list] | None = None,
     case_id: str = "mask_case",
 ) -> dict:
-    """Verify every significant char of every occurrence of protected_values was masked before egress."""
+    """Verify every significant char of every occurrence of protected_values was masked before egress.
+
+    When replacement_spans (actual Analyzer spans) are supplied, verifies provider_text
+    matches the exact anchored span-replaced template with zero alignment ambiguity.
+    Without replacement_spans, conservatively rejects any alignment that is even
+    potentially ambiguous with an exposed protected character.
+    """
     if not isinstance(provider_text, str):
         raise RuntimeError(f"{case_id}: provider text must be a string")
     expected_spans = expected_spans_for_values(original_text, protected_values)
@@ -594,6 +624,28 @@ def verify_masked_provider_text(
 
     if not PLACEHOLDER_RE.search(provider_text):
         raise RuntimeError(f"{case_id}: provider text contains no PII placeholders")
+
+    if replacement_spans is not None:
+        cov = verify_analyze_spans(
+            original_text,
+            replacement_spans,
+            expected_spans,
+            case_id=case_id,
+        )
+        sorted_spans = sorted(
+            [[str(s[0]), int(s[1]), int(s[2])] for s in replacement_spans],
+            key=lambda item: (item[1], item[2]),
+        )
+        anchored = _anchored_span_regex(original_text, sorted_spans)
+        if anchored.fullmatch(provider_text) is None:
+            raise RuntimeError(
+                f"{case_id}: provider text does not match exact anchored replacement spans"
+            )
+        masked_intervals = [
+            {"entity_type": entity_type, "start": start, "end": end}
+            for entity_type, start, end in sorted_spans
+        ]
+        return {"masked_intervals": masked_intervals, "coverage": cov}
 
     literals = PLACEHOLDER_RUN_RE.split(provider_text)
     if len(literals) < 2:
@@ -615,9 +667,10 @@ def verify_masked_provider_text(
     if any(idx in forbidden_chars for idx in range(suffix_start, len(original_text))):
         raise RuntimeError(f"{case_id}: provider text exposed protected character(s) in suffix")
 
-    literal_positions: list[tuple[int, int]] = [(0, len(prefix))]
+    middles = literals[1:-1]
+    clean_positions: list[tuple[int, int]] = [(0, len(prefix))]
     cursor = len(prefix) + 1
-    for middle in literals[1:-1]:
+    for middle in middles:
         found_pos: int | None = None
         search_from = cursor
         limit = suffix_start - len(middle) - 1
@@ -633,13 +686,49 @@ def verify_masked_provider_text(
             raise RuntimeError(
                 f"{case_id}: provider text exposed protected character(s) between placeholders"
             )
-        literal_positions.append((found_pos, found_pos + len(middle)))
+        clean_positions.append((found_pos, found_pos + len(middle)))
         cursor = found_pos + len(middle) + 1
-    literal_positions.append((suffix_start, len(original_text)))
+    clean_positions.append((suffix_start, len(original_text)))
+
+    # Fail closed if ANY valid alignment of middle literals overlaps forbidden_chars
+    # (prevents an exposed character from hiding behind a later identical occurrence).
+    if middles:
+        earliest: list[int] = []
+        any_cursor = len(prefix) + 1
+        for middle in middles:
+            pos = original_text.find(middle, any_cursor, suffix_start - 1)
+            if pos == -1 or pos + len(middle) >= suffix_start:
+                raise RuntimeError(f"{case_id}: provider text literals cannot align with original text")
+            earliest.append(pos)
+            any_cursor = pos + len(middle) + 1
+
+        latest: list[int] = [0] * len(middles)
+        any_end_limit = suffix_start - 1
+        for idx in range(len(middles) - 1, -1, -1):
+            middle = middles[idx]
+            pos = original_text.rfind(middle, len(prefix) + 1, any_end_limit)
+            if pos == -1 or pos < earliest[idx]:
+                raise RuntimeError(f"{case_id}: provider text literals cannot align with original text")
+            latest[idx] = pos
+            any_end_limit = pos - 1
+
+        for idx, middle in enumerate(middles):
+            search_from = earliest[idx]
+            max_start = latest[idx]
+            while search_from <= max_start:
+                pos = original_text.find(middle, search_from, max_start + len(middle))
+                if pos == -1 or pos > max_start:
+                    break
+                if any(ch in forbidden_chars for ch in range(pos, pos + len(middle))):
+                    raise RuntimeError(
+                        f"{case_id}: provider text alignment is ambiguous with an exposed "
+                        f"protected character; pass replacement_spans to prove exact replacements"
+                    )
+                search_from = pos + 1
 
     masked_intervals = [
         {"entity_type": "PROTECTED", "start": left_end, "end": right_start}
-        for (_, left_end), (right_start, _) in zip(literal_positions, literal_positions[1:])
+        for (_, left_end), (right_start, _) in zip(clean_positions, clean_positions[1:])
     ]
     if any(item["start"] >= item["end"] for item in masked_intervals):
         raise RuntimeError(f"{case_id}: empty masked interval during provider text alignment")
@@ -667,11 +756,26 @@ def verify_masked_json_tool_args(
     provider_raw_args: str,
     protected_field_values: dict[str, tuple[str, ...]],
     *,
+    replacement_spans: list[list] | None = None,
     case_id: str = "json_tool_args",
 ) -> dict:
     """Parse provider JSON tool args and verify structure, types, and full masking of protected fields."""
     if not isinstance(provider_raw_args, str):
         raise RuntimeError(f"{case_id}: provider raw arguments must be a JSON string")
+    if replacement_spans is not None:
+        raw_expected = json.dumps(expected_args, ensure_ascii=False)
+        all_values = tuple(
+            dict.fromkeys(
+                val for vals in protected_field_values.values() for val in vals
+            )
+        )
+        verify_masked_provider_text(
+            raw_expected,
+            provider_raw_args,
+            all_values,
+            replacement_spans=replacement_spans,
+            case_id=f"{case_id}.raw_json",
+        )
     try:
         parsed_provider = json.loads(provider_raw_args)
     except ValueError as exc:
@@ -695,12 +799,19 @@ def verify_masked_json_tool_args(
         if key in protected_field_values:
             if not isinstance(original_value, str) or not isinstance(actual_value, str):
                 raise RuntimeError(f"{case_id}: protected JSON field {key!r} must be a string")
-            field_reports[key] = verify_masked_provider_text(
-                original_value,
-                actual_value,
-                protected_field_values[key],
-                case_id=f"{case_id}.{key}",
-            )
+            if replacement_spans is None:
+                field_reports[key] = verify_masked_provider_text(
+                    original_value,
+                    actual_value,
+                    protected_field_values[key],
+                    case_id=f"{case_id}.{key}",
+                )
+            else:
+                if not PLACEHOLDER_RE.search(actual_value):
+                    raise RuntimeError(
+                        f"{case_id}.{key}: masked JSON field contains no PII placeholder"
+                    )
+                field_reports[key] = {"verified_by_raw_json_spans": True}
         else:
             if actual_value != original_value:
                 raise RuntimeError(
@@ -862,6 +973,7 @@ def _check_mask_chat(
     text: str,
     values: tuple[str, ...],
     *,
+    replacement_spans: list[list] | None = None,
     case_id: str = "mask_chat",
 ) -> None:
     _reset_capture(capture_url)
@@ -896,7 +1008,13 @@ def _check_mask_chat(
     if cap.get("provider_saw_pii_placeholder") is not True:
         raise RuntimeError(f"{case_id}: MASK chat provider did not receive a PII placeholder")
     provider_text = _extract_provider_chat_content(cap, case_id=case_id)
-    verify_masked_provider_text(text, provider_text, values, case_id=case_id)
+    verify_masked_provider_text(
+        text,
+        provider_text,
+        values,
+        replacement_spans=replacement_spans,
+        case_id=case_id,
+    )
 
 
 def _json_tool_call_payload(args: dict | None = None) -> dict:
@@ -940,6 +1058,7 @@ def _check_mask_json_tool_args(
     args: dict | None = None,
     protected_field_values: dict[str, tuple[str, ...]] | None = None,
     *,
+    replacement_spans: list[list] | None = None,
     case_id: str = "json_tool_args",
 ) -> None:
     expected_args = JSON_TOOL_ARGS if args is None else args
@@ -970,6 +1089,7 @@ def _check_mask_json_tool_args(
         expected_args,
         native_args[0],
         field_values,
+        replacement_spans=replacement_spans,
         case_id=case_id,
     )
     message = body["choices"][0]["message"]
@@ -1227,7 +1347,7 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
                 analyze_findings[key] = spans
 
         mask_cases_passed = []
-        for case in (*ANALYZE_CORPUS, *LOGIN_REGRESSION_CASES):
+        for case in ANALYZE_CORPUS:
             if case["mask"]:
                 case_id = str(case["id"])
                 _check_mask_chat(
@@ -1235,6 +1355,19 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
                     capture_url,
                     str(case["text"]),
                     tuple(case["values"]),  # type: ignore[arg-type]
+                    replacement_spans=analyze_findings[case_id],
+                    case_id=f"{spec.name}:mask:{case_id}",
+                )
+                mask_cases_passed.append(case_id)
+        for case in LOGIN_REGRESSION_CASES:
+            if case["mask"]:
+                case_id = str(case["id"])
+                _check_mask_chat(
+                    mask_url,
+                    capture_url,
+                    str(case["text"]),
+                    tuple(case["values"]),  # type: ignore[arg-type]
+                    replacement_spans=analyze_findings[f"{case_id}:text:all"],
                     case_id=f"{spec.name}:mask:{case_id}",
                 )
                 mask_cases_passed.append(case_id)
@@ -1243,6 +1376,7 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
             capture_url,
             JSON_TOOL_ARGS,
             JSON_TOOL_PROTECTED_FIELDS,
+            replacement_spans=analyze_findings["json_args"],
             case_id=f"{spec.name}:mask:json_tool_args",
         )
         mask_cases_passed.append("json_tool_args")
@@ -1251,6 +1385,7 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
             capture_url,
             WINDOW_EDGE_TOOL_ARGS,
             WINDOW_EDGE_TOOL_PROTECTED_FIELDS,
+            replacement_spans=analyze_findings["window_edge_json_args"],
             case_id=f"{spec.name}:mask:window_edge_json_tool_args",
         )
         mask_cases_passed.append("window_edge_json_tool_args")
@@ -1263,6 +1398,7 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
                     capture_url,
                     tool_args,
                     {"note": tuple(case["values"])},  # type: ignore[arg-type]
+                    replacement_spans=analyze_findings[f"{case_id}:json_arguments:all"],
                     case_id=f"{spec.name}:mask:{case_id}_json_tool_args",
                 )
                 mask_cases_passed.append(f"{case_id}_json_tool_args")
