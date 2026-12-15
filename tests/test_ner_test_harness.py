@@ -2126,7 +2126,30 @@ def test_upgrade_rollback_rehearsal_helpers_and_manual_workflow():
     assert ok_http["contract_error_verified"] is True
     with pytest.raises(RuntimeError, match="OOM/SIGKILL"):
         reh.verify_fail_closed_contract_error("startup_abort", exit_code=137, logs="Killed")
-    with pytest.raises(RuntimeError, match="without NERConfigurationError"):
+    # Real Analyzer container logs suppress inner traceback (`raise RuntimeError(...) from None`),
+    # so rehearsal pairs startup refusal logs with a live TritonModel contract probe.
+    ok_probed = reh.verify_fail_closed_contract_error(
+        "startup_abort",
+        exit_code=3,
+        logs="presidio_ner_startup_failed phase=triton_loading failure_class=triton_load_failed\nRuntimeError: Refusing to start Presidio Analyzer.",
+        contract_probe={
+            "error_type": "NERConfigurationError",
+            "message": "Triton identity does not match the trusted artifact",
+        },
+    )
+    assert ok_probed["contract_error_verified"] is True
+    assert ok_probed["matched_error"] == "NERConfigurationError: Triton identity does not match the trusted artifact"
+    with pytest.raises(RuntimeError, match="unrelated reason"):
+        reh.verify_fail_closed_contract_error(
+            "startup_abort",
+            exit_code=3,
+            logs="presidio_ner_startup_failed",
+            contract_probe={
+                "error_type": "NERConfigurationError",
+                "message": "Dynamic padding requires an ONNX export with dynamic sequence axis",
+            },
+        )
+    with pytest.raises(RuntimeError, match="without NER startup refusal"):
         reh.verify_fail_closed_contract_error("startup_abort", exit_code=1, logs="MemoryError")
     with pytest.raises(RuntimeError, match="unrelated reason"):
         reh.verify_fail_closed_contract_error(

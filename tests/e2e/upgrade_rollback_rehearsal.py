@@ -144,6 +144,11 @@ def _container_state(container: str) -> tuple[str, int | None]:
     return status, code
 
 
+STARTUP_REFUSAL_MARKERS = (
+    "presidio_ner_startup_failed",
+    "Refusing to start Presidio Analyzer",
+    "NERConfigurationError",
+)
 TRITON_CONTRACT_REASON_MARKERS = (
     "Triton identity does not match the trusted artifact",
     "Triton tensor contract is invalid",
@@ -164,11 +169,51 @@ def _container_logs(container: str) -> str:
     return (proc.stdout or "") + "\n" + (proc.stderr or "")
 
 
+def _probe_triton_contract_rejection(
+    network: str,
+    analyzer_image_id: str,
+    *,
+    dynamic_padding: bool,
+) -> dict:
+    """Invoke TritonModel contract check directly from analyzer_image against live Triton on network."""
+    probe_code = "\n".join([
+        "import json",
+        "from model_artifact import load_and_verify_runtime_artifact",
+        "from ner.triton_model import TritonModel",
+        "from ner.triton_recognizer import NERConfigurationError, TritonNERRecognizer",
+        "rec = TritonNERRecognizer()",
+        "manifest = load_and_verify_runtime_artifact(rec.model_directory)",
+        "config = json.loads((rec.model_directory / 'config.json').read_text())",
+        "try:",
+        "    model = TritonModel(rec._backend_settings, manifest, config, dynamic_padding=rec._dynamic_padding)",
+        "    model.close()",
+        "    print(json.dumps({'error_type': None, 'message': 'unexpectedly_succeeded'}))",
+        "except NERConfigurationError as exc:",
+        "    print(json.dumps({'error_type': type(exc).__name__, 'message': str(exc)}))",
+        "except Exception as exc:",
+        "    print(json.dumps({'error_type': type(exc).__name__, 'message': str(exc)}))",
+    ])
+    proc = docker(
+        "run", "--rm", "--network", network,
+        "-e", f"PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING={'1' if dynamic_padding else '0'}",
+        analyzer_image_id,
+        "python", "-c", probe_code,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError(f"Triton contract probe produced no output (stderr={proc.stderr!r})")
+    return json.loads(lines[-1])
+
+
 def verify_fail_closed_contract_error(
     mode: str,
     *,
     exit_code: int | None = None,
     logs: str = "",
+    contract_probe: dict | None = None,
     health_body: dict | str | None = None,
 ) -> dict:
     """Confirm fail-closed rejection is specifically an Analyzer<->Triton contract mismatch."""
@@ -177,20 +222,43 @@ def verify_fail_closed_contract_error(
             raise RuntimeError(f"Expected non-zero exit code for startup_abort, got {exit_code!r}")
         if exit_code == 137:
             raise RuntimeError("Analyzer exited with 137 (OOM/SIGKILL), not a contract mismatch error")
-        if "NERConfigurationError" not in logs:
+        if not any(marker in logs for marker in STARTUP_REFUSAL_MARKERS):
             raise RuntimeError(
-                f"Analyzer exited with code {exit_code} without NERConfigurationError"
+                f"Analyzer exited with code {exit_code} without NER startup refusal marker"
             )
-        matched_reason = next(
-            (marker for marker in TRITON_CONTRACT_REASON_MARKERS if marker in logs),
-            None,
-        )
-        if matched_reason is None:
-            raise RuntimeError(
-                f"Analyzer raised NERConfigurationError (exit {exit_code}) for an unrelated "
-                f"reason rather than an Analyzer/Triton contract mismatch; expected one of "
-                f"{TRITON_CONTRACT_REASON_MARKERS}"
+        if contract_probe is not None:
+            error_type = contract_probe.get("error_type")
+            message = str(contract_probe.get("message") or "")
+            if error_type != "NERConfigurationError":
+                raise RuntimeError(
+                    f"Triton contract probe returned {error_type!r} ({message!r}), "
+                    "expected NERConfigurationError"
+                )
+            matched_reason = next(
+                (marker for marker in TRITON_CONTRACT_REASON_MARKERS if marker in message),
+                None,
             )
+            if matched_reason is None:
+                raise RuntimeError(
+                    f"Analyzer raised NERConfigurationError for an unrelated reason ({message!r}) "
+                    f"rather than an Analyzer/Triton contract mismatch; expected one of "
+                    f"{TRITON_CONTRACT_REASON_MARKERS}"
+                )
+        else:
+            if "NERConfigurationError" not in logs:
+                raise RuntimeError(
+                    f"Analyzer exited with code {exit_code} without NERConfigurationError"
+                )
+            matched_reason = next(
+                (marker for marker in TRITON_CONTRACT_REASON_MARKERS if marker in logs),
+                None,
+            )
+            if matched_reason is None:
+                raise RuntimeError(
+                    f"Analyzer raised NERConfigurationError (exit {exit_code}) for an unrelated "
+                    f"reason rather than an Analyzer/Triton contract mismatch; expected one of "
+                    f"{TRITON_CONTRACT_REASON_MARKERS}"
+                )
         return {
             "mode": "startup_abort",
             "exit_code": exit_code,
@@ -217,9 +285,15 @@ def verify_fail_closed_contract_error(
 
 
 def _wait_analyzer_fail_closed(
-    container: str, base_url: str, timeout: float = 90.0
+    container: str,
+    base_url: str,
+    *,
+    network: str,
+    analyzer_image_id: str,
+    dynamic_padding: bool,
+    timeout: float = 90.0,
 ) -> dict:
-    """Confirm mixed Analyzer+Triton pair fails closed with an explicit contract-mismatch error."""
+    """Confirm mixed Analyzer+Triton pair fails closed with an explicit Triton contract-mismatch error."""
     outcome: dict = {}
 
     def _failed_closed() -> bool:
@@ -227,8 +301,14 @@ def _wait_analyzer_fail_closed(
         state, exit_code = _container_state(container)
         if state == "exited" and exit_code not in (None, 0):
             logs = _container_logs(container)
+            probe = _probe_triton_contract_rejection(
+                network, analyzer_image_id, dynamic_padding=dynamic_padding
+            )
             verified = verify_fail_closed_contract_error(
-                "startup_abort", exit_code=exit_code, logs=logs
+                "startup_abort",
+                exit_code=exit_code,
+                logs=logs,
+                contract_probe=probe,
             )
             outcome = {"container_state": state, **verified}
             return True
@@ -404,7 +484,13 @@ def run_single_node_rehearsal(
 
         # Phase 2a: Incompatible mix (old main Triton + new PR Analyzer) must fail closed on contract mismatch
         _start_analyzer(analyzer, net, pr_analyzer_id, port=port, dynamic_padding=True)
-        mix_old_t_new_a = _wait_analyzer_fail_closed(analyzer, base_url)
+        mix_old_t_new_a = _wait_analyzer_fail_closed(
+            analyzer,
+            base_url,
+            network=net,
+            analyzer_image_id=pr_analyzer_id,
+            dynamic_padding=True,
+        )
         phases["mixed_old_triton_new_analyzer"] = {"status": "passed", **mix_old_t_new_a}
 
         # Phase 3: Paired upgrade to PR v2.5 / W=512 / dynamic=1 (Redis volume untouched)
@@ -433,7 +519,13 @@ def run_single_node_rehearsal(
 
         # Phase 3b: Incompatible mix (new PR Triton + old main Analyzer) must fail closed on contract mismatch
         _start_analyzer(analyzer, net, main_analyzer_id, port=port, dynamic_padding=False)
-        mix_new_t_old_a = _wait_analyzer_fail_closed(analyzer, base_url)
+        mix_new_t_old_a = _wait_analyzer_fail_closed(
+            analyzer,
+            base_url,
+            network=net,
+            analyzer_image_id=main_analyzer_id,
+            dynamic_padding=False,
+        )
         phases["mixed_new_triton_old_analyzer"] = {"status": "passed", **mix_new_t_old_a}
 
         # Phase 4: Padding fallback (DYNAMIC_PADDING=0 on same PR v2.5 ONNX; NOT model rollback)
