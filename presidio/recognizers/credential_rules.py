@@ -316,6 +316,8 @@ _ACCOUNT_STATUS_AND_PROSE_WORDS = frozenset(
         "действует",
         "действующая",
         "добавьте",
+        "должен",
+        "должна",
         "доступа",
         "доступна",
         "заблокирована",
@@ -327,6 +329,7 @@ _ACCOUNT_STATUS_AND_PROSE_WORDS = frozenset(
         "используется",
         "истекла",
         "корпоративная",
+        "можно",
         "назначена",
         "настроена",
         "неактивна",
@@ -334,7 +337,10 @@ _ACCOUNT_STATUS_AND_PROSE_WORDS = frozenset(
         "недействительна",
         "недоступна",
         "неизвестно",
+        "нельзя",
+        "необходимо",
         "нет",
+        "нужно",
         "обновлена",
         "одобрена",
         "основная",
@@ -354,10 +360,12 @@ _ACCOUNT_STATUS_AND_PROSE_WORDS = frozenset(
         "проверена",
         "продлена",
         "просрочена",
+        "прошу",
         "пусто",
         "разблокирована",
         "резервная",
         "сброшена",
+        "следует",
         "служебная",
         "смотрите",
         "согласована",
@@ -366,6 +374,7 @@ _ACCOUNT_STATUS_AND_PROSE_WORDS = frozenset(
         "сформирована",
         "тестовая",
         "техническая",
+        "требует",
         "требуется",
         "удалена",
         "уже",
@@ -386,7 +395,9 @@ _ACCOUNT_STATUS_AND_PROSE_WORDS = frozenset(
 )
 _ACCOUNT_FIELD_STOPWORDS = _ACCOUNT_STATUS_AND_PROSE_WORDS | _ACCOUNT_ADJACENT_FIELD_NAMES
 _CYRILLIC_WORD_ONLY_RE = re.compile(r"^[А-Яа-яЁё]+$")
-_RUSSIAN_IMPERATIVE_VALUE_RE = re.compile(r"^[а-яё]{4,}(?:айте|яйте|уйте|ите|ьте|йте)$")
+_RUSSIAN_VERB_PROSE_RE = re.compile(
+    r"^[а-яё]{3,}(?:айте|яйте|уйте|ите|ьте|йте|ать|еть|ить|ыть|оть|уть|ться)$"
+)
 _SAME_LINE_CYRILLIC_PROSE_TAIL_RE = re.compile(r"^[ \t\u00a0]+[А-Яа-яЁё]{2,}")
 _ADJACENT_FIELD_TAIL_RE = re.compile(
     r"^[ \t\u00a0]+(?P<key>[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}"
@@ -535,7 +546,7 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
                 and _CYRILLIC_WORD_ONLY_RE.fullmatch(value) is not None
                 and _SAME_LINE_CYRILLIC_PROSE_TAIL_RE.match(tail) is not None
             ):
-                if _RUSSIAN_IMPERATIVE_VALUE_RE.fullmatch(value.casefold()) is not None:
+                if _RUSSIAN_VERB_PROSE_RE.fullmatch(value.casefold()) is not None:
                     return False
                 adjacent = _ADJACENT_FIELD_TAIL_RE.match(tail)
                 if adjacent is None:
@@ -543,6 +554,7 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
                 key_words = adjacent.group("key").split()
                 if any(
                     word.casefold() in _ACCOUNT_STATUS_AND_PROSE_WORDS
+                    or _RUSSIAN_VERB_PROSE_RE.fullmatch(word.casefold()) is not None
                     for word in key_words
                 ):
                     return False
