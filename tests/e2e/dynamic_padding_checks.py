@@ -250,6 +250,14 @@ LOGIN_REGRESSION_CASES: tuple[dict[str, object], ...] = (
         "json_tool_args": False,
     },
     {
+        "id": "login_account_adjacent_description_field",
+        "text": "Учётная запись: андрей описание: служебная.",
+        "values": ("андрей",),
+        "mask": True,
+        "block": False,
+        "json_tool_args": False,
+    },
+    {
         "id": "login_account_quoted_stopword",
         "text": 'Учётная запись: "status".',
         "values": ("status",),
