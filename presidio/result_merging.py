@@ -6,10 +6,13 @@ import re
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
 from presidio_analyzer import RecognizerResult
 from string_spans import StringSpans
+
+if TYPE_CHECKING:
+    from recognizers.json_strings import JsonArgumentView
 
 
 DETECTION_SOURCE_METADATA_KEY = "ru_llm_detection_source"
@@ -164,6 +167,17 @@ _TRAILING_INITIALS_RE = re.compile(r"[ \t\u00a0]+[А-ЯЁ]\.(?:[ \t\u00a0]?[А-�
 _IDENTIFIER_CHARACTERS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 )
+_COMPLETION_STATUS_RE = re.compile(
+    r"[ \t]*(?:статус[ \t]+завершения|completion[ \t]+status)[ \t]*:[ \t]*"
+    r"(?P<value>done|completed|finished|failed|pending|running|skipped|cancell?ed)"
+    r"[.!]?[ \t]*(?:\r?\n)?",
+    re.IGNORECASE,
+)
+_BOOLEAN_PROPERTY_ASSIGNMENT_RE = re.compile(
+    r"[ \t]*this\.(?P<value>[A-Za-z_$][A-Za-z0-9_$]{0,63})[ \t]*=[ \t]*"
+    r"(?:true|false)[ \t]*;[ \t]*(?:\r?\n)?"
+)
+_FREE_TEXT_ARGUMENT_KEYS = frozenset({"note", "text", "content", "code"})
 # camelCase, ACRONYMWord, snake_case or letters mixed with digits.
 # Generic model predictions that never correct another detection's boundaries.
 _STATISTICAL_RECOGNIZERS = frozenset({"SpacyRecognizer"})
@@ -487,6 +501,40 @@ def _is_sentence_boundary(text: str, index: int) -> bool:
     return True
 
 
+def _is_person_fragment_in_nondata_value(
+    text: str,
+    start: int,
+    end: int,
+    strings: StringSpans,
+    argument_view: JsonArgumentView | None,
+) -> bool:
+    """Require a complete status field or a single boolean assignment as evidence."""
+    if argument_view is not None:
+        index = bisect_right(argument_view.starts, start) - 1
+        if index < 0:
+            return False
+        scalar = argument_view.scalars[index]
+        offsets = scalar.compact_offsets
+        if (
+            scalar.is_key or scalar.key not in _FREE_TEXT_ARGUMENT_KEYS
+            or scalar.decoded is None or end > offsets[-1]
+        ):
+            return False
+        left, right = bisect_left(offsets, start), bisect_left(offsets, end)
+        if (offsets[left], offsets[right]) != (start, end):
+            return False
+        start, end = left, right
+        text = scalar.decoded
+    elif strings.at(start) is not None:
+        return False
+
+    match = _COMPLETION_STATUS_RE.fullmatch(text) or _BOOLEAN_PROPERTY_ASSIGNMENT_RE.fullmatch(text)
+    if match is None:
+        return False
+    left, right = match.span("value")
+    return left <= start < end <= right and (start, end) != (left, right)
+
+
 def merge_results(
     text: str,
     results: Iterable[RecognizerResult],
@@ -494,6 +542,7 @@ def merge_results(
     requested_entities: Iterable[str] | None = None,
     score_threshold: float = 0.0,
     sentence_starts: Iterable[int] = (),
+    argument_view: JsonArgumentView | None = None,
 ) -> MergeOutcome:
     """Merge overlapping results using source and entity specificity."""
     if requested_entities is not None:
@@ -573,6 +622,21 @@ def merge_results(
                 decisions.append(MergeDecision("name_escape_letter_dropped", SOURCE_NONE, source))
                 continue
             result = trimmed
+        if (
+            source == SOURCE_NER
+            and result.entity_type == "PERSON"
+            and not (result.recognition_metadata or {}).get(NER_PERSON_CONTROL_KEY)
+            and _is_person_fragment_in_nondata_value(
+                text, result.start, result.end, strings, argument_view,
+            )
+            and not any(
+                other is not result
+                and _spans_overlap(other.start, other.end, result.start, result.end)
+                for other in results
+            )
+        ):
+            decisions.append(MergeDecision("ner_person_nondata_fragment_suppressed", SOURCE_NONE, source))
+            continue
         if result.entity_type == "ORGANIZATION" and source == SOURCE_NER:
             trimmed = _trim_model_organization(text, result)
             if trimmed is None:

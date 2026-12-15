@@ -1199,6 +1199,8 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
         merge_started_at = time.perf_counter()
         merge_kwargs = dict(requested_entities=request.entities,
                             score_threshold=request.score_threshold, sentence_starts=sentence_starts)
+        if argument_view is not None:
+            merge_kwargs["argument_view"] = argument_view
         try:
             merge_outcome = merge_results(request.text, results, **merge_kwargs)
             if person_window is not None and person_window.used:

@@ -417,6 +417,11 @@ _ACCOUNT_STATUS_AND_PROSE_WORDS = frozenset(
     }
 )
 _ACCOUNT_FIELD_STOPWORDS = _ACCOUNT_STATUS_AND_PROSE_WORDS | _ACCOUNT_ADJACENT_FIELD_NAMES
+_ACCOUNT_ACCESS_FIELD_KEYS = frozenset({
+    ("доступ", "извне"),
+    ("вход", "вручную"),
+    ("вход", "автоматически"),
+})
 _CYRILLIC_WORD_ONLY_RE = re.compile(r"^[А-Яа-яЁё]+$")
 _RUSSIAN_VERB_PROSE_RE = re.compile(
     r"^[а-яё]{4,}(?:айте|яйте|уйте|ите|ьте|йте|ться)$"
@@ -459,6 +464,24 @@ def _is_russian_non_noun_prose(word: str, *, verb_only: bool = False) -> bool:
         return False
     allowed_pos = _RUSSIAN_VERB_OR_PARTICIPLE_POS if verb_only else _RUSSIAN_PROSE_POS
     return parses[0].tag.POS in allowed_pos
+
+
+def _modifies_account_access_field(value: str, head: str) -> bool:
+    """Recognize an adjective agreeing with the noun in a known access heading."""
+    morph = _russian_morph_analyzer()
+    if morph is None:
+        return False
+    parses = [parse for parse in morph.parse(value.casefold()) if parse.is_known]
+    if any("anim" in parse.tag or "Subx" in parse.tag for parse in parses):
+        return False
+    adjectives = {
+        (parse.tag.gender, parse.tag.number, parse.tag.case)
+        for parse in parses if parse.tag.POS == "ADJF"
+    }
+    return bool(adjectives) and any(
+        (parse.tag.gender, parse.tag.number, parse.tag.case) in adjectives
+        for parse in morph.parse(head) if parse.is_known and parse.tag.POS == "NOUN"
+    )
 
 
 class LoginRecognizer(_CapturedCredentialRecognizer):
@@ -605,14 +628,16 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
                 adjacent = _ADJACENT_FIELD_TAIL_RE.match(tail)
                 if adjacent is None:
                     return False
-                key_words = adjacent.group("key").split()
+                key_words = tuple(adjacent.group("key").casefold().split())
+                if key_words in _ACCOUNT_ACCESS_FIELD_KEYS:
+                    return not _modifies_account_access_field(value, key_words[0])
                 if (
-                    key_words[0].casefold() in _ACCOUNT_STATUS_AND_PROSE_WORDS
+                    key_words[0] in _ACCOUNT_STATUS_AND_PROSE_WORDS
                     or _is_russian_non_noun_prose(key_words[0])
                 ):
                     return False
                 if any(
-                    word.casefold() in _ACCOUNT_STATUS_AND_PROSE_WORDS
+                    word in _ACCOUNT_STATUS_AND_PROSE_WORDS
                     or _is_russian_non_noun_prose(word, verb_only=True)
                     for word in key_words[1:]
                 ):

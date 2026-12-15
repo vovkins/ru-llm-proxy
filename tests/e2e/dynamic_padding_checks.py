@@ -274,6 +274,14 @@ LOGIN_REGRESSION_CASES: tuple[dict[str, object], ...] = (
         "json_tool_args": True,
     },
     {
+        "id": "login_account_adjacent_automatic_login_field",
+        "text": "Учётная запись: андрей вход автоматически: разрешён.",
+        "values": ("андрей",),
+        "mask": True,
+        "block": True,
+        "json_tool_args": True,
+    },
+    {
         "id": "login_account_value_noun_at_before_status",
         "text": "Учётная запись: благодать статус: активен.",
         "values": ("благодать",),
@@ -325,6 +333,12 @@ LOGIN_NEGATIVE_CASES: tuple[dict[str, str], ...] = (
         "id": "password_env_placeholder",
         "text": "password=${DB_PASSWORD}",
     },
+)
+
+CLEAN_BLOCK_CASES = (
+    ("completion_status", "Статус завершения: Done."),
+    ("boolean_property_assignment", "this.Smirnov = true;"),
+    ("anonymous_access_status", "Учётная запись: анонимный доступ извне: запрещён."),
 )
 
 SSH_FILTER_TEXT = "ssh Reply@go-i-ml-01"
@@ -1350,6 +1364,29 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
                         f"{spec.name}:{key} expected zero findings for negative case, got {spans!r}"
                     )
                 analyze_findings[key] = spans
+
+        for case_id, text in CLEAN_BLOCK_CASES:
+            args = {"note": text}
+            for input_kind, source, payload in (
+                ("text", text, {
+                    "model": "mock-chat",
+                    "messages": [{"role": "user", "content": text}],
+                    "max_tokens": 128,
+                }),
+                ("json_arguments", json.dumps(args, ensure_ascii=False), _json_tool_call_payload(args)),
+            ):
+                key = f"{case_id}:{input_kind}"
+                spans = _analyze_case(analyzer_url, source, input_kind=input_kind)
+                if spans:
+                    raise RuntimeError(f"{spec.name}:{key} expected zero findings, got {spans!r}")
+                analyze_findings[key] = spans
+                _reset_capture(capture_url)
+                status, _ = _http_json(
+                    "POST", f"{block_url}/v1/chat/completions", payload,
+                    headers={"Authorization": f"Bearer {MASTER_KEY}"}, timeout=120.0,
+                )
+                if status != 200 or _read_capture(capture_url).get("provider_requests") != 1:
+                    raise RuntimeError(f"{spec.name}:{key} expected 200 and one provider call, got {status}")
 
         ssh_json_text = json.dumps({"cmd": SSH_FILTER_TEXT, "count": 1}, ensure_ascii=False)
         for input_kind, payload_text in (("text", SSH_FILTER_TEXT), ("json_arguments", ssh_json_text)):
