@@ -422,6 +422,7 @@ _RUSSIAN_VERB_PROSE_RE = re.compile(
     r"^[а-яё]{4,}(?:айте|яйте|уйте|ите|ьте|йте|ться)$"
 )
 _RUSSIAN_PROSE_POS = frozenset({"INFN", "VERB", "PRTS", "ADVB", "PRED", "PRCL", "CONJ", "PREP"})
+_RUSSIAN_VERB_OR_PARTICIPLE_POS = frozenset({"INFN", "VERB", "PRTS"})
 _SAME_LINE_CYRILLIC_PROSE_TAIL_RE = re.compile(r"^[ \t\u00a0]+[А-Яа-яЁё]{2,}")
 _ADJACENT_FIELD_TAIL_RE = re.compile(
     r"^[ \t\u00a0]+(?P<key>[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}"
@@ -443,8 +444,8 @@ def _russian_morph_analyzer():
 
 
 @lru_cache(maxsize=2048)
-def _is_russian_non_noun_prose(word: str) -> bool:
-    """Return True for unambiguous known Russian verbs/infinitives/participles/adverbs (never nouns/names)."""
+def _is_russian_non_noun_prose(word: str, *, verb_only: bool = False) -> bool:
+    """Return True for unambiguous known Russian verbs/participles (or broader non-noun prose)."""
     lowered = word.casefold()
     if _RUSSIAN_VERB_PROSE_RE.fullmatch(lowered) is not None:
         return True
@@ -456,7 +457,8 @@ def _is_russian_non_noun_prose(word: str) -> bool:
         return False
     if any(parse.tag.POS == "NOUN" and parse.score >= 0.05 for parse in parses):
         return False
-    return parses[0].tag.POS in _RUSSIAN_PROSE_POS
+    allowed_pos = _RUSSIAN_VERB_OR_PARTICIPLE_POS if verb_only else _RUSSIAN_PROSE_POS
+    return parses[0].tag.POS in allowed_pos
 
 
 class LoginRecognizer(_CapturedCredentialRecognizer):
@@ -604,10 +606,15 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
                 if adjacent is None:
                     return False
                 key_words = adjacent.group("key").split()
+                if (
+                    key_words[0].casefold() in _ACCOUNT_STATUS_AND_PROSE_WORDS
+                    or _is_russian_non_noun_prose(key_words[0])
+                ):
+                    return False
                 if any(
                     word.casefold() in _ACCOUNT_STATUS_AND_PROSE_WORDS
-                    or _is_russian_non_noun_prose(word)
-                    for word in key_words
+                    or _is_russian_non_noun_prose(word, verb_only=True)
+                    for word in key_words[1:]
                 ):
                     return False
         return True

@@ -266,6 +266,14 @@ LOGIN_REGRESSION_CASES: tuple[dict[str, object], ...] = (
         "json_tool_args": True,
     },
     {
+        "id": "login_account_adjacent_noun_adverb_field",
+        "text": "Учётная запись: андрей доступ извне: закрыт.",
+        "values": ("андрей",),
+        "mask": True,
+        "block": True,
+        "json_tool_args": True,
+    },
+    {
         "id": "login_account_value_noun_at_before_status",
         "text": "Учётная запись: благодать статус: активен.",
         "values": ("благодать",),
