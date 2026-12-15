@@ -278,6 +278,10 @@ LOGIN_NEGATIVE_CASES: tuple[dict[str, str], ...] = (
         "text": "Учётная запись: выдана.",
     },
     {
+        "id": "login_account_neg_prose_with_colon",
+        "text": "Учётная запись: успешно создана для сотрудника: доступ активен.",
+    },
+    {
         "id": "password_env_placeholder",
         "text": "password=${DB_PASSWORD}",
     },

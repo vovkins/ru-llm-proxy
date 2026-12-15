@@ -23,6 +23,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -208,6 +209,33 @@ def _probe_triton_contract_rejection(
     return json.loads(lines[-1])
 
 
+ALLOWED_MAIN_FAILURE_PHASES = frozenset({
+    ("triton_loading", "triton_load_failed"),
+    ("triton_readiness", "triton_contract_invalid"),
+})
+_PHASE_CLASS_RE = re.compile(r"\bphase=([a-z0-9_]+)\s+failure_class=([a-z0-9_]+)\b")
+
+
+def _extract_startup_failure_phase(logs: str) -> tuple[str | None, str | None]:
+    """Extract (phase, failure_class) from Analyzer's structured startup failure logs."""
+    for line in logs.splitlines():
+        if "presidio_ner_startup_failed" in line and "{" in line:
+            start = line.find("{")
+            try:
+                parsed = json.loads(line[start:])
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("event") == "presidio_ner_startup_failed":
+                phase = parsed.get("phase")
+                failure_class = parsed.get("failure_class")
+                if isinstance(phase, str) and isinstance(failure_class, str):
+                    return phase, failure_class
+    match = _PHASE_CLASS_RE.search(logs)
+    if match:
+        return match.group(1), match.group(2)
+    return None, None
+
+
 def verify_fail_closed_contract_error(
     mode: str,
     *,
@@ -226,7 +254,13 @@ def verify_fail_closed_contract_error(
             raise RuntimeError(
                 f"Analyzer exited with code {exit_code} without NER startup refusal marker"
             )
+        main_phase, main_failure_class = _extract_startup_failure_phase(logs)
         if contract_probe is not None:
+            if (main_phase, main_failure_class) not in ALLOWED_MAIN_FAILURE_PHASES:
+                raise RuntimeError(
+                    f"Main Analyzer failed in phase={main_phase!r}, failure_class={main_failure_class!r} "
+                    f"instead of a Triton loading/contract stage {sorted(ALLOWED_MAIN_FAILURE_PHASES)}"
+                )
             error_type = contract_probe.get("error_type")
             message = str(contract_probe.get("message") or "")
             if error_type != "NERConfigurationError":
@@ -259,12 +293,16 @@ def verify_fail_closed_contract_error(
                     f"reason rather than an Analyzer/Triton contract mismatch; expected one of "
                     f"{TRITON_CONTRACT_REASON_MARKERS}"
                 )
-        return {
+        result = {
             "mode": "startup_abort",
             "exit_code": exit_code,
             "contract_error_verified": True,
             "matched_error": f"NERConfigurationError: {matched_reason}",
         }
+        if main_phase is not None:
+            result["main_failure_phase"] = main_phase
+            result["main_failure_class"] = main_failure_class
+        return result
     if mode == "http_503":
         failure_class = (
             health_body.get("ner_failure_class")

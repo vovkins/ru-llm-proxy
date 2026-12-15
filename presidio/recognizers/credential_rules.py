@@ -270,14 +270,32 @@ def _defined_code_symbols(text):
     return set(_DEFINED_SYMBOL_RE.findall(text)) if _CODE_CONTEXT_RE.search(text) else set()
 
 
-_ACCOUNT_FIELD_STOPWORDS = frozenset(
+_ACCOUNT_ADJACENT_FIELD_NAMES = frozenset(
     {
+        "договор",
+        "комментарий",
+        "логин",
+        "организация",
+        "пароль",
+        "примеч",
+        "примечание",
+        "роль",
+        "статус",
+        "телефон",
+        "role",
+        "status",
+    }
+)
+_ACCOUNT_STATUS_AND_PROSE_WORDS = frozenset(
+    {
+        "автоматически",
         "активна",
         "активен",
         "активирована",
         "аннулирована",
         "архивирована",
         "будет",
+        "была",
         "валидна",
         "введите",
         "включена",
@@ -292,7 +310,6 @@ _ACCOUNT_FIELD_STOPWORDS = frozenset(
         "действует",
         "действующая",
         "добавьте",
-        "договор",
         "доступа",
         "доступна",
         "заблокирована",
@@ -304,9 +321,7 @@ _ACCOUNT_FIELD_STOPWORDS = frozenset(
         "изменена",
         "используется",
         "истекла",
-        "комментарий",
         "корпоративная",
-        "логин",
         "назначена",
         "настроена",
         "неактивна",
@@ -318,7 +333,6 @@ _ACCOUNT_FIELD_STOPWORDS = frozenset(
         "обновлена",
         "одобрена",
         "описание",
-        "организация",
         "основная",
         "отклонена",
         "отключена",
@@ -326,15 +340,13 @@ _ACCOUNT_FIELD_STOPWORDS = frozenset(
         "отозвана",
         "отсутствует",
         "оформлена",
-        "пароль",
         "передайте",
         "передана",
         "перенесена",
         "подтверждена",
         "пока",
         "поле",
-        "примеч",
-        "примечание",
+        "полностью",
         "пример",
         "приостановлена",
         "проверена",
@@ -343,22 +355,21 @@ _ACCOUNT_FIELD_STOPWORDS = frozenset(
         "пусто",
         "разблокирована",
         "резервная",
-        "роль",
         "сброшена",
         "служебная",
         "смотрите",
         "согласована",
         "создана",
         "списана",
-        "статус",
         "сформирована",
-        "телефон",
         "тест",
         "тестовая",
         "техническая",
         "требуется",
         "удалена",
+        "уже",
         "укажите",
+        "успешно",
         "шаблон",
         "active",
         "deleted",
@@ -369,17 +380,16 @@ _ACCOUNT_FIELD_STOPWORDS = frozenset(
         "locked",
         "pending",
         "revoked",
-        "role",
-        "status",
         "suspended",
         "unknown",
     }
 )
+_ACCOUNT_FIELD_STOPWORDS = _ACCOUNT_STATUS_AND_PROSE_WORDS | _ACCOUNT_ADJACENT_FIELD_NAMES
 _CYRILLIC_WORD_ONLY_RE = re.compile(r"^[А-Яа-яЁё]+$")
 _SAME_LINE_CYRILLIC_PROSE_TAIL_RE = re.compile(r"^[ \t\u00a0]+[А-Яа-яЁё]{2,}")
 _ADJACENT_FIELD_TAIL_RE = re.compile(
-    r"^[ \t\u00a0]+[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}"
-    r"(?:[ \t\u00a0]+[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}){0,2}"
+    r"^[ \t\u00a0]+(?P<first>[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31})"
+    r"(?:[ \t\u00a0]+[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}){0,1}"
     r"[ \t\u00a0]*[:=]"
 )
 _ENV_TEMPLATE_PLACEHOLDER_RE = re.compile(
@@ -523,9 +533,14 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
                 not quoted
                 and _CYRILLIC_WORD_ONLY_RE.fullmatch(value) is not None
                 and _SAME_LINE_CYRILLIC_PROSE_TAIL_RE.match(tail) is not None
-                and _ADJACENT_FIELD_TAIL_RE.match(tail) is None
             ):
-                return False
+                adjacent = _ADJACENT_FIELD_TAIL_RE.match(tail)
+                if (
+                    adjacent is None
+                    or adjacent.group("first").casefold()
+                    in _ACCOUNT_STATUS_AND_PROSE_WORDS
+                ):
+                    return False
         return True
 
 
