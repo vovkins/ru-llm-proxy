@@ -241,6 +241,23 @@ LOGIN_REGRESSION_CASES: tuple[dict[str, object], ...] = (
         "block": True,
         "json_tool_args": True,
     },
+    {
+        "id": "login_account_adjacent_multiword_field",
+        "text": "Учётная запись: андрей дата регистрации: завтра.",
+        "values": ("андрей",),
+        "mask": True,
+        "block": False,
+        "json_tool_args": False,
+    },
+    {
+        "id": "login_account_quoted_stopword",
+        "text": 'Учётная запись: "status".',
+        "values": ("status",),
+        "mask": True,
+        "block": False,
+        "json_tool_args": False,
+        "canary": False,
+    },
 )
 
 LOGIN_NEGATIVE_CASES: tuple[dict[str, str], ...] = (
@@ -491,6 +508,7 @@ ALL_CANARIES = tuple(
     dict.fromkeys(
         value
         for case in (*ANALYZE_CORPUS, *LOGIN_REGRESSION_CASES)
+        if case.get("canary", True)
         for value in case["values"]  # type: ignore[union-attr]
     )
 )

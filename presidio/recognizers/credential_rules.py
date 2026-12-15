@@ -378,7 +378,9 @@ _ACCOUNT_FIELD_STOPWORDS = frozenset(
 _CYRILLIC_WORD_ONLY_RE = re.compile(r"^[А-Яа-яЁё]+$")
 _SAME_LINE_CYRILLIC_PROSE_TAIL_RE = re.compile(r"^[ \t\u00a0]+[А-Яа-яЁё]{2,}")
 _ADJACENT_FIELD_TAIL_RE = re.compile(
-    r"^[ \t\u00a0]+[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}[ \t\u00a0]*[:=]"
+    r"^[ \t\u00a0]+[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}"
+    r"(?:[ \t\u00a0]+[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}){0,2}"
+    r"[ \t\u00a0]*[:=]"
 )
 _ENV_TEMPLATE_PLACEHOLDER_RE = re.compile(
     r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[A-Za-z_][A-Za-z0-9_.]*\}\})$"
@@ -505,9 +507,6 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
             return any(character.isdigit() for character in value) or any(
                 separator in value for separator in ("-", "_")
             )
-        if rule_id == "credential.kv.account":
-            if value.casefold() in _ACCOUNT_FIELD_STOPWORDS:
-                return False
         return True
 
     def _accept_match(self, value: str, rule_id: str, raw_value: str, tail: str) -> bool:
@@ -515,7 +514,10 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
             return False
         if rule_id == "credential.kv.account":
             quoted = len(raw_value) >= 2 and _QUOTE_PAIRS.get(raw_value[0]) == raw_value[-1]
-            if not quoted and raw_value.endswith(":"):
+            if not quoted and (
+                raw_value.endswith(":")
+                or value.casefold() in _ACCOUNT_FIELD_STOPWORDS
+            ):
                 return False
             if (
                 not quoted

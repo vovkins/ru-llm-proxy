@@ -2140,6 +2140,12 @@ def test_upgrade_rollback_rehearsal_helpers_and_manual_workflow():
             exit_code=3,
             logs="NERConfigurationError: local NER model identity does not match code",
         )
+    with pytest.raises(RuntimeError, match="unrelated reason"):
+        reh.verify_fail_closed_contract_error(
+            "startup_abort",
+            exit_code=3,
+            logs="NERConfigurationError: Dynamic padding requires an ONNX export with dynamic sequence axis",
+        )
     with pytest.raises(RuntimeError, match="Triton contract mismatch failure class"):
         reh.verify_fail_closed_contract_error(
             "http_503", health_body={"ner_failure_class": "triton_unavailable"}

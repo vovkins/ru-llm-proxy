@@ -147,7 +147,6 @@ def _container_state(container: str) -> tuple[str, int | None]:
 TRITON_CONTRACT_REASON_MARKERS = (
     "Triton identity does not match the trusted artifact",
     "Triton tensor contract is invalid",
-    "Dynamic padding requires an ONNX export with dynamic sequence axis",
     "Triton configuration must contain identity parameters",
 )
 CONTRACT_HTTP_FAILURE_CLASSES = frozenset({
