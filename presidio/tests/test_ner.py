@@ -1347,3 +1347,83 @@ def test_org_field_location_window_boundary_is_not_promoted_under_organization_f
         supporting_org_location_spans=(),
     )
     assert len(kept_loc) == 2
+
+
+def test_ssh_login_filter_and_env_placeholder_suppression_in_result_merging():
+    from presidio_analyzer import RecognizerResult
+    from recognizers.credential_rules import LoginRecognizer
+    from result_merging import (
+        DETECTION_SOURCE_METADATA_KEY,
+        SOURCE_NER,
+        SOURCE_STRUCTURAL,
+        merge_results,
+    )
+
+    ssh_text = "ssh Reply@go-i-ml-01"
+    native_login = LoginRecognizer().analyze(ssh_text, ["LOGIN"])
+    native_host = [
+        RecognizerResult(
+            entity_type="HOSTNAME",
+            start=10,
+            end=20,
+            score=0.85,
+            recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_STRUCTURAL},
+        )
+    ]
+    ner_ssh = [
+        RecognizerResult(
+            entity_type="LOGIN",
+            start=4,
+            end=20,
+            score=0.9,
+            recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_NER},
+        )
+    ]
+
+    # LOGIN-only filter must emit ONLY Reply, never @go-i-ml-01.
+    only_login = merge_results(
+        ssh_text,
+        [*native_login, *ner_ssh],
+        requested_entities=["LOGIN"],
+        score_threshold=0.35,
+    ).results
+    assert [(r.entity_type, ssh_text[r.start:r.end]) for r in only_login] == [("LOGIN", "Reply")]
+
+    # Full merge preserves both LOGIN and HOSTNAME cleanly without stray '@'.
+    full_ssh = merge_results(
+        ssh_text,
+        [*native_login, *native_host, *ner_ssh],
+        requested_entities=None,
+        score_threshold=0.35,
+    ).results
+    assert [(r.entity_type, ssh_text[r.start:r.end]) for r in full_ssh] == [
+        ("LOGIN", "Reply"),
+        ("HOSTNAME", "go-i-ml-01"),
+    ]
+
+    # Email-style login stays intact under LOGIN filter.
+    email_text = "Пользователь входит как tester@example.test."
+    email_native = LoginRecognizer().analyze(email_text, ["LOGIN"])
+    email_merged = merge_results(
+        email_text,
+        email_native,
+        requested_entities=["LOGIN"],
+        score_threshold=0.35,
+    ).results
+    assert [(r.entity_type, email_text[r.start:r.end]) for r in email_merged] == [
+        ("LOGIN", "tester@example.test")
+    ]
+
+    # Unquoted env placeholder password=${DB_PASSWORD} suppresses NER '$' fragment.
+    env_text = "password=${DB_PASSWORD}"
+    ner_dollar = [
+        RecognizerResult(
+            entity_type="PASSWORD",
+            start=9,
+            end=10,
+            score=0.95,
+            recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_NER},
+        )
+    ]
+    env_merged = merge_results(env_text, ner_dollar, score_threshold=0.35).results
+    assert env_merged == ()

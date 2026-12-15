@@ -799,7 +799,6 @@ def _expand_split_word_left(
         and text[new_start - 1] == "."
         and new_start >= 2
         and (text[new_start - 2].isalnum() or text[new_start - 2] in "_)")
-        and full_word.islower()
     ):
         return span
     return (new_start, end, label, score)

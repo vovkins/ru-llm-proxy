@@ -270,6 +270,59 @@ def _defined_code_symbols(text):
     return set(_DEFINED_SYMBOL_RE.findall(text)) if _CODE_CONTEXT_RE.search(text) else set()
 
 
+_ACCOUNT_FIELD_STOPWORDS = frozenset(
+    {
+        "активна",
+        "активен",
+        "будет",
+        "введите",
+        "включена",
+        "временно",
+        "выключена",
+        "данные",
+        "добавьте",
+        "доступа",
+        "заблокирована",
+        "значение",
+        "используется",
+        "логин",
+        "неактивна",
+        "неизвестно",
+        "нет",
+        "описание",
+        "отключена",
+        "отсутствует",
+        "пароль",
+        "передайте",
+        "пока",
+        "поле",
+        "пример",
+        "проверена",
+        "подтверждена",
+        "пусто",
+        "смотрите",
+        "создана",
+        "тест",
+        "требуется",
+        "удалена",
+        "укажите",
+        "шаблон",
+        "active",
+        "deleted",
+        "disabled",
+        "empty",
+        "locked",
+        "pending",
+        "unknown",
+    }
+)
+_CYRILLIC_WORD_ONLY_RE = re.compile(r"^[А-Яа-яЁё]+$")
+_SAME_LINE_CYRILLIC_PROSE_TAIL_RE = re.compile(r"^[ \t\u00a0]+[А-Яа-яЁё]{2,}")
+_ENV_TEMPLATE_PLACEHOLDER_RE = re.compile(
+    r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[A-Za-z_][A-Za-z0-9_.]*\}\})$"
+)
+
+
 class LoginRecognizer(_CapturedCredentialRecognizer):
     """Recognize login values behind strict login and username keys."""
 
@@ -286,6 +339,13 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
             rf"логин(?:\s+пользователя|\s+(?:в|для)\s+"
             rf"[A-Za-zА-Яа-яЁё0-9._-]+)?",
             0.75,
+        ),
+        _assignment_rule(
+            "credential.kv.account",
+            r"уч[её]тная[ \t\u00a0]+запись"
+            r"(?:[ \t\u00a0]+пользователя|"
+            r"[ \t\u00a0]+(?:в|для)[ \t\u00a0]+[A-Za-zА-Яа-яЁё0-9._-]+)?",
+            0.8,
         ),
         _CredentialRule(
             "credential.context.technical-user",
@@ -383,6 +443,22 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
             return any(character.isdigit() for character in value) or any(
                 separator in value for separator in ("-", "_")
             )
+        if rule_id == "credential.kv.account":
+            if value.casefold() in _ACCOUNT_FIELD_STOPWORDS:
+                return False
+        return True
+
+    def _accept_match(self, value: str, rule_id: str, raw_value: str, tail: str) -> bool:
+        if not self._accept_value(value, rule_id):
+            return False
+        if rule_id == "credential.kv.account":
+            quoted = len(raw_value) >= 2 and _QUOTE_PAIRS.get(raw_value[0]) == raw_value[-1]
+            if (
+                not quoted
+                and _CYRILLIC_WORD_ONLY_RE.fullmatch(value) is not None
+                and _SAME_LINE_CYRILLIC_PROSE_TAIL_RE.match(tail) is not None
+            ):
+                return False
         return True
 
 
@@ -812,7 +888,7 @@ def accepted_rule_ids() -> tuple[str, ...]:
 
 
 def credential_reference_spans(text):
-    """Return bare uppercase variable references, never quoted literal values."""
+    """Return bare uppercase code references and unquoted env template placeholders."""
     spans = []
     defined_symbols = _defined_code_symbols(text)
     for cls in (LoginRecognizer, PasswordRecognizer, SecretKeyRecognizer, AuthTokenRecognizer):
@@ -821,6 +897,9 @@ def credential_reference_spans(text):
                 start, end = match.span("value")
                 quoted = text[start] in _QUOTE_PAIRS
                 start, end, value = _strip_value_wrapper(text, start, end)
-                if not quoted and value in defined_symbols:
+                if not quoted and (
+                    value in defined_symbols
+                    or _ENV_TEMPLATE_PLACEHOLDER_RE.fullmatch(value) is not None
+                ):
                     spans.append((start, end))
     return spans

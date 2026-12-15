@@ -1528,6 +1528,19 @@ def test_dynamic_padding_mask_chat_requires_exact_text_restoration(monkeypatch):
             "provider_requests": 1,
             "provider_saw_canary": False,
             "provider_saw_pii_placeholder": True,
+            "provider_captured_texts": [
+                json.dumps(
+                    {
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": "Клиент <PERSON_1>, договор <CONTRACT_NUMBER_1>.",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+            ],
         },
     )
 
@@ -2091,6 +2104,35 @@ def test_upgrade_rollback_rehearsal_helpers_and_manual_workflow():
     assert "workflow_dispatch" in job["if"] and "run_upgrade_rehearsal" in job["if"]
     assert "upgrade-rollback-rehearsal" not in workflow["jobs"]["real-model-integration"]["needs"]
 
+    # Fail-closed contract verification must require contract mismatch, rejecting OOM or arbitrary crash.
+    ok_abort = reh.verify_fail_closed_contract_error(
+        "startup_abort",
+        exit_code=3,
+        logs="Traceback...\nNERConfigurationError: Triton model dims mismatch",
+    )
+    assert ok_abort["contract_error_verified"] is True
+    assert ok_abort["matched_error"] == "NERConfigurationError"
+    ok_http = reh.verify_fail_closed_contract_error(
+        "http_503",
+        health_body={"ner_failure_class": "triton_contract_invalid"},
+    )
+    assert ok_http["contract_error_verified"] is True
+    with pytest.raises(RuntimeError, match="OOM/SIGKILL"):
+        reh.verify_fail_closed_contract_error("startup_abort", exit_code=137, logs="Killed")
+    with pytest.raises(RuntimeError, match="without contract mismatch marker"):
+        reh.verify_fail_closed_contract_error("startup_abort", exit_code=1, logs="MemoryError")
+    with pytest.raises(RuntimeError, match="contract mismatch failure class"):
+        reh.verify_fail_closed_contract_error(
+            "http_503", health_body={"ner_failure_class": "triton_unavailable"}
+        )
+
+    # Rehearsal must test both incompatible pairs and never claim cache_isolated on mixed A+B pool.
+    rehearsal_src = (ROOT / "tests/e2e/upgrade_rollback_rehearsal.py").read_text()
+    assert "mixed_old_triton_new_analyzer" in rehearsal_src
+    assert "mixed_new_triton_old_analyzer" in rehearsal_src
+    assert "cache_isolated" not in rehearsal_src
+    assert "signatures_match_before_traffic" in rehearsal_src
+
 
 @pytest.mark.parametrize("status,expected", [
     ("success", 0), ("failure", 1), ("cancelled", 1), ("skipped", 1), ("", 1),
@@ -2120,3 +2162,231 @@ def test_existing_make_commands_dispatch_without_docker(target, suite, build):
     assert f"ner_integration.py {suite} " in command
     assert ("--build-model" in command) == build
     assert "docker compose" not in result.stdout
+
+
+def test_mask_and_analyze_completeness_checks_reject_partial_and_repeated_leaks():
+    """Negative and positive tests proving completeness checks catch single-char, repeat, and JSON leaks."""
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    import dynamic_padding_checks as dpc
+
+    text = "Учётная запись: иван.петров."
+    val = "иван.петров"
+    start = text.index(val)
+    end = start + len(val)
+    expected = dpc.expected_spans_for_values(text, (val,), entity_type="LOGIN")
+
+    # Positive: exact single span and 4 adjacent masks covering every significant char.
+    dpc.verify_analyze_spans(
+        text,
+        [["LOGIN", start, end]],
+        expected,
+        allowed_entity_types={"LOGIN"},
+        require_typed=True,
+        exact_matches=(("LOGIN", start, end),),
+    )
+    dpc.verify_analyze_spans(
+        text,
+        [
+            ["PERSON", start, start + 4],
+            ["LOGIN", start + 4, start + 5],
+            ["PERSON", start + 5, end],
+        ],
+        expected,
+    )
+
+    # Negative analyze: missing first char, missing last char, missing middle dot, overlap, wrong class.
+    with pytest.raises(RuntimeError, match="incomplete coverage"):
+        dpc.verify_analyze_spans(text, [["LOGIN", start + 1, end]], expected)
+    with pytest.raises(RuntimeError, match="incomplete coverage"):
+        dpc.verify_analyze_spans(text, [["LOGIN", start, end - 1]], expected)
+    with pytest.raises(RuntimeError, match="incomplete coverage"):
+        dpc.verify_analyze_spans(
+            text,
+            [["PERSON", start, start + 4], ["PERSON", start + 5, end]],
+            expected,
+        )
+    with pytest.raises(RuntimeError, match="overlapping spans"):
+        dpc.verify_analyze_spans(
+            text,
+            [["LOGIN", start, start + 6], ["PERSON", start + 4, end]],
+            expected,
+        )
+    with pytest.raises(RuntimeError, match="unexpected entity_type"):
+        dpc.verify_analyze_spans(
+            text,
+            [["PERSON", start, end]],
+            expected,
+            allowed_entity_types={"LOGIN"},
+        )
+    with pytest.raises(RuntimeError, match="incomplete typed coverage"):
+        dpc.verify_analyze_spans(
+            text,
+            [["PERSON", start, end]],
+            expected,
+            require_typed=True,
+        )
+
+    # Positive provider text: single placeholder, adjacent placeholders, whitespace-split multiword name.
+    dpc.verify_masked_provider_text(text, "Учётная запись: <LOGIN_1>.", (val,))
+    dpc.verify_masked_provider_text(
+        text,
+        "Учётная запись: <PERSON_1><PERSON_2><PERSON_3><PERSON_4>",
+        (val,),
+    )
+    dpc.verify_masked_provider_text(
+        "Клиент Олег Волков подписал договор.",
+        "Клиент <PERSON_1> <PERSON_2> подписал договор.",
+        ("Олег Волков",),
+    )
+
+    # Negative provider text: open first char, open last char, open middle char, 511-repeat tail leak.
+    for leaked in (
+        "Учётная запись: и<LOGIN_1>.",
+        "Учётная запись: <LOGIN_1>в.",
+        "Учётная запись: <PERSON_1>.<PERSON_2>.",
+        "Учётная запись: <PERSON_1>ван.петров.",
+        "Учётная запись: иван.петров.",
+    ):
+        with pytest.raises(RuntimeError):
+            dpc.verify_masked_provider_text(text, leaked, (val,))
+
+    # Negative: missed one of multiple distinct values.
+    multi = "Клиент Олег Волков, логин=oleg.volkov."
+    with pytest.raises(RuntimeError):
+        dpc.verify_masked_provider_text(
+            multi,
+            "Клиент <PERSON_1>, логин=oleg.volkov.",
+            ("Олег Волков", "oleg.volkov"),
+        )
+
+    # Negative vs positive: repeated occurrences of the same value.
+    rep = "Учётная запись: иван.петров; повтор: иван.петров."
+    dpc.verify_masked_provider_text(
+        rep,
+        "Учётная запись: <LOGIN_1>; повтор: <LOGIN_1>.",
+        (val,),
+    )
+    with pytest.raises(RuntimeError):
+        dpc.verify_masked_provider_text(
+            rep,
+            "Учётная запись: <LOGIN_1>; повтор: иван.петров.",
+            (val,),
+        )
+
+    # JSON tool args: must fail if provider saw partial value even when restored JSON matches exact original.
+    orig_args = {"note": text, "count": 42}
+    protected_fields = {"note": (val,)}
+    dpc.verify_masked_json_tool_args(
+        orig_args,
+        json.dumps({"note": "Учётная запись: <LOGIN_1>.", "count": 42}, ensure_ascii=False),
+        protected_fields,
+    )
+    with pytest.raises(RuntimeError):
+        dpc.verify_masked_json_tool_args(
+            orig_args,
+            json.dumps({"note": "Учётная запись: <PERSON_1>ван.петров.", "count": 42}, ensure_ascii=False),
+            protected_fields,
+        )
+    with pytest.raises(RuntimeError, match="changed type"):
+        dpc.verify_masked_json_tool_args(
+            orig_args,
+            json.dumps({"note": "Учётная запись: <LOGIN_1>.", "count": "42"}, ensure_ascii=False),
+            protected_fields,
+        )
+
+    # BLOCK checks: must require 422 pii_blocked, zero leaks, zero provider requests.
+    ok_body = {"error": {"code": "pii_blocked", "message": "Request blocked by PII policy"}}
+    ok_cap = {"provider_requests": 0, "provider_saw_canary": False, "provider_captured_texts": []}
+    dpc.verify_block_response(422, ok_body, ok_cap, (val,))
+    with pytest.raises(RuntimeError, match="expected 422"):
+        dpc.verify_block_response(200, ok_body, ok_cap, (val,))
+    with pytest.raises(RuntimeError, match="reached provider"):
+        dpc.verify_block_response(422, ok_body, {**ok_cap, "provider_requests": 1}, (val,))
+    with pytest.raises(RuntimeError, match="leaked"):
+        dpc.verify_block_response(
+            422,
+            {"error": {"code": "pii_blocked", "message": "blocked иван.петров"}},
+            ok_cap,
+            (val,),
+        )
+
+
+def test_pinned_tokenizer_probes_record_protocol_and_benchmark_token_counts(monkeypatch):
+    """Protocol checks and benchmark reports must measure prompt token lengths via pinned image tokenizer."""
+    import importlib
+
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    sys.path.insert(0, str(ROOT / "tests/load"))
+    import ner_protocol_checks as npc
+    bench = importlib.import_module("dynamic_padding_ab_bench")
+
+    # Protocol fixture image probe: passes when all fixtures exceed MAX_CONTENT_TOKENS.
+    expected_keys = sorted(npc._window_fixture_texts())
+    monkeypatch.setattr(
+        npc,
+        "offline_probe",
+        lambda _img, *_cmd: SimpleNamespace(
+            stdout=json.dumps({
+                "max_content_tokens": 512,
+                "counts": {k: 513 for k in expected_keys},
+            })
+        ),
+    )
+    proto_counts = npc.verify_window_fixture_tokens_in_image("img-analyzer")
+    assert sorted(proto_counts) == expected_keys
+    assert all(v > 512 for v in proto_counts.values())
+
+    # Rejects when a fixture falls at or below MAX_CONTENT_TOKENS.
+    monkeypatch.setattr(
+        npc,
+        "offline_probe",
+        lambda _img, *_cmd: SimpleNamespace(
+            stdout=json.dumps({
+                "max_content_tokens": 512,
+                "counts": {k: (512 if k == expected_keys[0] else 513) for k in expected_keys},
+            })
+        ),
+    )
+    with pytest.raises(RuntimeError, match="token counts invalid"):
+        npc.verify_window_fixture_tokens_in_image("img-analyzer")
+
+    # Verify test_ner_proxy_flow.sh passes --analyzer-image to ner_protocol_checks.py.
+    flow_script = (ROOT / "tests/e2e/test_ner_proxy_flow.sh").read_text()
+    assert '--analyzer-image "${ANALYZER_IMAGE}"' in flow_script
+
+    # Benchmark profile image probe + markdown summary rendering.
+    monkeypatch.setattr(
+        bench,
+        "offline_probe",
+        lambda _img, *_cmd: SimpleNamespace(
+            stdout=json.dumps({
+                "short": {"min_tokens": 22, "max_tokens": 23},
+                "mixed": {"min_tokens": 22, "max_tokens": 927},
+                "long": {"min_tokens": 925, "max_tokens": 925},
+            })
+        ),
+    )
+    prof_counts = bench.measure_profile_token_counts_in_image(
+        "img-analyzer", profile_kinds=("short", "mixed", "long")
+    )
+    assert prof_counts["mixed"] == {"min_tokens": 22, "max_tokens": 927}
+
+    md = bench.render_markdown_summary({
+        "mode": "padding",
+        "environment": {
+            "machine": "x86_64",
+            "processor": "x86_64",
+            "cpu_count": 4,
+            "triton_instances": 2,
+            "analyzer_workers": 1,
+            "concurrency_limit": 2,
+            "queue_limit": 32,
+            "series": 2,
+        },
+        "profile_names": [],
+        "profile_token_counts": prof_counts,
+        "aggregated": {"parity_ok": True, "variants": {}},
+        "series": [],
+    })
+    assert "Pinned tokenizer profile token lengths" in md
+    assert "`mixed`=22–927" in md

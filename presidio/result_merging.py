@@ -90,6 +90,7 @@ _INERT_NER_CREDENTIAL_VALUES = frozenset(
         "your_api_key",
     }
 )
+_SSH_HOST_TAIL_RE = re.compile(r"^@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _ENTITY_SPECIFICITY = {
     "PRIVATE_KEY": 0,
     "DB_URL": 1,
@@ -796,6 +797,17 @@ def merge_results(
                 detection_source(candidate),
             )
         )
+        if (
+            detection_source(candidate) == SOURCE_NER
+            and candidate.entity_type == "LOGIN"
+            and detection_source(conflict) == SOURCE_NATIVE_CREDENTIAL
+            and (conflict.recognition_metadata or {}).get("deterministic_rule_id")
+            == "credential.context.ssh-user"
+            and candidate.start >= conflict.start
+            and candidate.end > conflict.end
+            and _SSH_HOST_TAIL_RE.fullmatch(text[conflict.end : candidate.end]) is not None
+        ):
+            continue
         overlapped.append(candidate)
 
     for fragment in _uncovered_fragments(text, kept, overlapped):

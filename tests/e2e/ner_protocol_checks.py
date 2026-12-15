@@ -5,10 +5,12 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 import urllib.error
 
 from dkb_corpus_checks import capture, reset, payload_for
 from ner_instruction_checks import _request, _restored_text
+from ner_test_support import offline_probe
 
 PHONE = "+79031234567"
 BRANCH_PHONES = ("+79039876543", "+79030000001")
@@ -58,6 +60,19 @@ WINDOW_PERSON_CONTROL_UNCONFIRMED = ("[agent]\n" + "пример " * 505
                                      + "\nЗапись Коммит\n[source]\n`artifact.md` " + "данные " * 150)
 
 
+def _window_fixture_texts() -> dict[str, str]:
+    texts = {
+        "window_numbered_insert": WINDOW_NUMBERED_INSERT,
+        "window_numbered_unclosed": WINDOW_NUMBERED_UNCLOSED,
+        "window_person_control_unconfirmed": WINDOW_PERSON_CONTROL_UNCONFIRMED,
+    }
+    for name, text in WINDOW_PROSE_CASES:
+        texts[name] = text
+    for name, _candidate, text in WINDOW_PERSON_CONTROL_CASES:
+        texts[name] = text
+    return texts
+
+
 def measure_window_fixture_tokens(tokenizer, *, max_content_tokens: int = 512) -> dict[str, int]:
     """Return actual tokenized lengths of window-edge protocol fixtures and verify they cross the window."""
     def _len(text: str) -> int:
@@ -65,20 +80,40 @@ def measure_window_fixture_tokens(tokenizer, *, max_content_tokens: int = 512) -
         ids = encoded["input_ids"] if isinstance(encoded, dict) else encoded.ids
         return len(ids)
 
-    counts = {
-        "window_numbered_insert": _len(WINDOW_NUMBERED_INSERT),
-        "window_numbered_unclosed": _len(WINDOW_NUMBERED_UNCLOSED),
-        "window_person_control_unconfirmed": _len(WINDOW_PERSON_CONTROL_UNCONFIRMED),
-    }
-    for name, text in WINDOW_PROSE_CASES:
-        counts[name] = _len(text)
-    for name, _candidate, text in WINDOW_PERSON_CONTROL_CASES:
-        counts[name] = _len(text)
+    counts = {name: _len(text) for name, text in _window_fixture_texts().items()}
     too_short = {k: v for k, v in counts.items() if v <= max_content_tokens}
     if too_short:
         raise ValueError(
             f"Window protocol fixtures must exceed {max_content_tokens} tokens, got {too_short}"
         )
+    return counts
+
+
+def verify_window_fixture_tokens_in_image(analyzer_image: str) -> dict[str, int]:
+    """Measure window protocol fixture token lengths with the pinned tokenizer inside analyzer_image."""
+    probe_code = "\n".join([
+        "import json, sys",
+        "from ner.tokenization import ContentTokenizer",
+        "from ner.text_processing import normalize_for_ner",
+        "from ner.triton_recognizer import MAX_CONTENT_TOKENS, TritonNERRecognizer",
+        "fixtures = json.loads(sys.argv[1])",
+        "tok = ContentTokenizer(TritonNERRecognizer().model_directory)",
+        "counts = {k: len(tok(normalize_for_ner(v).text)['input_ids']) for k, v in fixtures.items()}",
+        "too_short = {k: v for k, v in counts.items() if v <= MAX_CONTENT_TOKENS}",
+        "if too_short:",
+        "    raise RuntimeError(f'Window protocol fixtures must exceed {MAX_CONTENT_TOKENS} tokens: {too_short}')",
+        "print(json.dumps({'max_content_tokens': MAX_CONTENT_TOKENS, 'counts': counts}, sort_keys=True))",
+    ])
+    payload = json.dumps(_window_fixture_texts(), ensure_ascii=False)
+    result = offline_probe(analyzer_image, "python", "-c", probe_code, payload)
+    parsed = json.loads(result.stdout.strip().splitlines()[-1])
+    counts = parsed.get("counts")
+    max_tokens = parsed.get("max_content_tokens")
+    if not isinstance(counts, dict) or not isinstance(max_tokens, int):
+        raise RuntimeError(f"Invalid window fixture token probe result: {parsed!r}")
+    expected_keys = set(_window_fixture_texts())
+    if set(counts) != expected_keys or any(not isinstance(v, int) or v <= max_tokens for v in counts.values()):
+        raise RuntimeError(f"Window protocol fixture token counts invalid: {counts!r} (max={max_tokens})")
     return counts
 
 
@@ -348,8 +383,13 @@ def check_native_json_numbers(proxy, blocked, provider):
     return counts
 
 
-def check(proxy, blocked, provider):
+def check(proxy, blocked, provider, analyzer_image=None):
     counts = {"matrix": 0, "blocked": 0, "history": 0, "encrypted": 0}
+    fixture_tokens = (
+        verify_window_fixture_tokens_in_image(analyzer_image)
+        if analyzer_image
+        else None
+    )
     text_cases = (("overlap", OVERLAP_TEXT), ("entrance", ENTRANCE_TEXT),
                   ("postfix", POSTFIX_TEXT), ("boundary", BOUNDARY_TEXT),
                   ("context", CONTEXT_TEXT), ("email", EMAIL_TEXT),
@@ -451,7 +491,10 @@ def check(proxy, blocked, provider):
     counts.update(check_native_json_numbers(proxy, blocked, provider))
     counts.update(check_native_json_strings(proxy, blocked, provider))
     counts.update(check_punctuation_passwords(proxy, blocked, provider))
-    print(json.dumps({"status": "passed", "real_ner_protocol_checks": counts}))
+    summary = {"status": "passed", "real_ner_protocol_checks": counts}
+    if fixture_tokens is not None:
+        summary["window_fixture_tokens"] = fixture_tokens
+    print(json.dumps(summary))
     return counts
 
 
@@ -460,5 +503,11 @@ if __name__ == "__main__":
     parser.add_argument("--proxy-url", required=True)
     parser.add_argument("--block-proxy-url", required=True)
     parser.add_argument("--capture-url", required=True)
+    parser.add_argument("--analyzer-image", default=os.environ.get("ANALYZER_IMAGE"))
     args = parser.parse_args()
-    check(args.proxy_url, args.block_proxy_url, args.capture_url)
+    check(
+        args.proxy_url,
+        args.block_proxy_url,
+        args.capture_url,
+        analyzer_image=args.analyzer_image,
+    )

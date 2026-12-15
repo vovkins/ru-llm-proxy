@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """Live Docker rehearsal of paired Analyzer+Triton upgrade and rollback (single-node and A+B).
 
-Rehearses the operator procedure documented in docs/ner-triton.md without deleting
-persistent volumes:
+Rehearses the maintenance-window operator procedure documented in docs/ner-triton.md
+(traffic closed during transitions, persistent volumes preserved):
   1. Single-node:
      - old_release (main v1 / W=384, persistent Redis volume with marker)
-     - mixed_pair_fail_closed (old Triton + new PR Analyzer -> HTTP 503 health & analyze)
+     - mixed_old_triton_new_analyzer (old Triton + new PR Analyzer -> contract-mismatch fail-closed)
      - paired_upgrade (PR v2.5 / W=512 / dynamic=1, Redis volume preserved, W=512 seam check)
+     - mixed_new_triton_old_analyzer (new PR Triton + old main Analyzer -> contract-mismatch fail-closed)
      - fixed_fallback (PR v2.5 / W=512 / dynamic=0 on same dynamic ONNX, distinct cache signature)
      - full_rollback (paired rollback to main v1 / W=384, Redis volume preserved, sig restored)
-  2. Two-node A+B (primary node A with persistent Redis volume + compute node B):
-     - ab_old_release (both nodes on main v1 / W=384)
-     - ab_node_b_upgraded (Node B paired upgrade to PR v2.5 while Node A stays healthy on main)
-     - ab_both_upgraded (Node A paired upgrade to PR v2.5, Redis volume preserved)
-     - ab_node_b_fixed_fallback (Node B switched to dynamic=0 with distinct cache signature)
-     - ab_full_rollback (Node B then Node A rolled back as pairs to main v1, Redis preserved)
+  2. Two-node A+B (primary node A with persistent Redis volume + compute node B, traffic closed):
+     - ab_old_release (both nodes on main v1 / W=384, matching signatures)
+     - ab_node_b_upgraded (Node B paired upgrade to PR v2.5, direct local probes only, no mixed pool)
+     - ab_both_upgraded (Node A paired upgrade to PR v2.5, matching signatures before reopening traffic)
+     - ab_both_fixed_fallback (both Node B and Node A switched to dynamic=0, matching signatures)
+     - ab_full_rollback (Node B then Node A rolled back as pairs to main v1, matching signatures, Redis preserved)
 """
 from __future__ import annotations
 
@@ -143,17 +144,88 @@ def _container_state(container: str) -> tuple[str, int | None]:
     return status, code
 
 
+CONTRACT_ERROR_MARKERS = (
+    "NERConfigurationError",
+    "triton_contract_invalid",
+)
+CONTRACT_HTTP_FAILURE_CLASSES = frozenset({
+    "triton_contract_invalid",
+    "triton_config_error",
+    "ner_configuration_error",
+})
+
+
+def _container_logs(container: str) -> str:
+    proc = subprocess.run(
+        ["docker", "logs", container],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    return (proc.stdout or "") + "\n" + (proc.stderr or "")
+
+
+def verify_fail_closed_contract_error(
+    mode: str,
+    *,
+    exit_code: int | None = None,
+    logs: str = "",
+    health_body: dict | str | None = None,
+) -> dict:
+    """Confirm fail-closed rejection is specifically a contract mismatch (not OOM or arbitrary crash)."""
+    if mode == "startup_abort":
+        if exit_code in (None, 0):
+            raise RuntimeError(f"Expected non-zero exit code for startup_abort, got {exit_code!r}")
+        if exit_code == 137:
+            raise RuntimeError("Analyzer exited with 137 (OOM/SIGKILL), not a contract mismatch error")
+        matched = next((marker for marker in CONTRACT_ERROR_MARKERS if marker in logs), None)
+        if matched is None:
+            raise RuntimeError(
+                f"Analyzer exited with code {exit_code} without contract mismatch marker "
+                f"{CONTRACT_ERROR_MARKERS}"
+            )
+        return {
+            "mode": "startup_abort",
+            "exit_code": exit_code,
+            "contract_error_verified": True,
+            "matched_error": matched,
+        }
+    if mode == "http_503":
+        failure_class = (
+            health_body.get("ner_failure_class")
+            if isinstance(health_body, dict)
+            else None
+        )
+        if not isinstance(failure_class, str) or (
+            failure_class not in CONTRACT_HTTP_FAILURE_CLASSES
+            and "contract" not in failure_class.lower()
+        ):
+            raise RuntimeError(
+                f"HTTP 503 health did not report a contract mismatch failure class: {failure_class!r}"
+            )
+        return {
+            "mode": "http_503",
+            "contract_error_verified": True,
+            "ner_failure_class": failure_class,
+        }
+    raise RuntimeError(f"Unsupported fail-closed mode: {mode!r}")
+
+
 def _wait_analyzer_fail_closed(
     container: str, base_url: str, timeout: float = 90.0
 ) -> dict:
-    """Confirm mixed Analyzer+Triton pair fails closed (either startup exit!=0 or HTTP 503)."""
+    """Confirm mixed Analyzer+Triton pair fails closed with an explicit contract-mismatch error."""
     outcome: dict = {}
 
     def _failed_closed() -> bool:
         nonlocal outcome
         state, exit_code = _container_state(container)
         if state == "exited" and exit_code not in (None, 0):
-            outcome = {"mode": "startup_abort", "container_state": state, "exit_code": exit_code}
+            logs = _container_logs(container)
+            verified = verify_fail_closed_contract_error(
+                "startup_abort", exit_code=exit_code, logs=logs
+            )
+            outcome = {"container_state": state, **verified}
             return True
         try:
             status, body = _http_json("GET", f"{base_url}/api/v1/health", timeout=5.0)
@@ -166,11 +238,11 @@ def _wait_analyzer_fail_closed(
                 )
                 if a_status != 503:
                     raise RuntimeError(f"Mixed pair health was 503 but analyze returned {a_status}")
+                verified = verify_fail_closed_contract_error("http_503", health_body=body)
                 outcome = {
-                    "mode": "http_503",
                     "health_status": status,
                     "analyze_status": a_status,
-                    "ner_failure_class": body.get("ner_failure_class") if isinstance(body, dict) else None,
+                    **verified,
                 }
                 return True
             if status == 200 and isinstance(body, dict) and body.get("ner_state") == "ready":
@@ -325,10 +397,10 @@ def run_single_node_rehearsal(
             "redis_marker": _redis_cmd(redis, "GET", "rehearsal:single:marker"),
         }
 
-        # Phase 2: Incompatible mix (old main Triton + new PR Analyzer) must fail closed
+        # Phase 2a: Incompatible mix (old main Triton + new PR Analyzer) must fail closed on contract mismatch
         _start_analyzer(analyzer, net, pr_analyzer_id, port=port, dynamic_padding=True)
-        mix_outcome = _wait_analyzer_fail_closed(analyzer, base_url)
-        phases["mixed_pair_fail_closed"] = {"status": "passed", **mix_outcome}
+        mix_old_t_new_a = _wait_analyzer_fail_closed(analyzer, base_url)
+        phases["mixed_old_triton_new_analyzer"] = {"status": "passed", **mix_old_t_new_a}
 
         # Phase 3: Paired upgrade to PR v2.5 / W=512 / dynamic=1 (Redis volume untouched)
         _start_triton(triton, net, pr_triton_id)
@@ -353,6 +425,11 @@ def run_single_node_rehearsal(
             "window_edge_ok": True,
             "redis_marker": marker_after_upgrade,
         }
+
+        # Phase 3b: Incompatible mix (new PR Triton + old main Analyzer) must fail closed on contract mismatch
+        _start_analyzer(analyzer, net, main_analyzer_id, port=port, dynamic_padding=False)
+        mix_new_t_old_a = _wait_analyzer_fail_closed(analyzer, base_url)
+        phases["mixed_new_triton_old_analyzer"] = {"status": "passed", **mix_new_t_old_a}
 
         # Phase 4: Padding fallback (DYNAMIC_PADDING=0 on same PR v2.5 ONNX; NOT model rollback)
         _start_analyzer(analyzer, net, pr_analyzer_id, port=port, dynamic_padding=False)
@@ -470,7 +547,7 @@ def run_ab_rehearsal(
         _assert_analyze_ok(url_b, SHORT_PROBE, SHORT_VALUES, label="ab.old.B")
         phases["ab_old_release"] = {"status": "passed", "node_a_sig": sig_a_old, "node_b_sig": sig_b_old}
 
-        # Phase 2: Upgrade compute Node B as a pair while primary Node A remains live on main
+        # Phase 2: Traffic closed on A; upgrade compute Node B as a pair (direct local probes only, no mixed pool)
         _start_triton(triton_b, net_b, pr_triton_id)
         _wait_triton_ready(triton_b, nginx_b)
         _start_analyzer(analyzer_b, net_b, pr_analyzer_id, port=port_b, dynamic_padding=True)
@@ -483,17 +560,18 @@ def run_ab_rehearsal(
             expected_dynamic=False, label="ab.node_b_upgraded.A",
         )
         if sig_b_new == sig_a_still_old:
-            raise RuntimeError("ab.node_b_upgraded: Node B signature did not separate cache from Node A")
+            raise RuntimeError("ab.node_b_upgraded: Node B signature must differ from old Node A")
         _assert_analyze_ok(url_a, SHORT_PROBE, SHORT_VALUES, label="ab.node_b_upgraded.A")
         _assert_analyze_ok(url_b, WINDOW_EDGE_NOTE, EDGE_VALUES, label="ab.node_b_upgraded.B")
         phases["ab_node_b_upgraded"] = {
             "status": "passed",
             "node_a_sig": sig_a_still_old,
             "node_b_sig": sig_b_new,
-            "cache_isolated": True,
+            "signatures_distinct": True,
+            "direct_probes_only": True,
         }
 
-        # Phase 3: Upgrade primary Node A as a pair (preserving Redis volume on Node A)
+        # Phase 3: Upgrade primary Node A as a pair (preserving Redis volume); verify matching signatures before traffic
         _start_triton(triton_a, net_a, pr_triton_id)
         _wait_triton_ready(triton_a, nginx_a)
         _start_analyzer(analyzer_a, net_a, pr_analyzer_id, port=port_a, dynamic_padding=True)
@@ -512,21 +590,39 @@ def run_ab_rehearsal(
             "status": "passed",
             "node_a_sig": sig_a_new,
             "node_b_sig": sig_b_new,
+            "signatures_match_before_traffic": True,
             "redis_marker": marker_up,
         }
 
-        # Phase 4: Switch Node B to fixed fallback (DYNAMIC_PADDING=0) without touching Triton
+        # Phase 4: Padding fallback on BOTH nodes (DYNAMIC_PADDING=0, same PR v2.5 ONNX); verify matching signatures
         _start_analyzer(analyzer_b, net_b, pr_analyzer_id, port=port_b, dynamic_padding=False)
         sig_b_fb = _verify_health_contract(
             _wait_analyzer_ready(url_b), expected_sha=pr_identity["onnx_sha256"],
-            expected_dynamic=False, label="ab.node_b_fallback.B",
+            expected_dynamic=False, label="ab.both_fallback.B",
         )
-        if sig_b_fb in {sig_a_old, sig_a_new}:
-            raise RuntimeError("ab.node_b_fallback: fallback signature must be distinct")
-        _assert_analyze_ok(url_b, WINDOW_EDGE_NOTE, EDGE_VALUES, label="ab.node_b_fallback.B")
-        phases["ab_node_b_fixed_fallback"] = {"status": "passed", "node_b_sig": sig_b_fb}
+        _start_analyzer(analyzer_a, net_a, pr_analyzer_id, port=port_a, dynamic_padding=False)
+        sig_a_fb = _verify_health_contract(
+            _wait_analyzer_ready(url_a), expected_sha=pr_identity["onnx_sha256"],
+            expected_dynamic=False, label="ab.both_fallback.A",
+        )
+        if sig_a_fb != sig_b_fb:
+            raise RuntimeError("ab.both_fallback: Node A and Node B signatures diverged on fixed fallback")
+        if sig_a_fb in {sig_a_old, sig_a_new}:
+            raise RuntimeError("ab.both_fallback: fallback signature must be distinct from old and dynamic")
+        _assert_analyze_ok(url_a, WINDOW_EDGE_NOTE, EDGE_VALUES, label="ab.both_fallback.A")
+        _assert_analyze_ok(url_b, WINDOW_EDGE_NOTE, EDGE_VALUES, label="ab.both_fallback.B")
+        marker_fb = _redis_cmd(redis_a, "GET", "rehearsal:ab:marker")
+        if marker_fb != "preserved":
+            raise RuntimeError(f"ab.both_fallback: Node A Redis marker lost: {marker_fb!r}")
+        phases["ab_both_fixed_fallback"] = {
+            "status": "passed",
+            "node_a_sig": sig_a_fb,
+            "node_b_sig": sig_b_fb,
+            "signatures_match_before_traffic": True,
+            "redis_marker": marker_fb,
+        }
 
-        # Phase 5: Full paired rollback (Node B first, then Node A; Node A Redis volume untouched)
+        # Phase 5: Full paired rollback (Node B first, then Node A; Node A Redis volume untouched); verify matching signatures
         _start_triton(triton_b, net_b, main_triton_id)
         _wait_triton_ready(triton_b, nginx_b)
         _start_analyzer(analyzer_b, net_b, main_analyzer_id, port=port_b, dynamic_padding=False)
@@ -541,6 +637,8 @@ def run_ab_rehearsal(
             _wait_analyzer_ready(url_a), expected_sha=main_identity["onnx_sha256"],
             expected_dynamic=False, label="ab.rollback.A",
         )
+        if sig_a_rb != sig_b_rb:
+            raise RuntimeError("ab.rollback: Node A and Node B signatures diverged after full rollback")
         if sig_a_rb != sig_a_old or sig_b_rb != sig_b_old:
             raise RuntimeError("ab.rollback: restored signatures did not match old release")
         _assert_analyze_ok(url_a, SHORT_PROBE, SHORT_VALUES, label="ab.rollback.A")
@@ -552,6 +650,8 @@ def run_ab_rehearsal(
             "status": "passed",
             "node_a_sig": sig_a_rb,
             "node_b_sig": sig_b_rb,
+            "signatures_match_before_traffic": True,
+            "signature_matches_old": True,
             "redis_marker": marker_rb,
         }
         return {"topology": "ab_two_node", "status": "passed", "phases": phases}

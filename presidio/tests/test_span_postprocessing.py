@@ -2254,6 +2254,13 @@ def test_split_word_left_repair_recovers_leading_wordpiece_subword(text, span, e
         ("Toolmeadow()", (4, 10, "PERSON", 0.85), (True, True)),
         ("return toolmeadow;", (11, 17, "PERSON", 0.85), (True, True)),
         ("obj.testmeadow = 1", (8, 14, "ORGANIZATION", 0.85), (True, True)),
+        # Property access after '.' must not expand left regardless of case or script.
+        ("this.Smirnov = true;", (7, 12, "PERSON", 0.58), (True, True)),
+        ("obj.Toolmeadow = 1;", (8, 14, "PERSON", 0.85), (True, True)),
+        ("obj.TESTVALUE = 0;", (8, 13, "ORGANIZATION", 0.85), (True, True)),
+        ("obj.Получатель = 1;", (8, 14, "PERSON", 0.85), (True, True)),
+        ("объект.Toolmeadow = 1;", (11, 17, "PERSON", 0.85), (True, True)),
+        ("obj.ИмяUser = 1;", (7, 11, "PERSON", 0.85), (True, True)),
         ("testvalue[0]", (4, 9, "PERSON", 0.85), (True, True)),
         # camelCase code identifier is not expanded across case transition.
         ("const userIvanov = 1;", (10, 16, "PERSON", 0.8), (True, True)),

@@ -259,10 +259,10 @@ LIMITATION_CASES = list(_limitation_cases())
 
 def test_accepted_registry_is_finite_and_model_bound():
     assert {key: len(value) for key, value in accepted_registry().items()} == {
-        "instruction_regressions": 11, "person_organization_regressions": 0,
+        "instruction_regressions": 10, "person_organization_regressions": 0,
         "name_context_regressions": 0, "name_field_holdout": 0, "accepted_coverage": 20,
     }
-    assert len(LIMITATION_CASES) == 31
+    assert len(LIMITATION_CASES) == 30
 
 
 @pytest.mark.parametrize("corpus,case,entry", LIMITATION_CASES, ids=[f"{g}:{c.case_id}" for g, c, _ in LIMITATION_CASES])
@@ -356,6 +356,17 @@ def test_selective_login_filter_rejects_invalid_intervals(start, end):
     results = [_prediction("EMAIL_ADDRESS", 34, 63), _prediction("LOGIN", 63, 64)]
     with pytest.raises(AssertionError):
         check_login_filter(case, results, [_prediction("LOGIN", start, end)])
+
+
+def test_selective_login_filter_rejects_hostname_range_on_ssh_case():
+    from presidio.evaluation.corpus import load_corpus
+
+    cases = {c.case_id: c for c in load_corpus(ROOT / "presidio/evaluation/data/instruction_regressions.jsonl")}
+    ssh_case = cases["login_command_named_ssh"]
+    full = [_prediction("LOGIN", 4, 9), _prediction("HOSTNAME", 10, 20)]
+    check_login_filter(ssh_case, full, [_prediction("LOGIN", 4, 9)])
+    with pytest.raises(AssertionError, match="LOGIN filter"):
+        check_login_filter(ssh_case, full, [_prediction("LOGIN", 4, 9), _prediction("LOGIN", 9, 20)])
 
 
 @pytest.mark.parametrize("event", ["pull_request", "push"])

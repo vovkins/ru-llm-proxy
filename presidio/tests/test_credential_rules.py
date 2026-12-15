@@ -856,3 +856,59 @@ def test_command_line_rules_ignore_placeholders_and_near_misses(text, rule_id):
 )
 def test_command_line_rules_do_not_treat_following_option_as_credential(text):
     assert _results(CommandLineCredentialRecognizer(), text) == []
+
+
+@pytest.mark.parametrize(
+    "text, expected_value",
+    [
+        ("Учётная запись: иван.петров.", "иван.петров"),
+        ("Учётная запись: марина.орлова.", "марина.орлова"),
+        ("Учетная запись: михаил.соколов.", "михаил.соколов"),
+        ("Учётная запись пользователя: svc-backup_01.", "svc-backup_01"),
+        ("Учетная запись для CRM = elena.kuznetsova;", "elena.kuznetsova"),
+        ("Учётная запись: tester@example.test.", "tester@example.test"),
+        ("Учётная запись: иван.петров; пароль: Secret123!", "иван.петров"),
+        ("Учётная запись: иван.петров, почта: demo@example.test", "иван.петров"),
+        ("сведения " * 509 + "Учётная запись: иван.петров." + " данные" * 80, "иван.петров"),
+        ("сведения " * 510 + "Учётная запись: иван.петров." + " данные" * 80, "иван.петров"),
+        ("сведения " * 511 + "Учётная запись: иван.петров." + " данные" * 80, "иван.петров"),
+        ("сведения " * 958 + "Учётная запись: иван.петров." + " данные" * 80, "иван.петров"),
+    ],
+)
+def test_account_field_rule_recognizes_explicit_account_logins(text, expected_value):
+    _assert_rule_match(
+        LoginRecognizer(), text, "credential.kv.account", "LOGIN", expected_value
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "В инструкции описано поле учётная запись.",
+        "Учётная запись: ",
+        "Учётная запись:\nПароль: не указан.",
+        "Учётная запись: не указана.",
+        "Учётная запись: пока не указано.",
+        "Учётная запись: временно отключена.",
+        "Учётная запись: активна.",
+        "Учетная запись: заблокирована.",
+        "Учётная запись: будет создана позже.",
+        "Учётная запись: укажите свой логин.",
+        "Учётная запись: ${USER_ACCOUNT}",
+        "Учётная запись: <LOGIN>",
+    ],
+)
+def test_account_field_rule_rejects_prose_instructions_and_empty_fields(text):
+    assert _rule_results(LoginRecognizer(), text, "credential.kv.account") == []
+
+
+def test_credential_reference_spans_include_unquoted_env_placeholders_only():
+    from recognizers.credential_rules import credential_reference_spans
+
+    assert credential_reference_spans("password=${DB_PASSWORD}") == [(9, 23)]
+    assert credential_reference_spans("password=$DB_PASSWORD") == [(9, 21)]
+    assert credential_reference_spans("password={{DB_PASSWORD}}") == [(9, 24)]
+    # Quoted literal values and real passwords with '$' must never be treated as inert references.
+    assert credential_reference_spans('password="${DB_PASSWORD}"') == []
+    assert credential_reference_spans("password=$!a1") == []
+    assert credential_reference_spans("password=secret$99") == []

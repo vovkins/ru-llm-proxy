@@ -46,6 +46,7 @@ from ner_test_support import (  # noqa: E402
     identities,
     image_id,
     interruption,
+    offline_probe,
     wait_ready,
     write_report,
 )
@@ -266,7 +267,19 @@ def build_profile_texts(kind: str, count: int, *, seed: int = 20261210) -> list[
     raise ValueError(f"Unknown profile kind: {kind}")
 
 
-def measure_profile_token_counts(tokenizer) -> dict[str, dict[str, int]]:
+PROFILE_TOKEN_SAMPLE_SIZES: dict[str, int] = {
+    "short": 4,
+    "mixed": 20,
+    "long": 2,
+    "xlarge": 1,
+}
+
+
+def measure_profile_token_counts(
+    tokenizer,
+    *,
+    profile_kinds: tuple[str, ...] = ("short", "mixed", "long", "xlarge"),
+) -> dict[str, dict[str, int]]:
     """Return min/max tokenized lengths for representative prompts of each benchmark profile."""
     def _len(text: str) -> int:
         encoded = tokenizer(text)
@@ -274,10 +287,51 @@ def measure_profile_token_counts(tokenizer) -> dict[str, dict[str, int]]:
         return len(ids)
 
     summary: dict[str, dict[str, int]] = {}
-    for kind, sample_n in (("short", 4), ("mixed", 20), ("long", 2), ("xlarge", 1)):
+    for kind in profile_kinds:
+        sample_n = PROFILE_TOKEN_SAMPLE_SIZES[kind]
         lengths = [_len(text) for text in build_profile_texts(kind, sample_n, seed=101)]
         summary[kind] = {"min_tokens": min(lengths), "max_tokens": max(lengths)}
     return summary
+
+
+def measure_profile_token_counts_in_image(
+    analyzer_image: str,
+    *,
+    profile_kinds: tuple[str, ...] = ("short", "mixed", "long", "xlarge"),
+) -> dict[str, dict[str, int]]:
+    """Measure benchmark profile prompt token lengths using the pinned tokenizer inside analyzer_image."""
+    samples = {
+        kind: build_profile_texts(kind, PROFILE_TOKEN_SAMPLE_SIZES[kind], seed=101)
+        for kind in profile_kinds
+    }
+    probe_code = "\n".join([
+        "import json, sys",
+        "from ner.tokenization import ContentTokenizer",
+        "from ner.text_processing import normalize_for_ner",
+        "from ner.triton_recognizer import TritonNERRecognizer",
+        "samples = json.loads(sys.argv[1])",
+        "tok = ContentTokenizer(TritonNERRecognizer().model_directory)",
+        "out = {}",
+        "for kind, texts in samples.items():",
+        "    lengths = [len(tok(normalize_for_ner(t).text)['input_ids']) for t in texts]",
+        "    out[kind] = {'min_tokens': min(lengths), 'max_tokens': max(lengths)}",
+        "print(json.dumps(out, sort_keys=True))",
+    ])
+    payload = json.dumps(samples, ensure_ascii=False)
+    result = offline_probe(analyzer_image, "python", "-c", probe_code, payload)
+    counts = json.loads(result.stdout.strip().splitlines()[-1])
+    if not isinstance(counts, dict) or set(counts) != set(profile_kinds):
+        raise RuntimeError(f"Invalid benchmark profile token counts: {counts!r}")
+    for kind, item in counts.items():
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("min_tokens"), int)
+            or not isinstance(item.get("max_tokens"), int)
+            or item["min_tokens"] <= 0
+            or item["max_tokens"] < item["min_tokens"]
+        ):
+            raise RuntimeError(f"Invalid token count bounds for profile {kind}: {item!r}")
+    return counts
 
 
 def parse_triton_batch_counters(metrics_text: str) -> tuple[float, float]:
@@ -899,6 +953,14 @@ def render_markdown_summary(report: dict) -> str:
                 f"{p['p95_ms_mean']} ({p95_series}) | {p['p99_ms_mean']} | "
                 f"{p['ok_under_60s_pct_mean']}% | {s503} | {p['triton_avg_batch_mean']} | {mem_str} | {cpu_str} |"
             )
+    token_counts = report.get("profile_token_counts")
+    if isinstance(token_counts, dict) and token_counts:
+        formatted = ", ".join(
+            f"`{kind}`={vals['min_tokens']}–{vals['max_tokens']}"
+            for kind, vals in token_counts.items()
+        )
+        lines.append("")
+        lines.append(f"- **Pinned tokenizer profile token lengths:** {formatted}")
     lines.append("")
     return "\n".join(lines)
 
@@ -978,6 +1040,11 @@ def main() -> None:
         ),
     ])
     profiles = DEFAULT_PROFILES + ((XLARGE_PROFILE,) if args.include_xlarge else ())
+    profile_kinds = tuple(dict.fromkeys(p.kind for p in profiles))
+    profile_token_counts = measure_profile_token_counts_in_image(
+        image_id(args.pr_analyzer_image),
+        profile_kinds=profile_kinds,
+    )
     parity_texts = build_profile_texts("mixed", 15, seed=20261210)
     series_runs: list[dict[str, dict]] = []
 
@@ -1049,6 +1116,7 @@ def main() -> None:
             "analyzer_cpus": args.analyzer_cpus,
         },
         "profile_names": profile_names,
+        "profile_token_counts": profile_token_counts,
         "aggregated": aggregated,
         "series": [
             {
