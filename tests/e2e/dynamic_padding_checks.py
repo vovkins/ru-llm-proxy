@@ -310,6 +310,10 @@ LOGIN_NEGATIVE_CASES: tuple[dict[str, str], ...] = (
         "text": "Учётная запись: прочитайте описание поля: ниже подсказка.",
     },
     {
+        "id": "login_account_neg_infinitive_confirm",
+        "text": "Учётная запись: подтвердить статус заявки: ниже инструкция.",
+    },
+    {
         "id": "password_env_placeholder",
         "text": "password=${DB_PASSWORD}",
     },

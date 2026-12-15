@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Iterable
 
 from presidio_analyzer import EntityRecognizer, RecognizerResult
@@ -420,6 +421,7 @@ _CYRILLIC_WORD_ONLY_RE = re.compile(r"^[А-Яа-яЁё]+$")
 _RUSSIAN_VERB_PROSE_RE = re.compile(
     r"^[а-яё]{4,}(?:айте|яйте|уйте|ите|ьте|йте|ться)$"
 )
+_RUSSIAN_PROSE_POS = frozenset({"INFN", "VERB", "PRTS", "ADVB", "PRED", "PRCL", "CONJ", "PREP"})
 _SAME_LINE_CYRILLIC_PROSE_TAIL_RE = re.compile(r"^[ \t\u00a0]+[А-Яа-яЁё]{2,}")
 _ADJACENT_FIELD_TAIL_RE = re.compile(
     r"^[ \t\u00a0]+(?P<key>[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}"
@@ -429,6 +431,32 @@ _ADJACENT_FIELD_TAIL_RE = re.compile(
 _ENV_TEMPLATE_PLACEHOLDER_RE = re.compile(
     r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[A-Za-z_][A-Za-z0-9_.]*\}\})$"
 )
+
+
+@lru_cache(maxsize=1)
+def _russian_morph_analyzer():
+    try:
+        import pymorphy3
+    except ImportError:
+        return None
+    return pymorphy3.MorphAnalyzer()
+
+
+@lru_cache(maxsize=2048)
+def _is_russian_non_noun_prose(word: str) -> bool:
+    """Return True for unambiguous known Russian verbs/infinitives/participles/adverbs (never nouns/names)."""
+    lowered = word.casefold()
+    if _RUSSIAN_VERB_PROSE_RE.fullmatch(lowered) is not None:
+        return True
+    morph = _russian_morph_analyzer()
+    if morph is None:
+        return False
+    parses = morph.parse(lowered)
+    if not parses or not parses[0].is_known:
+        return False
+    if any(parse.tag.POS == "NOUN" and parse.score >= 0.05 for parse in parses):
+        return False
+    return parses[0].tag.POS in _RUSSIAN_PROSE_POS
 
 
 class LoginRecognizer(_CapturedCredentialRecognizer):
@@ -561,6 +589,10 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
             if not quoted and (
                 raw_value.endswith(":")
                 or value.casefold() in _ACCOUNT_FIELD_STOPWORDS
+                or (
+                    _CYRILLIC_WORD_ONLY_RE.fullmatch(value) is not None
+                    and _is_russian_non_noun_prose(value)
+                )
             ):
                 return False
             if (
@@ -568,15 +600,13 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
                 and _CYRILLIC_WORD_ONLY_RE.fullmatch(value) is not None
                 and _SAME_LINE_CYRILLIC_PROSE_TAIL_RE.match(tail) is not None
             ):
-                if _RUSSIAN_VERB_PROSE_RE.fullmatch(value.casefold()) is not None:
-                    return False
                 adjacent = _ADJACENT_FIELD_TAIL_RE.match(tail)
                 if adjacent is None:
                     return False
                 key_words = adjacent.group("key").split()
                 if any(
                     word.casefold() in _ACCOUNT_STATUS_AND_PROSE_WORDS
-                    or _RUSSIAN_VERB_PROSE_RE.fullmatch(word.casefold()) is not None
+                    or _is_russian_non_noun_prose(word)
                     for word in key_words
                 ):
                     return False
