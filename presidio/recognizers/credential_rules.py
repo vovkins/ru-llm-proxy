@@ -386,10 +386,11 @@ _ACCOUNT_STATUS_AND_PROSE_WORDS = frozenset(
 )
 _ACCOUNT_FIELD_STOPWORDS = _ACCOUNT_STATUS_AND_PROSE_WORDS | _ACCOUNT_ADJACENT_FIELD_NAMES
 _CYRILLIC_WORD_ONLY_RE = re.compile(r"^[А-Яа-яЁё]+$")
+_RUSSIAN_IMPERATIVE_VALUE_RE = re.compile(r"^[а-яё]{4,}(?:айте|яйте|уйте|ите|ьте|йте)$")
 _SAME_LINE_CYRILLIC_PROSE_TAIL_RE = re.compile(r"^[ \t\u00a0]+[А-Яа-яЁё]{2,}")
 _ADJACENT_FIELD_TAIL_RE = re.compile(
-    r"^[ \t\u00a0]+(?P<first>[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31})"
-    r"(?:[ \t\u00a0]+[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}){0,1}"
+    r"^[ \t\u00a0]+(?P<key>[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}"
+    r"(?:[ \t\u00a0]+[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}){0,1})"
     r"[ \t\u00a0]*[:=]"
 )
 _ENV_TEMPLATE_PLACEHOLDER_RE = re.compile(
@@ -534,11 +535,15 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
                 and _CYRILLIC_WORD_ONLY_RE.fullmatch(value) is not None
                 and _SAME_LINE_CYRILLIC_PROSE_TAIL_RE.match(tail) is not None
             ):
+                if _RUSSIAN_IMPERATIVE_VALUE_RE.fullmatch(value.casefold()) is not None:
+                    return False
                 adjacent = _ADJACENT_FIELD_TAIL_RE.match(tail)
-                if (
-                    adjacent is None
-                    or adjacent.group("first").casefold()
-                    in _ACCOUNT_STATUS_AND_PROSE_WORDS
+                if adjacent is None:
+                    return False
+                key_words = adjacent.group("key").split()
+                if any(
+                    word.casefold() in _ACCOUNT_STATUS_AND_PROSE_WORDS
+                    for word in key_words
                 ):
                     return False
         return True
