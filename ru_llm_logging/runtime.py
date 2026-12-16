@@ -5,8 +5,9 @@ import logging
 import os
 from queue import Full, Queue
 import threading
+import sys
 
-from .events import StructuredFormatter
+from .events import Event, StructuredFormatter
 
 
 class Output(logging.Handler):
@@ -18,13 +19,39 @@ class Output(logging.Handler):
         self.fd = fd
         self.pending: Queue[bytes | None] = Queue(maxsize=512)
         self.dropped = 0
+        self.start_failed = False
         self.worker = threading.Thread(target=self._write, daemon=True)
         self.worker.start()
         atexit.register(self.stop)
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            if not isinstance(record.msg, Event):
+                # Never reparse vendor messages: they can contain user-controlled JSON.
+                if record.name == "uvicorn.access":
+                    return
+                origin = {
+                    "uvicorn.error": "asgi",
+                    "LiteLLM": "litellm",
+                    "LiteLLM Router": "router",
+                    "LiteLLM Proxy": "proxy",
+                }.get(record.name, "application")
+                action = origin + ("_error" if record.levelno >= logging.ERROR else "_log")
+                if record.name == "uvicorn.error" and isinstance(record.msg, str):
+                    action = {
+                        "Application startup complete.": "application_ready",
+                        "Application startup failed. Exiting.": "application_start_failed",
+                        "Application shutdown complete.": "application_stopped",
+                    }.get(record.msg, action)
+                fields = {}
+                if record.exc_info and record.exc_info[0]:
+                    fields["error_type"] = record.exc_info[0].__name__
+                record = logging.makeLogRecord({**record.__dict__, "msg": Event(action, fields)})
             if self.encoder.enabled(record):
+                if isinstance(record.msg, Event) and record.msg.action == "application_start_failed":
+                    if self.start_failed:
+                        return
+                    self.start_failed = True
                 line = self.encoder.format(record)
                 self.pending.put_nowait((line + "\n").encode())
         except Exception:  # noqa: BLE001 - never emit logging diagnostics recursively
@@ -64,3 +91,26 @@ def install(service: str) -> Output:
         logger.handlers.clear()
         logger.propagate = True
     return _output
+
+
+def proxy_output() -> Output:
+    """Factory shared by the entry point and Uvicorn's dictConfig."""
+    if _output is None:
+        return install("litellm")
+    return _output
+
+
+def prepare_proxy() -> None:
+    """Before LiteLLM imports: direct Python writes bypass redaction, so isolate them."""
+    handler = install("litellm")
+    settings = handler.encoder.settings
+    os.environ.update(
+        JSON_LOGS="false",  # --log_config owns formatting; avoid a second JSON handler
+        LITELLM_LOG=logging.getLevelName(settings.level),
+        LITELLM_SUPPRESS_STARTUP_OUTPUT="true",
+        LITELLM_DISABLE_REDACT_SECRETS="false",
+    )
+    # Output writes to the original fd. An unstructured print (including from
+    # a CLI failure) must never be copied into an event as a free-form message.
+    sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    handler.handle(logging.LogRecord("proxy", logging.INFO, "", 0, Event("application_starting", {}), (), None))

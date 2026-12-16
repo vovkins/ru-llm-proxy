@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "disable_existing_loggers": false,
+  "handlers": {
+    "structured": {"()": "ru_llm_logging.runtime.proxy_output"}
+  },
+  "root": {"level": "INFO", "handlers": ["structured"]},
+  "loggers": {
+    "uvicorn": {"level": "INFO", "propagate": true},
+    "uvicorn.error": {"level": "INFO", "propagate": true},
+    "uvicorn.access": {"level": "WARNING", "propagate": false},
+    "LiteLLM": {"propagate": true},
+    "LiteLLM Router": {"propagate": true},
+    "LiteLLM Proxy": {"propagate": true},
+    "litellm_guardrails": {"level": "DEBUG", "propagate": true}
+  }
+}
