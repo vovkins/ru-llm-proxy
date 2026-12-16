@@ -45,6 +45,7 @@ from ner_test_support import (
     offline_probe,
     write_report,
 )
+from presidio.evaluation.account_cases import ACCOUNT_LOGINS, ACCOUNT_NON_VALUES
 from presidio.evaluation.corpus import CorpusCase, EntitySpan
 from presidio.evaluation.tiny2_comparison import coverage
 from presidio.model_contract import DYNAMIC_PADDING_BUCKETS, SEQUENCE_LENGTH, reject_removed_settings
@@ -149,10 +150,6 @@ WINDOW_EDGE_TOOL_PROTECTED_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _login_repeat_note(repeats: int, value: str = "иван.петров") -> str:
-    return "сведения " * repeats + f"Учётная запись: {value}." + " данные" * 80
-
-
 LOGIN_REGRESSION_CASES: tuple[dict[str, object], ...] = (
     {
         "id": "login_account_short_ivan",
@@ -178,38 +175,17 @@ LOGIN_REGRESSION_CASES: tuple[dict[str, object], ...] = (
         "block": True,
         "json_tool_args": False,
     },
-    {
-        "id": "login_account_repeat_509",
-        "text": _login_repeat_note(509),
-        "values": ("иван.петров",),
-        "mask": True,
-        "block": True,
-        "json_tool_args": True,
-    },
-    {
-        "id": "login_account_repeat_510",
-        "text": _login_repeat_note(510),
-        "values": ("иван.петров",),
-        "mask": True,
-        "block": True,
-        "json_tool_args": False,
-    },
-    {
-        "id": "login_account_repeat_511",
-        "text": _login_repeat_note(511),
-        "values": ("иван.петров",),
-        "mask": True,
-        "block": True,
-        "json_tool_args": True,
-    },
-    {
-        "id": "login_account_repeat_958",
-        "text": _login_repeat_note(958),
-        "values": ("иван.петров",),
-        "mask": True,
-        "block": True,
-        "json_tool_args": False,
-    },
+    *(
+        {
+            "id": case_id,
+            "text": text,
+            "values": (value,),
+            "mask": True,
+            "block": True,
+            "json_tool_args": True,
+        }
+        for case_id, text, value in ACCOUNT_LOGINS
+    ),
     {
         "id": "login_account_indep_env_latin",
         "text": (
@@ -310,10 +286,6 @@ LOGIN_NEGATIVE_CASES: tuple[dict[str, str], ...] = (
         "text": "Учетная запись: введите имя пользователя в поле ниже.",
     },
     {
-        "id": "login_account_neg_empty",
-        "text": "Учётная запись:\nСтатус: активно.",
-    },
-    {
         "id": "login_account_neg_status_issued",
         "text": "Учётная запись: выдана.",
     },
@@ -336,6 +308,7 @@ LOGIN_NEGATIVE_CASES: tuple[dict[str, str], ...] = (
 )
 
 CLEAN_BLOCK_CASES = (
+    *ACCOUNT_NON_VALUES,
     ("completion_status", "Статус завершения: Done."),
     ("boolean_property_assignment", "this.Smirnov = true;"),
     ("anonymous_access_status", "Учётная запись: анонимный доступ извне: запрещён."),
@@ -1376,17 +1349,27 @@ def run_single_mode(spec: ModeSpec, *, litellm_image: str) -> dict:
                 ("json_arguments", json.dumps(args, ensure_ascii=False), _json_tool_call_payload(args)),
             ):
                 key = f"{case_id}:{input_kind}"
-                spans = _analyze_case(analyzer_url, source, input_kind=input_kind)
-                if spans:
-                    raise RuntimeError(f"{spec.name}:{key} expected zero findings, got {spans!r}")
-                analyze_findings[key] = spans
-                _reset_capture(capture_url)
-                status, _ = _http_json(
-                    "POST", f"{block_url}/v1/chat/completions", payload,
-                    headers={"Authorization": f"Bearer {MASTER_KEY}"}, timeout=120.0,
-                )
-                if status != 200 or _read_capture(capture_url).get("provider_requests") != 1:
-                    raise RuntimeError(f"{spec.name}:{key} expected 200 and one provider call, got {status}")
+                for label, entities in (("all", None), ("LOGIN", ["LOGIN"]), ("PERSON_LOGIN", ["PERSON", "LOGIN"])):
+                    spans = _analyze_case(analyzer_url, source, input_kind=input_kind, entities=entities)
+                    if spans:
+                        raise RuntimeError(f"{spec.name}:{key}:{label} expected zero findings, got {spans!r}")
+                    analyze_findings[f"{key}:{label}"] = spans
+                for mode, url in (("mask", mask_url), ("block", block_url)):
+                    _reset_capture(capture_url)
+                    status, _ = _http_json(
+                        "POST", f"{url}/v1/chat/completions", payload,
+                        headers={"Authorization": f"Bearer {MASTER_KEY}"}, timeout=120.0,
+                    )
+                    capture = _read_capture(capture_url)
+                    if status != 200 or capture.get("provider_requests") != 1:
+                        raise RuntimeError(f"{spec.name}:{key}:{mode} expected 200 and one provider call, got {status}")
+                    if input_kind == "text":
+                        unchanged = _extract_provider_chat_content(capture, case_id=key) == text
+                    else:
+                        native = capture.get("provider_native_arguments") or []
+                        unchanged = len(native) == 1 and json.loads(native[0]) == args
+                    if not unchanged:
+                        raise RuntimeError(f"{spec.name}:{key}:{mode} clean input changed before egress")
 
         ssh_json_text = json.dumps({"cmd": SSH_FILTER_TEXT, "count": 1}, ensure_ascii=False)
         for input_kind, payload_text in (("text", SSH_FILTER_TEXT), ("json_arguments", ssh_json_text)):

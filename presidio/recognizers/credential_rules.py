@@ -173,6 +173,19 @@ def _strip_value_wrapper(text: str, start: int, end: int) -> tuple[int, int, str
     return start, end, text[start:end]
 
 
+def _captured_value(text: str, match: re.Match[str], rule_id: str) -> tuple[int, int, str, bool]:
+    """Keep account formatting local. In passwords even a final ! or ? may be data."""
+    start, end = match.span("value")
+    quoted = text[start] in _QUOTE_PAIRS
+    if rule_id == "credential.kv.account":
+        while end > start and text[end - 1] in ".!?":
+            end -= 1
+        if end - start >= 2 and text[start] == text[end - 1] == "`":
+            return start + 1, end - 1, text[start + 1:end - 1], True
+    start, end, value = _strip_value_wrapper(text, start, end)
+    return start, end, value, quoted
+
+
 def _is_inert_credential_value(value: str) -> bool:
     normalized = value.strip().strip('"\'«»“”')
     lowered = normalized.lower()
@@ -229,9 +242,7 @@ class _CapturedCredentialRecognizer(EntityRecognizer):
         defined_symbols = _defined_code_symbols(text)
         for rule in self.RULES:
             for match in rule.regex.finditer(text):
-                start, end = match.span("value")
-                quoted = text[start] in _QUOTE_PAIRS
-                start, end, value = _strip_value_wrapper(text, start, end)
+                start, end, value, quoted = _captured_value(text, match, rule.rule_id)
                 if not quoted and value in defined_symbols:
                     continue
                 if start >= end or not self._accept_match(
@@ -421,6 +432,7 @@ _ACCOUNT_ACCESS_FIELD_KEYS = frozenset({
     ("доступ", "извне"),
     ("вход", "вручную"),
     ("вход", "автоматически"),
+    ("право", "на", "вход"),
 })
 _CYRILLIC_WORD_ONLY_RE = re.compile(r"^[А-Яа-яЁё]+$")
 _RUSSIAN_VERB_PROSE_RE = re.compile(
@@ -428,11 +440,18 @@ _RUSSIAN_VERB_PROSE_RE = re.compile(
 )
 _RUSSIAN_PROSE_POS = frozenset({"INFN", "VERB", "PRTS", "ADVB", "PRED", "PRCL", "CONJ", "PREP"})
 _RUSSIAN_VERB_OR_PARTICIPLE_POS = frozenset({"INFN", "VERB", "PRTS"})
-_SAME_LINE_CYRILLIC_PROSE_TAIL_RE = re.compile(r"^[ \t\u00a0]+[А-Яа-яЁё]{2,}")
+_HSPACE = r"[ \t\u00a0\u202f]"
+_FIELD_WORD = r"[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}"
+_FIELD_KEY = rf"{_FIELD_WORD}(?:{_HSPACE}+{_FIELD_WORD}){{0,2}}"
+# A dotted account followed by "статус:" is a value and a second field.
+# Require a plain word at the start of a multi-word continuation heading.
+_NEXT_FIELD = (
+    rf"[\"'`]?{_FIELD_WORD}[\"'`]?|"
+    rf"[A-Za-zА-Яа-яЁё]{{2,32}}(?:{_HSPACE}+{_FIELD_WORD}){{1,2}}"
+)
+_SAME_LINE_CYRILLIC_PROSE_TAIL_RE = re.compile(rf"^{_HSPACE}+[А-Яа-яЁё]")
 _ADJACENT_FIELD_TAIL_RE = re.compile(
-    r"^[ \t\u00a0]+(?P<key>[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}"
-    r"(?:[ \t\u00a0]+[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9_.-]{1,31}){0,1})"
-    r"[ \t\u00a0]*[:=]"
+    rf"^{_HSPACE}+(?P<key>{_FIELD_KEY}){_HSPACE}*[:=]"
 )
 _ENV_TEMPLATE_PLACEHOLDER_RE = re.compile(
     r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[A-Za-z_][A-Za-z0-9_.]*\}\})$"
@@ -484,6 +503,26 @@ def _modifies_account_access_field(value: str, head: str) -> bool:
     )
 
 
+def _account_rule() -> _CredentialRule:
+    """Allow a single continuation line without consuming the next field's key."""
+    key = (
+        rf"уч[её]тная{_HSPACE}+запись"
+        rf"(?:{_HSPACE}+пользователя|{_HSPACE}+(?:в|для){_HSPACE}+[A-Za-zА-Яа-яЁё0-9._-]+)?"
+    )
+    separator = rf"(?:{_HSPACE}*[:=]|{_HSPACE}+[—–](?={_HSPACE}))"
+    return _CredentialRule(
+        "credential.kv.account",
+        re.compile(
+            rf"(?<![\w.-])(?:[\"']?{key}[\"']?{separator}|"
+            rf"\*\*{key}(?:\*\*{separator}|{separator}\*\*))"
+            rf"{_HSPACE}*(?:\r?\n{_HSPACE}*(?!(?:{_NEXT_FIELD}){_HSPACE}*[:=]))?"
+            rf"(?:(?i:r|u|b|br|rb)(?=[\"']))?{_ASSIGNMENT_VALUE}",
+            re.IGNORECASE | re.MULTILINE,
+        ),
+        0.8,
+    )
+
+
 class LoginRecognizer(_CapturedCredentialRecognizer):
     """Recognize login values behind strict login and username keys."""
 
@@ -501,13 +540,7 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
             rf"[A-Za-zА-Яа-яЁё0-9._-]+)?",
             0.75,
         ),
-        _assignment_rule(
-            "credential.kv.account",
-            r"уч[её]тная[ \t\u00a0]+запись"
-            r"(?:[ \t\u00a0]+пользователя|"
-            r"[ \t\u00a0]+(?:в|для)[ \t\u00a0]+[A-Za-zА-Яа-яЁё0-9._-]+)?",
-            0.8,
-        ),
+        _account_rule(),
         _CredentialRule(
             "credential.context.technical-user",
             re.compile(
@@ -610,7 +643,8 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
         if not self._accept_value(value, rule_id):
             return False
         if rule_id == "credential.kv.account":
-            quoted = len(raw_value) >= 2 and _QUOTE_PAIRS.get(raw_value[0]) == raw_value[-1]
+            # Unpaired wrappers cannot pass the login alphabet check above.
+            quoted = raw_value[0] in _QUOTE_PAIRS or raw_value.startswith("`")
             if not quoted and (
                 raw_value.endswith(":")
                 or value.casefold() in _ACCOUNT_FIELD_STOPWORDS
@@ -622,6 +656,7 @@ class LoginRecognizer(_CapturedCredentialRecognizer):
                 return False
             if (
                 not quoted
+                and not raw_value.endswith((".", "!", "?"))
                 and _CYRILLIC_WORD_ONLY_RE.fullmatch(value) is not None
                 and _SAME_LINE_CYRILLIC_PROSE_TAIL_RE.match(tail) is not None
             ):
@@ -1077,9 +1112,7 @@ def credential_reference_spans(text):
     for cls in (LoginRecognizer, PasswordRecognizer, SecretKeyRecognizer, AuthTokenRecognizer):
         for rule in cls.RULES:
             for match in rule.regex.finditer(text):
-                start, end = match.span("value")
-                quoted = text[start] in _QUOTE_PAIRS
-                start, end, value = _strip_value_wrapper(text, start, end)
+                start, end, value, quoted = _captured_value(text, match, rule.rule_id)
                 if not quoted and (
                     value in defined_symbols
                     or _ENV_TEMPLATE_PLACEHOLDER_RE.fullmatch(value) is not None

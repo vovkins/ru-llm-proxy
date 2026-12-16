@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from presidio.evaluation.account_cases import ACCOUNT_LOGINS, ACCOUNT_NON_VALUES
+
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -885,10 +887,15 @@ def test_command_line_rules_do_not_treat_following_option_as_credential(text):
         ('Учётная запись: "status".', "status"),
         ('Учётная запись: "роль".', "роль"),
         ('Учётная запись: "issued".', "issued"),
-        ("сведения " * 509 + "Учётная запись: иван.петров." + " данные" * 80, "иван.петров"),
-        ("сведения " * 510 + "Учётная запись: иван.петров." + " данные" * 80, "иван.петров"),
-        ("сведения " * 511 + "Учётная запись: иван.петров." + " данные" * 80, "иван.петров"),
-        ("сведения " * 958 + "Учётная запись: иван.петров." + " данные" * 80, "иван.петров"),
+        ("Учётная\u202fзапись пользователя\u00a0:\u202fsvc-backup_01!", "svc-backup_01"),
+        ("Учетная запись для CRM =\r\n  tester@example.test?", "tester@example.test"),
+        ("Учётная запись\u202f—\u00a0«петров»!", "петров"),
+        ("**Учётная запись**: `status`.", "status"),
+        ("Учётная запись: петров. Вход в систему.", "петров"),
+        ("Учётная запись: \"петров\" и роль сотрудника.", "петров"),
+        ("Учётная запись: петров\u202fправо на вход: да", "петров"),
+        ("Учётная запись:\nиван.петров статус: активен", "иван.петров"),
+        *(pytest.param(text, value, id=key) for key, text, value in ACCOUNT_LOGINS),
     ],
 )
 def test_account_field_rule_recognizes_explicit_account_logins(text, expected_value):
@@ -932,10 +939,34 @@ def test_account_field_rule_recognizes_explicit_account_logins(text, expected_va
         "Учётная запись: укажите свой логин.",
         "Учётная запись: ${USER_ACCOUNT}",
         "Учётная запись: <LOGIN>",
+        "Учётная запись: \n\nпетров",
+        "Учётная запись:\r\n  Ответственный = инженер",
+        "Учётная запись:\nДата регистрации: завтра",
+        'Учётная запись:\n"Статус": активно.',
+        "Учётная запись: сведения\u202fо пользователе.",
+        "Учётная запись: `echo hello`.",
+        "Учётная запись: `иван.петров",
+        "Учётная запись: **вход в систему**.",
+        "Учётная запись: `${USER_ACCOUNT}`",
+        "Учётная запись: config.account!",
+        "Учётная запись: прямое право на вход: да",
+        *(pytest.param(text, id=key) for key, text in ACCOUNT_NON_VALUES),
     ],
 )
 def test_account_field_rule_rejects_prose_instructions_and_empty_fields(text):
     assert _rule_results(LoginRecognizer(), text, "credential.kv.account") == []
+
+
+def test_account_delimiters_preserve_repeated_offsets_and_password_punctuation():
+    text = "Учётная запись:\u00a0иван.петров! Пароль: Key-77!?\nУчётная запись: `иван.петров`."
+    login = "иван.петров"
+    matches = _rule_results(LoginRecognizer(), text, "credential.kv.account")
+    assert sorted((m.start, m.end) for m in matches) == [
+        (start, start + len(login)) for start in (text.index(login), text.rindex(login))
+    ]
+    _assert_rule_match(
+        PasswordRecognizer(), text, "credential.kv.password", "PASSWORD", "Key-77!?"
+    )
 
 
 def test_credential_reference_spans_include_unquoted_env_placeholders_only():

@@ -95,6 +95,35 @@ def test_large_argument_reaches_ner_as_same_logical_value_and_returns_source_off
     assert visits[0] == visits[1]
 
 
+@pytest.mark.parametrize("ascii_only", [True, False])
+def test_account_login_uses_full_source_escapes_despite_partial_ner(monkeypatch, ascii_only):
+    login = "марина.орлова"
+    source = json.dumps(
+        {"note": f"Учётная запись:\u202f{login}!\nУчётная запись:\n`{login}`.", "count": 42},
+        ensure_ascii=ascii_only,
+    )
+
+    def partial_person(text, **kwargs):
+        if login not in text:
+            return []
+        start = text.index(login)
+        return [RecognizerResult(
+            "PERSON", start, start + 5, 0.99,
+            recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_NER},
+        )]
+
+    monkeypatch.setattr(server.ner_recognizer, "require_ready", lambda: None)
+    monkeypatch.setattr(server.ner_recognizer, "analyze", partial_person)
+    result = server._analyze_sync(server.AnalyzeRequest(
+        text=source, input_kind="json_arguments", entities=["PERSON", "LOGIN"],
+    ))
+    encoded = json.dumps(login, ensure_ascii=ascii_only)[1:-1]
+    assert result.text == source
+    assert sorted((r["entity_type"], r["start"], r["end"]) for r in result.entities) == [
+        ("LOGIN", start, start + len(encoded)) for start in (source.index(encoded), source.rindex(encoded))
+    ]
+
+
 def test_long_json_credential_members_keep_context_beyond_legacy_cap():
     source = json.dumps({"filler": " " * 66_000, "password": "!?$", "comment": "!?$"})
     view = JsonArgumentView.parse(source, lambda: None)
