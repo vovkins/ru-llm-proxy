@@ -62,18 +62,24 @@ async def test_body_is_forwarded_without_aggregation_and_send_without_buffering(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,expected", [(422, True), (503, False), (200, False)])
-async def test_only_matching_guardrail_refusal_owns_audit_header(status, expected):
+@pytest.mark.parametrize("status", [401, 422, 503, 200])
+async def test_server_owns_correlation_before_guardrail(status):
+    from litellm_guardrails.request_id import RequestIdMiddleware, CALL_ID
+    from ru_llm_logging import request_id
+    from uuid import UUID
+    seen = []
     sent = []
     audit_header = b"x-ru-llm-proxy-request-id"
     headers = [(b"retry-after", b"5"), (b"X-Ru-LLM-Proxy-Request-Id", b"untrusted")]
     body = {"type": "http.response.body", "body": b"unchanged"}
 
     async def app(scope, receive, send):
-        bind_guardrail_audit_id("server-id")
+        seen.append(request_id.get())
+        assert scope["headers"] == [(CALL_ID, seen[0].encode())]
+        bind_guardrail_audit_id(seen[0])
 
         async def work():
-            mark_guardrail_http_refusal("server-id", 422)
+            mark_guardrail_http_refusal(seen[0], 422)
             mark_guardrail_http_refusal("foreign-id", 503)
 
         await until_client_disconnect(work)
@@ -83,10 +89,10 @@ async def test_only_matching_guardrail_refusal_owns_audit_header(status, expecte
     async def send(message):
         sent.append(message)
 
-    await RequestCancellationMiddleware(app)(SCOPE, asyncio.Queue().get, send)
-    assert sent[0]["headers"] == [(b"retry-after", b"5")] + (
-        [(audit_header, b"server-id")] if expected else []
-    )
+    scope = {**SCOPE, "headers": [(CALL_ID, b"fake"), (CALL_ID.upper(), b"fake2"), (audit_header, b"fake")]}
+    await RequestIdMiddleware(RequestCancellationMiddleware(app))(scope, asyncio.Queue().get, send)
+    assert UUID(seen[0]).version == 4 and request_id.get() is None
+    assert sent[0]["headers"] == [(b"retry-after", b"5"), (audit_header, seen[0].encode())]
     assert sent[1] is body
     assert headers[1][1] == b"untrusted"
     assert _AUDIT_RESPONSE.get() is None
@@ -174,9 +180,7 @@ async def test_parallel_requests_do_not_share_audit_refusals():
     assert await asyncio.gather(
         run("first", True, 2), run("second", True, 7), run("third", True), run("fourth", False),
     ) == [
-        [(b"x-ru-llm-proxy-request-id", b"first"), (b"retry-after", b"2")],
-        [(b"x-ru-llm-proxy-request-id", b"second"), (b"retry-after", b"7")],
-        [(b"x-ru-llm-proxy-request-id", b"third")], [],
+        [(b"retry-after", b"2")], [(b"retry-after", b"7")], [], [],
     ]
 
 

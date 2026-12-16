@@ -7,6 +7,7 @@ import hmac
 import inspect
 import json
 import logging
+from ru_llm_logging import request_id as http_request_id
 import math
 import os
 import re
@@ -3695,7 +3696,7 @@ class RuPIIGuardrail(CustomGuardrail):
 
     def _get_request_id(self, data: dict) -> str:
         """Generate a server-side mapping ID for request-scoped PII."""
-        return str(uuid.uuid4())
+        return http_request_id.get() or str(uuid.uuid4())
 
     @staticmethod
     def _get_response_request_id(data: dict) -> Optional[str]:
