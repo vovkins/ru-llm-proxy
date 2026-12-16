@@ -160,14 +160,24 @@ class Stack:
 from pathlib import Path
 import time
 for _ in range(120):
+    tables = list(Path('/proc/net').glob('tcp*'))
+    if not tables:
+        raise SystemExit(1)
     if not any(row.split()[1].endswith(':0997') and row.split()[3] == '01'
-               for p in Path('/proc/net').glob('tcp*') for row in p.read_text().splitlines()[1:]):
+               for p in tables for row in p.read_text().splitlines()[1:]):
+        print('idle')
         break
     time.sleep(1)
 else:
-    raise SystemExit(1)
+    print('busy')
 """
-        run("docker", "exec", self.one(POOL), "python", "-c", script)
+        pool = self.one(POOL)
+        try:
+            result = run("docker", "exec", pool, "python", "-c", script)
+        except Stop:
+            raise Stop("Не удалось проверить соединения с пулом. Проверьте Docker и состояние пула") from None
+        require(result != "busy", "За 120 с соединения с пулом не закрылись. Проверьте оставшихся клиентов")
+        require(result == "idle", "Не подтверждено отсутствие соединений с пулом")
         print("OK: no established inbound pool connections")
 
     def verify_inventory(self):

@@ -21,7 +21,7 @@ def main():
             from dmz_primary import Primary
             host = Primary()
             actions = {"export": host.export, "admit": host.admit, "activate": host.activate,
-                       "health": host.health, "smoke": host.smoke}
+                       "health": host.health, "smoke": host.smoke, "quiesce": host.quiesce}
         actions.update(status=host.status, rollback=host.rollback)
         require(action in actions, "Проверьте локальный шаблон и ACTION: " + ", ".join(actions))
         require(os.environ.get("CHECK_ONLY", "0") in ("0", "1")

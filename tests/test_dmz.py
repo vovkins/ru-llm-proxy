@@ -9,7 +9,7 @@ import sys
 import tarfile
 import time
 from pathlib import Path
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
@@ -219,11 +219,13 @@ def fake_primary(tmp_path, monkeypatch):
     host = primary.Primary.__new__(primary.Primary)
     host.journal = common.Journal("A", "test-a", tmp_path)
     host.folder = tmp_path
-    host.ctx = Mock(remote=False, node_role="primary")
+    host.ctx = Mock(remote=False, node_role="primary", counts={"litellm": 2})
     host.sql = Mock(return_value="4096")
     host.inventory = Mock(return_value="2|1|t")
     host.url = "https://pool.example.org/v1"
     host.test_route = Mock()
+    host.pause_replicas = Mock()
+    host.resume_replicas = Mock()
     host.drain = Mock()
     host.stop_pool = Mock()
     host.switch = Mock()
@@ -231,7 +233,7 @@ def fake_primary(tmp_path, monkeypatch):
     return host
 
 
-@pytest.mark.parametrize("reason", ["check-only", "proxy", "inspection", "busy"])
+@pytest.mark.parametrize("reason", ["check-only", "proxy", "inspection", "downtime"])
 def test_no_downtime_on_failed_admission(tmp_path, monkeypatch, reason):
     host = fake_primary(tmp_path, monkeypatch)
     monkeypatch.setattr("builtins.input", lambda prompt: "yes")
@@ -244,12 +246,123 @@ def test_no_downtime_on_failed_admission(tmp_path, monkeypatch, reason):
             host.test_route.side_effect = common.Stop("tls")
         if reason == "inspection":
             monkeypatch.setattr("builtins.input", lambda prompt: "no")
-        if reason == "busy":
-            host.drain.side_effect = common.Stop("busy")
+        if reason == "downtime":
+            answers = iter(["yes", "no"])
+            monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
         with pytest.raises(common.Stop):
             host.export()
+    host.pause_replicas.assert_not_called()
+    host.drain.assert_not_called()
     host.stop_pool.assert_not_called()
     assert host.journal.phase == "new"
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "missing", "timeout", "killed", "oom", "running"])
+def test_pause_targets_only_the_expected_replicas(tmp_path, monkeypatch, outcome):
+    host = fake_primary(tmp_path, monkeypatch)
+    del host.pause_replicas
+    replicas = ["first", "second"] if outcome != "missing" else ["first"]
+    host.ids.side_effect = [replicas, ["second"] if outcome == "running" else []]
+    state = {"killed": "exited 137 false", "oom": "exited 0 true"}.get(outcome, "exited 143 false")
+    docker = Mock(side_effect=["", "exited 0 false\n" + state])
+    if outcome == "timeout":
+        docker.side_effect = common.Stop("timeout")
+    monkeypatch.setattr(primary, "run", docker)
+    if outcome == "accepted":
+        host.pause_replicas()
+    else:
+        with pytest.raises(common.Stop):
+            host.pause_replicas()
+    if outcome == "missing":
+        docker.assert_not_called()
+    else:
+        assert docker.call_args_list[0] == call("docker", "stop", "--timeout=-1", "first", "second")
+        assert docker.call_count == (1 if outcome == "timeout" else 2)
+
+
+@pytest.mark.parametrize("failed", ["pause_replicas", "drain"])
+def test_interrupted_pause_can_return_without_touching_the_pool(tmp_path, monkeypatch, failed):
+    host = fake_primary(tmp_path, monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    getattr(host, failed).side_effect = common.Stop("busy")
+    with pytest.raises(common.Stop, match="busy"):
+        host.export()
+    assert host.journal.phase == "pausing"
+    if failed == "pause_replicas":
+        host.drain.assert_not_called()
+    assert not (tmp_path / "to-c.dmz.tar").exists()
+    monkeypatch.setenv("CHECK_ONLY", "1")
+    with pytest.raises(common.Stop, match="началась"):
+        host.export()
+    monkeypatch.delenv("CHECK_ONLY")
+    del host.resume_replicas
+    host.ids.side_effect = [["pool"], ["db"], ["first", "second"]]
+    docker = Mock()
+    monkeypatch.setattr(primary, "run", docker)
+    host.rollback()
+    docker.assert_called_once_with("docker", "start", "first", "second")
+    host.stop_pool.assert_not_called()
+    host.switch.assert_not_called()
+    assert host.journal.phase == "local"
+
+
+def test_retry_freezing_checks_for_new_connections(tmp_path, monkeypatch):
+    host = fake_primary(tmp_path, monkeypatch)
+    host.journal.save("freezing")
+    host.ids.side_effect = [[], ["pool"]]
+    host.drain.side_effect = common.Stop("busy")
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    with pytest.raises(common.Stop, match="busy"):
+        host.export()
+    host.stop_pool.assert_not_called()
+    assert host.journal.phase == "freezing"
+
+
+@pytest.mark.parametrize("result, expected", [("busy", "120 с"), ("", "Не подтверждено"),
+                                               (common.Stop("exec"), "Проверьте Docker")])
+def test_drain_requires_positive_confirmation(tmp_path, monkeypatch, result, expected):
+    host = fake_primary(tmp_path, monkeypatch)
+    del host.drain
+    host.ids.return_value = ["pool"]
+    monkeypatch.setattr(common, "run", Mock(side_effect=[result]))
+    with pytest.raises(common.Stop, match=expected):
+        host.drain()
+
+
+def test_return_after_starting_c_before_activation_also_requires_quiesce(tmp_path, monkeypatch):
+    host = fake_primary(tmp_path, monkeypatch)
+    host.journal.save("exported")
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    with pytest.raises(common.Stop, match="quiesce"):
+        host.rollback()
+    assert host.journal.phase == "exported"
+    host.quiesce()
+    host.ids.return_value = ["restarted"]
+    with pytest.raises(common.Stop, match="снова запущен"):
+        host.rollback()
+    assert host.journal.phase == "quiesced"
+    host.switch.assert_not_called()
+
+
+def test_export_resumes_only_after_source_is_removed(tmp_path, monkeypatch):
+    host = fake_primary(tmp_path, monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    steps = Mock()
+    for name in ("pause_replicas", "drain", "stop_pool", "resume_replicas"):
+        steps.attach_mock(getattr(host, name), name)
+    monkeypatch.setattr(primary, "export_pool", steps.export_pool)
+    steps.export_pool.return_value = "digest"
+    host.compose = steps.compose
+    host.ids.side_effect = [["stale"], [], []]
+    with pytest.raises(common.Stop, match="Остались"):
+        host.export()
+    assert host.journal.phase == "dumped"
+    host.resume_replicas.assert_not_called()
+    host.export()
+    remove = call.compose("rm", "--stop", "--force", common.POOL, common.DB)
+    assert steps.mock_calls == [call.pause_replicas(), call.drain(), call.stop_pool(),
+                                call.export_pool(host, "to-c"), remove, remove, call.resume_replicas()]
+    assert host.journal.phase == "exported"
 
 
 def test_activation_requires_both_replicas_and_denies_changed_catalog(tmp_path, monkeypatch):
@@ -273,6 +386,11 @@ def test_real_remote_can_never_resume_the_stale_local_copy(tmp_path, monkeypatch
     host.reload = Mock()
     host.up = Mock()
     monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    with pytest.raises(common.Stop, match="quiesce"):
+        host.rollback()
+    host.quiesce()
+    assert host.journal.phase == "quiesced"
+    host.pause_replicas.assert_called_once()
     with pytest.raises(common.Stop):
         host.rollback()
     host.up.assert_not_called()
@@ -377,7 +495,7 @@ def interrupt_after_save(host, operation, phase, directory):
     operation()
 
 
-@pytest.mark.parametrize("phase", ["freezing", "dumped", "activating", "returning",
+@pytest.mark.parametrize("phase", ["pausing", "freezing", "dumped", "activating", "quiescing", "returning",
                                    "restoring", "restored", "resuming"])
 def test_primary_resumes_after_journal_checkpoint(tmp_path, monkeypatch, phase):
     host = fake_primary(tmp_path, monkeypatch)
@@ -391,10 +509,13 @@ def test_primary_resumes_after_journal_checkpoint(tmp_path, monkeypatch, phase):
     monkeypatch.setattr("builtins.input", lambda msg: digest if "SHA-256" in msg else "yes")
     dump = Mock(return_value=digest)
     monkeypatch.setattr(primary, "export_pool", dump)
-    if phase in ("freezing", "dumped"):
+    if phase in ("pausing", "freezing", "dumped"):
         interrupt_after_save(host, host.export, phase, tmp_path)
         assert host.journal.phase == "exported"
+        host.pause_replicas.assert_called_once()
+        host.drain.assert_called_once()
         host.stop_pool.assert_called_once()
+        host.resume_replicas.assert_called_once()
         dump.assert_called_once()
         host.up.assert_not_called()
     elif phase == "activating":
@@ -402,8 +523,13 @@ def test_primary_resumes_after_journal_checkpoint(tmp_path, monkeypatch, phase):
         interrupt_after_save(host, host.activate, phase, tmp_path)
         assert host.journal.phase == "remote"
         host.switch.assert_called_once_with(True)
-    else:
+    elif phase == "quiescing":
         host.journal.save("remote", transfer=transfer_id)
+        interrupt_after_save(host, host.quiesce, phase, tmp_path)
+        host.pause_replicas.assert_called_once()
+        assert host.journal.phase == "quiesced"
+    else:
+        host.journal.save("quiesced", transfer=transfer_id)
         interrupt_after_save(host, host.rollback, phase, tmp_path)
         assert host.journal.phase == "local"
         host.switch.assert_called_once_with(False)

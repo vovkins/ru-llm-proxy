@@ -80,10 +80,28 @@ class Primary(Stack):
         self.command = ctx.command
         self.env = ctx.environment
 
-    def replicas(self):
-        replicas = self.ids("litellm")
+    def replicas(self, *, stopped=False):
+        replicas = self.ids("litellm", stopped=stopped)
         require(len(replicas) == self.ctx.counts["litellm"], "Неверное число реплик LiteLLM")
         return replicas
+
+    def pause_replicas(self):
+        self.ctx.guard_role(self.ctx.containers())
+        replicas = self.replicas(stopped=True)
+        # A client timeout must not cause Docker to SIGKILL a slow shutdown.
+        run("docker", "stop", "--timeout=-1", *replicas)
+        states = run("docker", "inspect", "--format",
+                     "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}", *replicas)
+        require(len(states.splitlines()) == len(replicas)
+                and all(row in {"exited 0 false", "exited 143 false"} for row in states.splitlines())
+                and not self.ids("litellm"), "Не подтверждена штатная остановка всех реплик LiteLLM")
+        print("OK: LiteLLM остановлены:", len(replicas), flush=True)
+
+    def resume_replicas(self):
+        # Start just the existing containers, never their old Compose dependencies.
+        self.ctx.guard_role(self.ctx.containers())
+        run("docker", "start", *self.replicas(stopped=True))
+        self.ctx.health(self.ctx.start_timeout, {"litellm": self.ctx.counts["litellm"]})
 
     def fresh_destination(self):
         confirm("Предыдущая попытка не завершена. Оставить её тома и восстановить в новую пару?")
@@ -120,7 +138,7 @@ class Primary(Stack):
         print("OK: на C выполните ACTION=initialize")
 
     def export(self):
-        self.journal.expect("new", "local", "freezing", "dumped")
+        self.journal.expect("new", "local", "pausing", "freezing", "dumped")
         require(not self.ctx.remote, "Нужен исходный local")
         if self.journal.phase in {"new", "local"}:
             self.ctx.guard("preflight")
@@ -135,11 +153,20 @@ class Primary(Stack):
                 return
             require(not (self.folder / "to-c.dmz.tar").exists(), "Уберите предыдущий архив")
             confirm("ИБ подтверждает инспекцию запроса и ответа, включая поздние события SSE?")
-            confirm("Резервная копия готова, вход закрыт, запросы завершены, можно остановить GPT?")
-            self.drain()
-            self.journal.save("freezing", transfer=secrets.token_hex(16), url=self.url, role=self.ctx.node_role)
+            confirm("Копия готова, весь вход закрыт, запросы завершены, остановить все LiteLLM (GPT и GLM)?")
+            self.journal.save("pausing", transfer=secrets.token_hex(16), url=self.url, role=self.ctx.node_role)
         else:
             require(os.environ.get("CHECK_ONLY") != "1", "Выгрузка уже началась")
+            confirm("Весь вход по-прежнему закрыт, запросы завершены, продолжить перенос?")
+        if self.journal.phase == "pausing":
+            self.pause_replicas()
+            self.drain()
+            self.journal.save("freezing")
+        elif self.journal.phase == "freezing":
+            # An interruption can leave the source still running after the checkpoint.
+            require(not self.ids("litellm"), "LiteLLM снова запущен, проверьте состояние A")
+            if self.ids(POOL):
+                self.drain()
         if self.journal.phase == "freezing":
             self.stop_pool()
             digest = export_pool(self, "to-c")
@@ -148,6 +175,7 @@ class Primary(Stack):
         # they would be orphans and could be restarted with a stale OAuth state.
         self.compose("rm", "--stop", "--force", POOL, DB)
         require(not self.ids(POOL, True) and not self.ids(DB, True), "Остались контейнеры пула")
+        self.resume_replicas()
         self.journal.save("exported")
         print("OK: to-c.dmz.tar SHA-256:", self.journal.info["digest"], "Далее на C: ACTION=import")
 
@@ -197,24 +225,45 @@ class Primary(Stack):
         smoke_dialog(opener, f"http://127.0.0.1:{port}/v1/responses", key)
         print("OK: Responses и продолжение SSE. Сверьте Up WS и reuse на C отдельно.")
 
+    def quiesce(self):
+        """Stop A's clients before draining an already started C. No cross-host RPC."""
+        self.journal.expect("exported", "activating", "remote", "quiescing")
+        require(not self.ids(POOL, True) and not self.ids(DB, True), "На A найден местный пул")
+        confirm("Пул на C уже запускался, весь вход закрыт, запросы завершены, остановить LiteLLM (GPT и GLM)?")
+        self.journal.save("quiescing")
+        self.pause_replicas()
+        self.journal.save("quiesced")
+        action = "stop" if self.journal.info.get("fresh") else "rollback"
+        print("OK: оставьте A закрытым. Далее на C: ACTION=" + action)
+
     def rollback(self):
+        require(self.journal.phase not in {"activating", "remote", "quiescing"},
+                "Сначала выполните ACTION=quiesce на A, затем остановите пул на C")
+        if self.journal.phase == "quiesced":
+            require(not self.ids("litellm"), "LiteLLM снова запущен, проверьте состояние A")
         if self.journal.info.get("fresh"):
-            self.journal.expect("activating", "remote", "admitted")
+            self.journal.expect("quiesced", "admitted")
             confirm("Вход закрыт, новый пул C остановлен, вернуть базовый GLM без GPT?")
             self.basic = True
             self.switch(False)
             self.journal.save("admitted")
             return
-        self.journal.expect("freezing", "dumped", "exported", "activating", "remote",
+        self.journal.expect("pausing", "freezing", "dumped", "exported", "quiesced",
                             "returning", "restoring", "restored", "resuming")
         confirm("Вход закрыт, запросы завершены и пул на C остановлен?")
-        if self.journal.phase in {"exported", "activating", "remote"}:
-            fresh = self.journal.phase != "exported"
-            if not fresh:
-                reply = input("Был хотя бы один запуск пула на C? [yes/never]: ")
-                require(reply in {"yes", "never"}, "Требуется подтверждение состояния C")
-                fresh = reply == "yes"
-            self.journal.save("returning" if fresh else "resuming")
+        if self.journal.phase == "pausing":
+            self.one(POOL)
+            self.one(DB)
+            self.resume_replicas()
+            self.ctx.health(self.ctx.start_timeout)
+            self.journal.save("local")
+            return
+        if self.journal.phase == "exported":
+            reply = input("Был хотя бы один запуск пула на C? [yes/never]: ")
+            require(reply == "never", "После запуска C сначала выполните ACTION=quiesce на A")
+            self.journal.save("resuming")
+        if self.journal.phase == "quiesced":
+            self.journal.save("returning")
         if self.journal.phase == "returning":
             # A new volume pair keeps the stale local state untouched.
             update_env_value(self.path, "CODEX_LB_RESTORE_ID", self.journal.info["transfer"])

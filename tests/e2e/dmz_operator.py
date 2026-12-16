@@ -111,7 +111,8 @@ def run(*cmd, cwd=ROOT, env=None, stdin="", stop=None):
     if status:
         # Never publish stderr from services, Docker configuration or operator inputs.
         for line in output.splitlines():
-            if line.startswith(("STOP:", "OK: LiteLLM", "DMZ:", "route/", "# readiness")):
+            if line.startswith(("STOP:", "OK: LiteLLM", "OK: pausing", "OK: freezing", "OK: dumped",
+                                "OK: quiesc", "DMZ:", "route/", "# readiness")):
                 print(line)
         raise RuntimeError(f"{cmd[0]} {cmd[1]}: exit {status}")
     return output.strip()
@@ -265,6 +266,18 @@ def rehearse(tmp, bridge, gate, *, fresh):
                    cwd=c if node == "C" else ROOT, env=server if node == "C" else primary,
                    stdin=answers, stop=stop)
 
+    def replicas():
+        return set(docker("ps", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}",
+                          "--filter", "label=com.docker.compose.service=litellm").split())
+
+    def quiesce():
+        assert len(replicas()) == 2
+        action("A", "rollback", stop="Сначала выполните ACTION=quiesce")
+        action("A", "quiesce", "yes\n")
+        assert not replicas() and "phase: quiesced" in action("A", "status")
+        run("make", "up", env=dict(primary, STACK=EXTENDED), stop="LiteLLM остановлен для переноса")
+        assert not replicas()
+
     private(c / ".env.dmz", dict(cfg, DMZ_POOL_ID="sha256:" + "0" * 64))
     action("C", "prepare", stop="Перенесите со сборочного сервера")
     private(c / ".env.dmz", dict(cfg, DMZ_API_HOST="untrusted.example.test"))
@@ -281,6 +294,7 @@ def rehearse(tmp, bridge, gate, *, fresh):
         private(ROOT / ".env", dict(settings, CODEX_LB_API_KEY=api_key))
         action("A", "activate", "yes\n")
         action("A", "health")
+        quiesce()
         action("C", "stop", "yes\n")
         action("A", "rollback", "yes\n")
         run("make", "health", env=primary)
@@ -300,6 +314,8 @@ def rehearse(tmp, bridge, gate, *, fresh):
         raise AssertionError("A did not recover after restarting the runner's Docker engine")
     assert "probe running: 0" in action("C", "status")
     action("C", "prepare")
+    original = replicas()
+    assert len(original) == 2
     gate.deny = True
     denied = gate.seen["admission"]
     action("A", "export", stop="STOP:", check=True)
@@ -310,26 +326,36 @@ def rehearse(tmp, bridge, gate, *, fresh):
     action("A", "export", check=True)
     assert gate.seen["admission"] - before["admission"] == 6
     assert gate.seen["late"] - before["late"] >= 2
+    assert replicas() == original
     report = action("A", "export", "yes\nyes\n")
-    assert "exported" in action("A", "status")
+    assert (report.index("OK: pausing") < report.index("OK: LiteLLM остановлены: 2")
+            < report.index("OK: no established inbound") < report.index("OK: freezing")
+            < report.index("OK: dumped") < report.index("OK: exported"))
+    status = action("A", "status")
+    assert "phase: exported" in status and replicas() == original
+    assert "codex-lb running: 0" in status and "codex-lb-db running: 0" in status
     run("make", "up", env=primary, stop="Запуск местного пула заблокирован")
     digest = handoff(a_files, c_files, "to-c.dmz.tar", report)
     action("C", "import", "yes\n" + "0" * 64 + "\n", stop="SHA-256 не совпадает")
     action("C", "import", f"yes\n{digest}\n")
     action("C", "import", stop="Недопустимая операция")
     fixture("ru-codex-dmz", "change")
-    action("A", "activate", "yes\n")
+    report = action("A", "activate", "yes\n")
+    for i in (1, 2):
+        assert report.count(f"OK: LiteLLM {i}: catalog") == 2
     action("A", "health")
     action("C", "stop", "yes\n")
     action("A", "health", stop="STOP:")
     action("C", "start")
     action("A", "health")
+    quiesce()
     report = action("C", "rollback", "yes\n")
+    assert "OK: no established inbound" in report
     action("C", "start", stop="Недопустимая операция")
     digest = handoff(c_files, a_files, "to-a.dmz.tar", report)
     action("A", "rollback", f"yes\n{digest}\n")
     fixture(PROJECT, "verify")
-    assert "phase: local" in action("A", "status")
+    assert "phase: local" in action("A", "status") and len(replicas()) == 2
     assert "phase: returned" in action("C", "status")
     run("make", "health", env=primary)
     for folder in (a_files, c_files):

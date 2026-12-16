@@ -375,8 +375,11 @@ class Context:
         if operation not in {"preflight", "mutation", "switch"}:
             raise DeploymentError("Неизвестная операция проверки состава")
         state = ROOT / "deploy/generated/dmz/state.json"
-        if self.extended and self.node_role != "compute" and not self.remote and state.exists():
-            if json.loads(state.read_text())["phase"] not in {"new", "local"}:
+        if self.node_role != "compute" and state.exists():
+            phase = json.loads(state.read_text())["phase"]
+            if phase in {"pausing", "quiescing", "quiesced"}:
+                raise DeploymentError("LiteLLM остановлен для переноса: проверьте make dmz ACTION=status")
+            if self.extended and not self.remote and phase not in {"new", "local"}:
                 raise DeploymentError("Запуск местного пула заблокирован: проверьте make dmz ACTION=status")
         if operation == "preflight":
             if self.node_role is not None:
