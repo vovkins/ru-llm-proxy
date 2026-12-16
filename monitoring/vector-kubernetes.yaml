@@ -1,0 +1,18 @@
+sources:
+  app:
+    type: kubernetes_logs
+    extra_label_selector: "app.kubernetes.io/part-of=ru-llm-proxy"
+    auto_partial_merge: true
+    max_line_bytes: 1048576
+    max_merged_line_bytes: 1048576
+    exclude_paths_glob_patterns:
+      - "**/redis/*.log"
+      - "**/db/*.log"
+      - "**/codex-lb-db/*.log"
+sinks:
+  index:
+    type: elasticsearch
+    inputs: [normalized]
+    endpoints: ["${ELASTICSEARCH_URL}"]
+    bulk:
+      index: ru-llm-v1-%Y.%m.%d
