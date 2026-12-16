@@ -22,7 +22,8 @@ MOCK = "http://mock-upstream:8080"
 
 
 def request(url, payload=None, *, authenticated=False):
-    headers = {"content-type": "application/json"}
+    headers = {"content-type": "application/json", "User-Agent": "LOG_AGENT_SENTINEL",
+               "Cookie": "example=LOG_COOKIE_SENTINEL"}
     if authenticated:
         headers.update({
             "Authorization": "Bearer sk-test-master",
@@ -134,8 +135,19 @@ def verify_audit(receipt_file, audit_file):
     ids = {receipt["request_id"] for receipt in receipts}
     assert len(ids) == len(receipts) > 0, "duplicate or missing response IDs"
     audit = {}
+    completed = set()
     for line in Path(audit_file).read_text().splitlines():
+        assert len(line.encode()) <= 8192
+        assert not any(value in line for value in (
+            "LOG_AGENT_SENTINEL", "LOG_COOKIE_SENTINEL", "caller-mapping", "caller-call-id",
+            "provider-owned", "sk-test-master", "sk-test-key", "REQUEST_ID_PROVIDER_ERROR_",
+            "RU_PROXY_FINAL_CANARY", PII, "\\u001b", "\x1b",
+        )), "Sensitive or uncontrolled output in service logs"
         event = json.loads(line)
+        assert event["service"]["name"] == "litellm" and event["@timestamp"].endswith("Z")
+        if event["event"]["action"] == "gateway_request_completed":
+            assert event["request_id"] not in completed
+            completed.add(event["request_id"])
         if event["event"]["action"] == "gateway_guardrail_audit":
             if event["guardrail"]["status"] == "blocked":
                 audit.setdefault(event["request_id"], []).append(event)
@@ -145,7 +157,7 @@ def verify_audit(receipt_file, audit_file):
         code = receipt["audit_code"]
         matches = [event for event in audit.get(request_id, []) if event.get("error", {}).get("code") == code
                    and (operation is None or event["guardrail"].get("failure_operation") == operation)]
-        assert matches, (request_id, code, operation, audit.get(request_id))
+        assert len(matches) == 1 and request_id in completed, (request_id, code, operation)
     print(f"Verified {len(receipts)} distinct HTTP request IDs against the guardrail audit")
 
 
