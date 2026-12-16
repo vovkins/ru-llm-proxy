@@ -153,6 +153,24 @@ class Server(Stack):
         self.journal.save("prepared")
         print("OK: ответчик доступен до 30 минут. Далее на A: ACTION=export")
 
+    def initialize(self):
+        """First install only. Keep the authenticated API disconnected until bootstrap is complete."""
+        self.journal.expect("prepared", "initializing")
+        self.validate()
+        if self.journal.phase == "prepared":
+            confirm("Только новая установка: на A пройден admit, старого пула и подписок нет?")
+            require(not self.ids(POOL, True) and not self.ids(DB, True), "Обнаружен существующий пул")
+            self.journal.save("initializing", fresh=True)
+        self.compose("rm", "--stop", "--force", "probe")
+        self.up(DB)
+        self.up(POOL)
+        self.gateway(probe=True)
+        confirm("В закрытой панели настроены администратор, подписки, API key authentication и служебный ключ?")
+        self.inventory()
+        self.gateway()
+        self.journal.save("serving")
+        print("OK: сохраните служебный ключ только в ENV_FILE A, затем ACTION=activate")
+
     def receive(self):
         self.journal.expect("prepared", "restoring", "restored", "starting")
         self.validate()
@@ -170,6 +188,7 @@ class Server(Stack):
         print("OK: проверьте подписки через закрытый вход. Далее на A: ACTION=activate")
 
     def rollback(self):
+        require(not self.journal.info.get("fresh"), "При новой установке используйте stop без переноса в A")
         self.journal.expect("prepared", "preparing", "restoring", "restored", "starting", "serving",
                             "stopped", "returning")
         if self.journal.phase in {"prepared", "preparing", "restoring", "restored"}:

@@ -272,3 +272,39 @@ def test_interrupted_restore_requires_the_same_package(tmp_path):
     with pytest.raises(common.Stop, match="не пуста"):
         transfer.restore_pool(stack, "to-c", digest)
     stack.fresh_destination.assert_called_once()
+
+
+def test_admission_refuses_prior_pool_even_if_stopped(tmp_path, monkeypatch):
+    host = fake_primary(tmp_path, monkeypatch)
+    host.project = "test-a"
+    monkeypatch.setattr(primary, "run", lambda *args: "old-data")
+    with pytest.raises(common.Stop, match="тома"):
+        host.admit()
+    host.test_route.assert_not_called()
+    assert host.journal.phase == "new"
+
+
+def test_fresh_bootstrap_stays_disconnected_without_auth(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "STATE", tmp_path)
+    monkeypatch.setattr("builtins.input", lambda _: "yes")
+    host = server.Server.__new__(server.Server)
+    host.journal = common.Journal("C", "test-c", tmp_path)
+    host.journal.save("prepared")
+    host.validate = host.compose = host.up = Mock()
+    host.ids = Mock(return_value=[])
+    host.gateway = Mock()
+    host.inventory = Mock(side_effect=common.Stop("no key"))
+    with pytest.raises(common.Stop, match="no key"):
+        host.initialize()
+    host.gateway.assert_called_once_with(probe=True)
+    assert host.journal.phase == "initializing"
+    host.inventory = Mock(return_value="2|1|t")
+    host.initialize()
+    assert host.journal.phase == "serving"
+    host.gateway.assert_called_with()
+    with pytest.raises(common.Stop):
+        host.initialize()
+    with pytest.raises(common.Stop):
+        host.receive()
+    with pytest.raises(common.Stop):
+        host.rollback()

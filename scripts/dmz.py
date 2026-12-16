@@ -14,12 +14,13 @@ def main():
             from dmz_server import Server
             require(not (ROOT / ".env.dmz-target").exists(), "Разделите рабочие каталоги A и C")
             host = Server()
-            actions = {"prepare": host.prepare, "import": host.receive, "start": host.start,
+            actions = {"prepare": host.prepare, "import": host.receive, "initialize": host.initialize,
+                       "start": host.start,
                        "stop": host.stop, "metrics": host.metrics}
         else:
             from dmz_primary import Primary
             host = Primary()
-            actions = {"export": host.export, "activate": host.activate,
+            actions = {"export": host.export, "admit": host.admit, "activate": host.activate,
                        "health": host.health, "smoke": host.smoke}
         actions.update(status=host.status, rollback=host.rollback)
         require(action in actions, "Проверьте локальный шаблон и ACTION: " + ", ".join(actions))

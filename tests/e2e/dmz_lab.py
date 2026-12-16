@@ -16,6 +16,24 @@ from dmz_transfer import export_pool, restore_pool
 from dmz_server import IMAGES, check_postgres, check_tls, render
 
 
+SYNTHETIC_POOL = """
+import http.server, signal, sys
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+class Handler(http.server.BaseHTTPRequestHandler):
+    count = 0
+    def do_POST(self):
+        Handler.count += 1
+        status = int(self.rfile.read(int(self.headers['Content-Length'])))
+        self.send_response(status)
+        if status == 307:
+            self.send_header('Location', 'https://invalid.example.org/')
+        self.send_header('Retry-After', '7')
+        self.send_header('X-Lab-Count', str(Handler.count))
+        self.end_headers()
+http.server.HTTPServer(('0.0.0.0',2455), Handler).serve_forever()
+"""
+
+
 class Lab(Stack):
     def __init__(self, folder, role, token, tls):
         self.project = f"dmz-lab-{token[:10]}-{role}"
@@ -42,8 +60,7 @@ class Lab(Stack):
         self.services[DB]["image"] = os.getenv("LAB_DB_IMAGE", "postgres:16-alpine")
         for key in ("probe", POOL):
             self.services[key]["image"] = os.getenv("LAB_POOL_IMAGE", "ru-llm-proxy-codex-lb:latest")
-        self.services[POOL]["entrypoint"] = ["python", "-c",
-            "import time, signal, sys; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); time.sleep(600)"]
+        self.services[POOL]["entrypoint"] = ["python", "-c", SYNTHETIC_POOL]
         self.services[POOL].pop("healthcheck")
         self.services["probe"].pop("profiles", None)
         for mount in self.services["nginx"]["volumes"]:
@@ -141,6 +158,14 @@ with httpx.Client(verify=ssl.create_default_context(cadata=sys.stdin.read()),
     assert client.get('https://nginx:8443/v1/models').status_code == 401
     assert client.get('https://nginx:8443/api/accounts').status_code == 404
     assert client.get('https://nginx:8443/v1/responses').status_code == 405
+    for n, status in enumerate((429,503,500), start=1):
+        result = client.post('https://nginx:8443/v1/responses', content=str(status),
+                             headers={'Authorization':'Bearer synthetic'})
+        assert result.status_code == status and result.headers['retry-after'] == '7'
+        assert result.headers['x-lab-count'] == str(n)
+    result = client.post('https://nginx:8443/v1/chat/completions', content='307',
+                         headers={'Authorization':'Bearer synthetic'})
+    assert result.status_code == 502 and 'location' not in result.headers
 """, data=cert.read_bytes())
         target.stop_pool()
         print("C -> A: transfer changed state, preserving original volumes", flush=True)

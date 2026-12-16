@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 
 from deployment import Context, check_remote_url, setting
-from dmz_common import (DB, POOL, ROOT, Journal, Stack, confirm, parameters,
+from dmz_common import (DB, POOL, ROOT, STATE, Journal, Stack, confirm, parameters,
                         private_dir, require, run)
 from dmz_transfer import export_pool, restore_pool
 from setup_codex_lb import update_env_value
@@ -61,12 +61,19 @@ class Primary(Stack):
         require(os.getenv("NODE_ROLE") in {None, "primary"}, "Запустите на A, не на compute")
         self.path = Path(os.environ.get("ENV_FILE", ".env"))
         require(self.path.is_file() and not self.path.is_symlink(), "Нужен действующий ENV_FILE на A")
+        state = STATE / "state.json"
+        fresh = state.exists() and json.loads(state.read_text()).get("fresh")
+        self.basic = (os.environ.get("ACTION") == "admit" or
+                      (fresh and setting(self.path, "CODEX_LB_MODE") != "remote"))
         self.reload()
         self.journal = Journal("A", self.project, self.path)
         require(self.journal.info.get("url", self.url) == self.url, "Изменился адрес назначения")
+        require(self.journal.info.get("role", self.ctx.node_role) == self.ctx.node_role,
+                "Верните исходные NODE_ROLE и NODE_CONFIG")
 
     def reload(self):
-        ctx = Context(stack="litellm-presidio-codex-lb", env_file=str(self.path))
+        stack = "litellm-presidio" if self.basic else "litellm-presidio-codex-lb"
+        ctx = Context(stack=stack, env_file=str(self.path))
         ctx.load_runtime(validate_current=True)
         self.project = ctx.model["name"]
         self.ctx = ctx
@@ -94,6 +101,24 @@ class Primary(Stack):
             run("docker", "exec", "-i", replica, "python", "-", action, self.url, data=code)
             print(f"OK: LiteLLM {index}: {action}", flush=True)
 
+    def admit(self):
+        """Check the route from a GLM-only A, without touching a previous pool."""
+        self.journal.expect("new")
+        self.ctx.guard("preflight")
+        self.ctx.guard("mutation")
+        self.ctx.health()
+        for service in (POOL, DB):
+            require(not self.ids(service, True), "Обнаружен старый пул, используйте export")
+        for name in ("codex-lb-data", "codex-lb-pgdata"):
+            require(not run("docker", "volume", "ls", "-q", "--filter",
+                            f"label=com.docker.compose.project={self.project}",
+                            "--filter", "label=com.docker.compose.volume=" + name),
+                    "Найдены тома пула, используйте перенос")
+        self.test_route("check")
+        confirm("Это новый стенд без прежних подписок, ИБ подтверждает инспекцию обоих направлений?")
+        self.journal.save("admitted", fresh=True, url=self.url, role=self.ctx.node_role)
+        print("OK: на C выполните ACTION=initialize")
+
     def export(self):
         self.journal.expect("new", "local", "freezing", "dumped")
         require(not self.ctx.remote, "Нужен исходный local")
@@ -112,7 +137,7 @@ class Primary(Stack):
             confirm("ИБ подтверждает инспекцию запроса и ответа, включая поздние события SSE?")
             confirm("Резервная копия готова, вход закрыт, запросы завершены, можно остановить GPT?")
             self.drain()
-            self.journal.save("freezing", transfer=secrets.token_hex(16), url=self.url)
+            self.journal.save("freezing", transfer=secrets.token_hex(16), url=self.url, role=self.ctx.node_role)
         else:
             require(os.environ.get("CHECK_ONLY") != "1", "Выгрузка уже началась")
         if self.journal.phase == "freezing":
@@ -128,6 +153,7 @@ class Primary(Stack):
 
     def switch(self, remote):
         if remote:
+            self.basic = False
             update_env_value(self.path, "CODEX_LB_BASE_URL", self.url)
         update_env_value(self.path, "CODEX_LB_MODE", "remote" if remote else "local")
         self.reload()
@@ -138,9 +164,12 @@ class Primary(Stack):
         self.ctx.health(self.ctx.start_timeout)
 
     def activate(self):
-        self.journal.expect("exported", "activating")
+        self.journal.expect("exported", "activating", "admitted")
         require(not self.ids(POOL, True) and not self.ids(DB, True), "На A найден местный пул")
-        self.test_route("catalog")
+        if self.journal.info.get("fresh"):
+            require(setting(self.path, "CODEX_LB_API_KEY") not in {"", "***"}, "Нужен ключ нового пула C")
+        else:
+            self.test_route("catalog")
         confirm("Проверены подписки C, исходный пул не запускался, вход пока закрыт?")
         self.journal.save("activating")
         self.switch(True)
@@ -169,6 +198,13 @@ class Primary(Stack):
         print("OK: Responses и продолжение SSE. Сверьте Up WS и reuse на C отдельно.")
 
     def rollback(self):
+        if self.journal.info.get("fresh"):
+            self.journal.expect("activating", "remote", "admitted")
+            confirm("Вход закрыт, новый пул C остановлен, вернуть базовый GLM без GPT?")
+            self.basic = True
+            self.switch(False)
+            self.journal.save("admitted")
+            return
         self.journal.expect("freezing", "dumped", "exported", "activating", "remote",
                             "returning", "restoring", "restored", "resuming")
         confirm("Вход закрыт, запросы завершены и пул на C остановлен?")
