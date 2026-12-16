@@ -271,6 +271,15 @@ def test_short_read_timeout_changes_only_the_temporary_central_post(root, monkey
     assert bundle.render(root, "primary", config()) == primary
 
 
+@pytest.mark.parametrize("role", ["primary", "compute"])
+def test_readiness_mount_on_primary_only(tmp_path, monkeypatch, role):
+    calls = []
+    monkeypatch.setattr(bundle.subprocess, "run", lambda command, **kw: calls.append(command))
+    bundle.validate_nginx(tmp_path, tmp_path, "nginx", role)
+    assert any(arg.endswith("dst=/etc/nginx/conf.d/litellm-readiness.conf,readonly")
+               for arg in calls[0]) == (role == "primary")
+
+
 @pytest.mark.parametrize("stderr,code,detail", [
     (b"docker: Error response from daemon: No such image: private-sentinel",
      "NGINX_IMAGE_MISSING", "docker image ls"),

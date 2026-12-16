@@ -236,6 +236,11 @@ def test_effective_profile_keeps_functional_and_explicit_queue_settings(tmp_path
     assert services["litellm"]["environment"]["PII_GUARDRAIL_ANALYZER_MAX_CONNECTIONS"] == "20"
     assert services["litellm"]["environment"]["PII_GUARDRAIL_ANALYZER_MAX_KEEPALIVE_CONNECTIONS"] == "10"
     assert services["litellm"]["environment"]["PII_GUARDRAIL_ANALYZER_TIMEOUT_SECONDS"] == "240.0"
+    readiness = "/etc/nginx/conf.d/litellm-readiness.conf"
+    mounts = [v for v in services["nginx"]["volumes"] if v["target"] == readiness]
+    assert len(mounts) == (1 if topology == "production" else 0)
+    assert all(v["read_only"] for v in mounts)
+    assert all(port["target"] != 4001 for port in services["nginx"]["ports"])
     if topology == "production":
         assert services["litellm"]["scale"] == 2
         assert analyzer["scale"] == 24 and int(analyzer["mem_limit"]) == 2*1024**3
@@ -380,6 +385,138 @@ def test_cold_start_is_incremental_but_up_does_not_shrink_live_pool(monkeypatch)
     assert list(context.start_counts([], "presidio-analyzer")) == list(range(1, 25))
     previous = [container("presidio-analyzer", str(index)) for index in range(24)]
     assert list(context.start_counts(previous, "presidio-analyzer")) == [24]
+
+
+@pytest.fixture
+def scale_pool(monkeypatch):
+    pool = deployment.litellm_pool
+    clock = SimpleNamespace(now=0, requests=[])
+    monkeypatch.setattr(pool, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=lambda delay: setattr(clock, "now", clock.now + delay)))
+    rows = [container("nginx", "gateway"), container("litellm", "one"), container("litellm", "two")]
+    for i, row in enumerate(rows):
+        row["NetworkSettings"] = {"Networks": {name: {"IPAddress": f"10.{net}.0.{i + 1}"}
+                                               for net, name in enumerate(("stack", "extended"))}}
+    rows[1]["NetworkSettings"]["Networks"]["unshared"] = {"IPAddress": "10.2.0.2"}
+    dns = {"10.1.0.2", "10.1.0.3"}
+    monkeypatch.setattr(pool, "_dns", lambda *_: dns)
+
+    def probe(*_):
+        clock.requests.append(clock.now)
+        return sorted(dns)[len(clock.requests) % 2]
+
+    monkeypatch.setattr(pool, "_probe", probe)
+    return pool, rows, dns, clock
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("missing", "replicas"), ("partial", "dns"), ("stale", "dns"), ("mixed", "dns"),
+    ("unshared", "dns"), ("uneven", "coverage"), ("unreachable", "route"), ("removed", "route"),
+])
+def test_scale_down_refuses_incomplete_or_stale_pool(monkeypatch, scale_pool, fault, reason):
+    pool, rows, dns, clock = scale_pool
+    if fault == "missing":
+        rows[1]["State"]["Running"] = False
+    elif fault in ("partial", "stale", "mixed", "unshared"):
+        answers = {"partial": {"10.1.0.2"}, "stale": dns | {"10.1.0.4"},
+                   "mixed": {"10.0.0.2", "10.1.0.3"}, "unshared": {"10.2.0.2", "10.2.0.3"}}
+        monkeypatch.setattr(pool, "_dns", lambda *_: answers[fault])
+    else:
+        # A single successful GET, even if the next attempt fails, used to be enough.
+        second = {"uneven": "10.1.0.2", "unreachable": None, "removed": "10.1.0.4"}[fault]
+        attempts = iter(["10.1.0.2", second] * 40)
+        monkeypatch.setattr(pool, "_probe", lambda *_: next(attempts))
+    with pytest.raises(TimeoutError, match=reason):
+        pool.wait_for_pool(lambda deadline: rows, 3, 2, 15)
+    assert clock.now == 15
+
+
+@pytest.mark.parametrize("fault", ["excluded", "dns-change", "replacement"])
+def test_scale_down_restarts_full_observation_window(monkeypatch, scale_pool, fault):
+    pool, rows, dns, clock = scale_pool
+    original = pool._probe
+
+    def probe(*args):
+        peer = original(*args)
+        if clock.now == 10:
+            if fault == "excluded":
+                return "10.1.0.4"  # an old peer re-enters after passive exclusion
+            if fault == "replacement":
+                rows[1]["Id"] = "new"  # same IP, new instance
+        return peer
+
+    def resolve(*_):
+        if clock.now < 2 or (fault == "dns-change" and clock.now == 10 and 10 in clock.requests):
+            return dns | {"10.1.0.4"}
+        return dns
+
+    monkeypatch.setattr(pool, "_dns", resolve)
+    monkeypatch.setattr(pool, "_probe", probe)
+    remaining = pool.wait_for_pool(lambda deadline: rows, 5, 2, 30)
+    assert clock.now == 22 and remaining == 8
+    assert min(clock.requests) == 2
+    assert clock.requests.count(11) == clock.requests.count(22) == 6
+
+
+@pytest.mark.parametrize("result,expected", [
+    ("HTTP/1.1 200 OK\n  X-LiteLLM-Peer: 10.1.0.2:4000\n", "10.1.0.2"),
+    ("HTTP/1.1 502 Error\n  X-LiteLLM-Peer: 10.1.0.2:4000\n", None),
+    ("HTTP/1.1 200 OK\n  X-LiteLLM-Peer: 10.1.0.4:4000, 10.1.0.2:4000\n", None),
+    ("HTTP/1.1 302 Found\n  HTTP/1.1 200 OK\n  X-LiteLLM-Peer: 10.1.0.2:4000\n", None),
+    ("HTTP/1.1 200 OK\n", None),
+])
+def test_scale_down_requires_one_successful_attempt(monkeypatch, result, expected):
+    pool = deployment.litellm_pool
+    monkeypatch.setattr(pool, "_exec", lambda *_: SimpleNamespace(stderr=result))
+    assert pool._probe("gateway", 60) == expected
+
+
+@pytest.mark.parametrize("topology,role,only,previous,expected", [
+    ("production", None, False, 3, True), ("production", "primary", True, 3, True),
+    ("production", "primary", False, 3, True), ("functional", None, False, 2, False),
+    ("production", None, False, 2, False), ("production", None, True, 1, False),
+    ("production", "compute", False, 0, False), ("production", None, False, 0, False),
+])
+def test_wait_for_actual_production_scale_down(monkeypatch, topology, role, only, previous, expected):
+    monkeypatch.setenv("TOPOLOGY", topology)
+    if role:
+        monkeypatch.setenv("NODE_ROLE", role)
+    ctx = deployment.Context()
+    ctx._model = {"name": "test", "services": {"litellm": {}}}
+    items = [container("litellm", str(i)) for i in range(previous + 1)]
+    items[-1]["State"]["Running"] = False
+    for item in items:
+        item["Config"]["Labels"]["ru-llm-proxy.topology"] = topology
+    calls = []
+    monkeypatch.setattr(ctx, "containers", lambda: items if role != "compute" else [])
+    for method in ("prepare_runtime", "summary", "guard", "persist_mode"):
+        monkeypatch.setattr(ctx, method, lambda *_: None)
+    monkeypatch.setattr(ctx, "compose", lambda *args, **kw: "service changed")
+    monkeypatch.setattr(ctx, "health", lambda wait=0, services=None: calls.append((wait, services)))
+
+    def wait(containers, before, after, timeout):
+        assert (containers, before, after, timeout) == (ctx.containers, 3, 2, ctx.start_timeout)
+        assert calls[-1] == (timeout, {"litellm": 2})
+        calls.append("pool")
+        return 20
+
+    monkeypatch.setattr(deployment.litellm_pool, "wait_for_pool", wait)
+    ctx.start(only_litellm=only)
+    assert ("pool" in calls) == expected
+    assert calls[-1] == (20 if expected else ctx.start_timeout, None)
+
+
+def test_scale_down_inspect_timeout_has_a_bounded_safe_reason(scale_pool):
+    pool, _, _, clock = scale_pool
+
+    def stalled(deadline):
+        assert deadline == 4
+        clock.now = deadline
+        raise subprocess.TimeoutExpired("private-sentinel", 4)
+
+    with pytest.raises(TimeoutError, match="^inspect$"):
+        pool.wait_for_pool(stalled, 3, 2, 4)
+    assert clock.now == 4 and not clock.requests
 
 
 def test_production_proxy_does_not_retry_sent_model_posts():
