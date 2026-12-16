@@ -134,6 +134,8 @@ from probe import probe
 ctx = ssl.create_default_context(cadata=sys.stdin.read())
 with httpx.Client(verify=ctx, headers={'host':'pool.example.org'}, trust_env=False) as client:
     probe(client, 'https://nginx:8443/v1')
+    assert client.post('https://nginx:8443/v1/responses', json={},
+                       headers={'Authorization': 'Bearer synthetic'}).status_code == 403
     assert client.get('https://nginx:8443/metrics').status_code == 404
     assert client.get('https://nginx:8443/').status_code == 404
     assert client.get('https://nginx:9443/', headers={'host':'admin.example.org'}).status_code == 403

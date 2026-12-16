@@ -3,9 +3,11 @@ import hashlib
 import json
 import os
 import secrets
+import select
 import shlex
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from dmz_inspection import HOST, inspector, serving
@@ -19,20 +21,57 @@ IMAGES = {"DMZ_POOL_ID": POOL, "DMZ_NGINX_ID": "nginx:1.27-alpine", "DMZ_POSTGRE
 EXTENDED = "litellm-presidio-codex-lb"
 
 
+def dialogue(cmd, cwd, env, answers):
+    # Compose exec -T can drain a pipe. Like the operator, answer *after*
+    # each prompt, never feed confirmations to a nested Docker process.
+    pending = answers.splitlines()
+    output = bytearray()
+    with subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as process:
+        try:
+            while True:
+                if not select.select([process.stdout], [], [], 360)[0]:
+                    raise TimeoutError("No operator progress")
+                block = os.read(process.stdout.fileno(), 8192)
+                if not block:
+                    break
+                output.extend(block)
+                if output.endswith((b" [yes]: ", "SHA-256 из результата export на A: ".encode(),
+                                     "SHA-256 результата rollback с C: ".encode())):
+                    if not pending:
+                        raise AssertionError("Unexpected prompt")
+                    answer = pending.pop(0)
+                    if output.endswith(b" [yes]: ") != (answer in ("yes", "no")):
+                        raise AssertionError("Unexpected prompt type")
+                    process.stdin.write((answer + "\n").encode())
+                    process.stdin.flush()
+                    output.extend(b"\n")
+            status = process.wait(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+    if not status:
+        assert not pending
+    return status, output.decode()
+
+
 def run(*cmd, cwd=ROOT, env=None, stdin="", stop=None):
-    result = subprocess.run(cmd, cwd=cwd, env=env, input=stdin, text=True, capture_output=True, timeout=720)
-    output = result.stdout + result.stderr
+    if cmd[:2] == ("make", "dmz") and stdin:
+        status, output = dialogue(cmd, cwd, env, stdin)
+    else:
+        result = subprocess.run(cmd, cwd=cwd, env=env, input=stdin, text=True, capture_output=True, timeout=720)
+        status, output = result.returncode, result.stdout + "\n" + result.stderr
     if stop:
-        if result.returncode and stop in output:
+        if status and stop in output:
             print("OK: expected refusal:", stop)
             return output
         raise AssertionError("Expected refusal: " + stop)
-    if result.returncode:
+    if status:
         # Never publish stderr from services, Docker configuration or operator inputs.
         for line in output.splitlines():
             if line.startswith(("STOP:", "OK: LiteLLM", "DMZ:", "route/", "# readiness")):
                 print(line)
-        raise RuntimeError(f"{cmd[0]} {cmd[1]}: exit {result.returncode}")
+        raise RuntimeError(f"{cmd[0]} {cmd[1]}: exit {status}")
     return output.strip()
 
 
@@ -69,7 +108,14 @@ def deliver(folder):
     for images in (list(IMAGES.values()), [POOL]):
         docker("image", "save", "-o", str(archive), *images)
         digest = sha(archive)
-        docker("image", "rm", *images)
+        if len(images) == 3:
+            docker("image", "rm", *images)
+        else:
+            # A previously installed pool image differs, but its dependencies stay put.
+            docker("build", "--network", "none", "-t", POOL, "-",
+                   stdin=f"FROM {PROJECT}-codex-lb:latest\nLABEL fixture=previous\n")
+            previous = identities()
+            assert {name for name in ids if ids[name] != previous[name]} == {"DMZ_POOL_ID"}
         assert digest == sha(archive)
         docker("image", "load", "-i", str(archive))
         assert ids == identities()
@@ -137,28 +183,33 @@ def handoff(source, target, name, report):
     return digest
 
 
-def rehearse(tmp, bridge, gate):
+def rehearse(tmp, bridge, gate, *, fresh):
     c = tmp / "server-c"
     c.mkdir()
     images = deliver(c)
     a_files, c_files = tmp / "transfer-a", tmp / "transfer-c"
     api_key = "sk-" + secrets.token_hex(24)
     password = secrets.token_hex(18)
-    private(ROOT / ".env", dict(
+    settings = dict(
         LITELLM_MASTER_KEY="sk-" + secrets.token_hex(24), LITELLM_SALT_KEY=secrets.token_hex(24),
         UI_USERNAME="operator", UI_PASSWORD=secrets.token_hex(24), POSTGRES_PASSWORD=password,
         LITELLM_DB_URL=f"postgresql://litellm:{password}@db:5432/litellm", ZAI_API_KEY="not-a-key",
-        CODEX_LB_API_KEY=api_key, CODEX_LB_POSTGRES_PASSWORD=secrets.token_hex(24),
-        HTTPS_PROXY=f"http://{bridge}:3128", NO_PROXY="localhost,127.0.0.1,db,redis,presidio-analyzer,litellm,nginx,codex-lb,codex-lb-db"))
+        HTTPS_PROXY=f"http://{bridge}:3128",
+        NO_PROXY="localhost,127.0.0.1,db,redis,presidio-analyzer,litellm,nginx,codex-lb,codex-lb-db")
+    if not fresh:
+        settings.update(CODEX_LB_API_KEY=api_key, CODEX_LB_POSTGRES_PASSWORD=secrets.token_hex(24))
+    private(ROOT / ".env", settings)
     private(tmp / "small.env", dict(ANALYZER_REPLICAS=1, TRITON_REPLICAS=1, LITELLM_REPLICAS=2))
     (tmp / "nodes.json").write_text(json.dumps({"primary": {"source_cidrs": [bridge + "/32"]},
                                                 "compute": {"analyzer_url": f"http://{bridge}:15001"}}))
     primary = dict(os.environ, NODE_ROLE="primary", NODE_CONFIG=str(tmp / "nodes.json"),
-                   TOPOLOGY="production", TOPOLOGY_ENV=str(tmp / "small.env"), STACK=EXTENDED)
+                   TOPOLOGY="production", TOPOLOGY_ENV=str(tmp / "small.env"),
+                   STACK="litellm-presidio" if fresh else EXTENDED)
     server = {k: os.environ[k] for k in ("HOME", "PATH")}
-    print("A: production, local, two LiteLLM replicas")
+    print("A: production, two LiteLLM replicas", primary["STACK"])
     run("make", "up", env=primary)
-    fixture(PROJECT, "seed", api_key)
+    if not fresh:
+        fixture(PROJECT, "seed", api_key)
     cfg = dict(images, DMZ_API_HOST=HOST, DMZ_ADMIN_HOST="admin.example.test",
                DMZ_API_BIND_IP="127.0.0.1", DMZ_ADMIN_BIND_IP="127.0.0.2",
                DMZ_ALLOWED_PROXY_IPS="172.16.0.0/12,127.0.0.1/32", DMZ_ALLOWED_ADMIN_IPS="192.0.2.1/32",
@@ -178,8 +229,39 @@ def rehearse(tmp, bridge, gate):
     action("C", "prepare", stop="SSLCertVerificationError")
     private(c / ".env.dmz", cfg)
     action("C", "prepare")
+    if fresh:
+        action("A", "admit", "yes\n")
+        action("C", "initialize", "yes\nno\n", stop="Нет подтверждения администратора")
+        assert "phase: initializing" in action("C", "status")
+        fixture("ru-codex-dmz", "seed", api_key)
+        action("C", "initialize", "yes\n")
+        action("A", "activate", stop="Нужен ключ нового пула")
+        private(ROOT / ".env", dict(settings, CODEX_LB_API_KEY=api_key))
+        action("A", "activate", "yes\n")
+        action("A", "health")
+        action("C", "stop", "yes\n")
+        action("A", "rollback", "yes\n")
+        run("make", "health", env=primary)
+        assert "phase: stopped" in action("C", "status")
+        assert not list(a_files.iterdir()) and not list(c_files.iterdir())
+        print("OK: base -> remote -> base; no imported or exported data")
+        return
+    # Only this disposable GitHub VM: verify the actual restart policy before export.
+    assert os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
+    assert "probe running: 1" in action("C", "status")
+    run("sudo", "systemctl", "restart", "docker")
+    for _ in range(60):
+        if subprocess.run(["make", "health"], env=primary, capture_output=True).returncode == 0:
+            break
+        time.sleep(3)
+    else:
+        raise AssertionError("A did not recover after restarting the runner's Docker engine")
+    assert "probe running: 0" in action("C", "status")
+    action("C", "prepare")
     gate.deny = True
+    denied = gate.seen["admission"]
     action("A", "export", stop="STOP:", check=True)
+    assert gate.seen["admission"] > denied
     gate.deny = False
     fixture(PROJECT, "initial")
     before = gate.seen.copy()
@@ -224,4 +306,4 @@ if __name__ == "__main__":
     tmp = Path(os.environ["RUNNER_TEMP"])
     bridge = docker("network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}")
     with serving((bridge, 15001), Handler), inspector(bridge, ROOT / "certs/lab.crt", tmp / "lab.key") as gate:
-        rehearse(tmp, bridge, gate)
+        rehearse(tmp, bridge, gate, fresh=os.environ["LAB_INSTALL"] == "fresh")

@@ -2,6 +2,7 @@
 import collections
 import http.client
 import http.server
+import json
 import ssl
 import threading
 from contextlib import contextmanager
@@ -13,6 +14,14 @@ HOST = "pool.example.test"
 class Inspection(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
+
+    def do_GET(self):
+        if self.path != "/counts" or self.client_address[0] != "127.0.0.1":
+            self.send_error(403)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(self.server.seen).encode())
 
     def do_CONNECT(self):
         if self.path != HOST + ":443":
@@ -46,16 +55,18 @@ class Inspected(Inspection):
             seen["raw"] += 1
         if b"<EMAIL_ADDRESS_" in body:
             seen["masked"] += 1
-        if self.server.deny:
+        if self.server.deny or b"INSPECT_DENY" in body:
             self.send_error(403)
             return
         headers = {k: self.headers[k] for k in ("Content-Type", "Authorization") if k in self.headers}
         headers["Host"] = HOST
-        upstream = http.client.HTTPSConnection("127.0.0.1", context=self.server.trust, timeout=30)
+        upstream = http.client.HTTPSConnection(*self.server.destination, context=self.server.trust, timeout=30)
         try:
             upstream.request(self.command, self.path, body, headers)
             reply = upstream.getresponse()
             seen[reply.status] += 1
+            if reply.status == 429 and reply.getheader("Retry-After") == "2":
+                seen["retry_after"] += 1
             self.send_response(reply.status)
             for key in ("Content-Type", "Content-Encoding", "Retry-After"):
                 if reply.getheader(key):
@@ -66,6 +77,11 @@ class Inspected(Inspection):
                     seen["late"] += 1
                 if b"@example.test" in line:
                     seen["raw"] += 1
+                if b"<EMAIL_ADDRESS_" in line:
+                    seen["masked_reply"] += 1
+                if b"INSPECT_CUT" in line or (b"INSPECT_LATE" in body and b"response.completed" in line):
+                    seen["cut"] += 1
+                    return
                 self.wfile.write(line)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
@@ -87,8 +103,13 @@ def serving(address, handler, **attrs):
             server.shutdown()
 
 
-def inspector(bridge, cert, key):
+def inspector(bridge, cert, key, destination=("127.0.0.1", 443)):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
     return serving((bridge, 3128), Inspection, tls=tls, trust=ssl.create_default_context(cafile=cert),
-                   seen=collections.Counter(), deny=False)
+                   destination=destination, seen=collections.Counter(), deny=False)
+
+
+if __name__ == "__main__":
+    with inspector("0.0.0.0", "/tls/lab.crt", "/tls/lab.key", ("gateway", 8443)):
+        threading.Event().wait()

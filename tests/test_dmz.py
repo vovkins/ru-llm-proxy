@@ -9,7 +9,7 @@ import sys
 import tarfile
 import time
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -53,6 +53,7 @@ def test_dmz_model_has_no_public_db_pool_or_credentials():
     assert {n for n, s in services.items() if s.get("ports")} == {"nginx"}
     assert {p["host_ip"] for p in services["nginx"]["ports"]} == {"192.0.2.40", "192.0.2.41"}
     assert not services["probe"].get("environment")
+    assert services["probe"]["restart"] == "no"
     assert set(services["probe"]["networks"]) == {"api"}
     assert set(services[common.DB]["networks"]) == {"database"}
     pool = services[common.POOL]["environment"]
@@ -135,6 +136,54 @@ def test_invalid_volume_never_published(tmp_path, member):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("direction", ["to-c", "to-a"])
+def test_interruption_after_archive_link_requires_operator_reconciliation(tmp_path, direction):
+    stack = fake_pool(tmp_path)
+    original = transfer.export_pool(stack, direction)
+    # The process died between publishing the file and committing the phase.
+    with pytest.raises(common.Stop, match="предыдущий файл"):
+        transfer.export_pool(stack, direction)
+    archive = tmp_path / (direction + ".dmz.tar")
+    unconfirmed = tmp_path / "unconfirmed"
+    unconfirmed.mkdir(mode=0o700)
+    previous = archive.rename(unconfirmed / archive.name)
+    assert transfer.export_pool(stack, direction) == common.checksum(archive)
+    assert previous.stat().st_ino != archive.stat().st_ino and common.checksum(previous) == original
+
+
+def test_low_space_stops_before_freezing_or_writing_to_destination(tmp_path, monkeypatch):
+    host = fake_primary(tmp_path, monkeypatch)
+    stack = fake_pool(tmp_path)
+    digest = transfer.export_pool(stack, "to-c")
+    stack.journal.phase = "prepared"
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: Mock(free=1))
+    with pytest.raises(common.Stop, match="Недостаточно места"):
+        host.export()
+    host.stop_pool.assert_not_called()
+    with pytest.raises(common.Stop, match="Недостаточно места"):
+        transfer.restore_pool(stack, "to-c", digest)
+    stack.up.assert_not_called()
+
+
+def test_probe_has_a_deadline_even_while_busy(monkeypatch):
+    connection = Mock()
+
+    class Listener:
+        def __init__(self, *_):
+            pass
+
+        def __enter__(self):
+            return connection
+
+        def __exit__(self, *_):
+            pass
+
+    monkeypatch.setattr(dmz_probe.http.server, "ThreadingHTTPServer", Listener)
+    monkeypatch.setattr(dmz_probe.time, "monotonic", Mock(side_effect=[0, 1, 1799, 1800]))
+    dmz_probe.serve()
+    assert connection.handle_request.call_count == 2
+
+
 def test_package_requires_matching_direction_age_and_content(tmp_path, monkeypatch):
     stack = fake_pool(tmp_path)
     digest = transfer.export_pool(stack, "to-c")
@@ -170,7 +219,7 @@ def fake_primary(tmp_path, monkeypatch):
     host = primary.Primary.__new__(primary.Primary)
     host.journal = common.Journal("A", "test-a", tmp_path)
     host.folder = tmp_path
-    host.ctx = Mock(remote=False)
+    host.ctx = Mock(remote=False, node_role="primary")
     host.sql = Mock(return_value="4096")
     host.inventory = Mock(return_value="2|1|t")
     host.url = "https://pool.example.org/v1"
@@ -308,3 +357,97 @@ def test_fresh_bootstrap_stays_disconnected_without_auth(tmp_path, monkeypatch):
         host.receive()
     with pytest.raises(common.Stop):
         host.rollback()
+
+
+def interrupt_after_save(host, operation, phase, directory):
+    """Leave the real journal on disk, then reconstruct the local operator state."""
+    save = host.journal.save
+
+    def interrupted(name, **fields):
+        save(name, **fields)
+        if name == phase:
+            raise KeyboardInterrupt
+
+    host.journal.save = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        operation()
+    info = host.journal.info
+    host.journal = common.Journal(info["host"], info["project"], directory)
+    assert host.journal.phase == phase and host.journal.info == info
+    operation()
+
+
+@pytest.mark.parametrize("phase", ["freezing", "dumped", "activating", "returning",
+                                   "restoring", "restored", "resuming"])
+def test_primary_resumes_after_journal_checkpoint(tmp_path, monkeypatch, phase):
+    host = fake_primary(tmp_path, monkeypatch)
+    host.path = tmp_path / "env"
+    host.path.write_text("CODEX_LB_MODE=local\n")
+    host.up, host.reload, host.compose = Mock(), Mock(), Mock()
+    host.switch, host.fresh_destination = Mock(), Mock()
+    host.sql.return_value = "0"
+    transfer_id = "e" * 32
+    digest = transfer.export_pool(fake_pool(tmp_path), "to-a")
+    monkeypatch.setattr("builtins.input", lambda msg: digest if "SHA-256" in msg else "yes")
+    dump = Mock(return_value=digest)
+    monkeypatch.setattr(primary, "export_pool", dump)
+    if phase in ("freezing", "dumped"):
+        interrupt_after_save(host, host.export, phase, tmp_path)
+        assert host.journal.phase == "exported"
+        host.stop_pool.assert_called_once()
+        dump.assert_called_once()
+        host.up.assert_not_called()
+    elif phase == "activating":
+        host.journal.save("exported", transfer=transfer_id)
+        interrupt_after_save(host, host.activate, phase, tmp_path)
+        assert host.journal.phase == "remote"
+        host.switch.assert_called_once_with(True)
+    else:
+        host.journal.save("remote", transfer=transfer_id)
+        interrupt_after_save(host, host.rollback, phase, tmp_path)
+        assert host.journal.phase == "local"
+        host.switch.assert_called_once_with(False)
+        assert host.fresh_destination.call_count == int(phase == "restoring")
+        host.up.assert_any_call(common.POOL, recreate=True)
+
+
+@pytest.mark.parametrize("phase", ["preparing", "restoring", "restored", "starting", "returning", "initializing"])
+def test_c_resumes_after_journal_checkpoint(tmp_path, monkeypatch, phase):
+    monkeypatch.setattr(common, "STATE", tmp_path)
+    monkeypatch.setattr(server, "STATE", tmp_path)
+    host = server.Server.__new__(server.Server)
+    host.journal = common.Journal("C", "test-c", tmp_path)
+    host.folder = tmp_path
+    host.validate, host.compose, host.gateway, host.up = Mock(), Mock(), Mock(), Mock()
+    host.ids = Mock(return_value=[])
+    host.sql = Mock(return_value="0")
+    host.verify_inventory, host.inventory = Mock(), Mock()
+    host.fresh_destination = Mock()
+    digest = transfer.export_pool(fake_pool(tmp_path), "to-c")
+    monkeypatch.setattr("builtins.input", lambda msg: digest if "SHA-256" in msg else "yes")
+    if phase == "preparing":
+        host.env = {"DMZ_DB_PASSWORD": "lab"}
+        host.config = {"DMZ_API_BIND_IP": "127.0.0.1", "DMZ_ADMIN_BIND_IP": "127.0.0.1"}
+        monkeypatch.setattr(server.socket, "socket", MagicMock())
+        monkeypatch.setattr(server, "run", lambda _, cmd, *args: '{"cpus":1,"memory":1}' if cmd == "info" else "")
+        monkeypatch.setattr(server, "check_postgres", Mock())
+        interrupt_after_save(host, host.prepare, phase, tmp_path)
+        assert host.journal.phase == "prepared"
+        host.up.assert_called_once_with("probe", recreate=True)
+    elif phase == "returning":
+        host.journal.save("serving")
+        dump = Mock(return_value=digest)
+        monkeypatch.setattr(server, "export_pool", dump)
+        interrupt_after_save(host, host.rollback, phase, tmp_path)
+        assert host.journal.phase == "returned"
+        dump.assert_called_once_with(host, "to-a")
+        host.up.assert_called_once_with(common.DB)
+    else:
+        host.journal.save("prepared")
+        operation = host.initialize if phase == "initializing" else host.receive
+        interrupt_after_save(host, operation, phase, tmp_path)
+        assert host.journal.phase == "serving"
+        assert host.fresh_destination.call_count == int(phase == "restoring")
+        host.up.assert_any_call(common.POOL)
+        with pytest.raises(common.Stop):
+            operation()

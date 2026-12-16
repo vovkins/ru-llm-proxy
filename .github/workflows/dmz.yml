@@ -12,8 +12,12 @@ on:
       - 'docker-compose.returned.yml'
       - 'docker-compose.codex-lb.yml'
       - 'codex-lb/Dockerfile'
+      - 'litellm/Dockerfile'
+      - 'litellm-config.codex-lb.yaml'
       - 'nginx/templates/dmz.conf.template'
       - 'tests/e2e/dmz_*.py'
+      - 'tests/e2e/mock_openai_upstream.py'
+      - 'tests/test_dmz.py'
       - 'docs/dmz.md'
   workflow_dispatch:
 
@@ -48,12 +52,36 @@ jobs:
           LAB_CHECK_BUNDLE: '1'
         run: python3 tests/e2e/dmz_lab.py
 
+  dmz-route:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned runtime and test backends
+        run: |
+          docker pull "$(awk '/^FROM / { print $2; exit }' litellm/Dockerfile)"
+          docker build -f codex-lb/Dockerfile -t dmz-route-pool .
+          docker pull nginx:1.27-alpine
+          docker pull redis:7-alpine
+          docker pull postgres:16-alpine
+      - name: Compare direct and inspected synthetic responses on isolated networks
+        env:
+          LAB_POOL_IMAGE: dmz-route-pool
+        run: python3 -u tests/e2e/dmz_route.py
+
   dmz-operator:
     # This job needs its own clean Docker engine, fixed ports and disposable state.
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        install: [transfer, fresh]
     env:
       COMPOSE_PROJECT_NAME: operator-lab
+      LAB_INSTALL: ${{ matrix.install }}
     steps:
       - uses: actions/checkout@v5
         with:
