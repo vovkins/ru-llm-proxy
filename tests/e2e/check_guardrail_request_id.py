@@ -135,19 +135,16 @@ def verify_audit(receipt_file, audit_file):
     assert len(ids) == len(receipts) > 0, "duplicate or missing response IDs"
     audit = {}
     for line in Path(audit_file).read_text().splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get("event") == "gateway_guardrail_audit":
-            if event.get("status") == "blocked":
+        event = json.loads(line)
+        if event["event"]["action"] == "gateway_guardrail_audit":
+            if event["guardrail"]["status"] == "blocked":
                 audit.setdefault(event["request_id"], []).append(event)
     for receipt in receipts:
         request_id = receipt["request_id"]
         operation = receipt.get("operation")
         code = receipt["audit_code"]
-        matches = [event for event in audit.get(request_id, []) if event.get("error_code") == code
-                   and (operation is None or event.get("failure_operation") == operation)]
+        matches = [event for event in audit.get(request_id, []) if event.get("error", {}).get("code") == code
+                   and (operation is None or event["guardrail"].get("failure_operation") == operation)]
         assert matches, (request_id, code, operation, audit.get(request_id))
     print(f"Verified {len(receipts)} distinct HTTP request IDs against the guardrail audit")
 

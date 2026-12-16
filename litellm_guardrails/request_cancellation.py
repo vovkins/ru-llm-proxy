@@ -1,7 +1,7 @@
 """Cancel pre-provider work and preserve headers on our HTTP refusals."""
 
 import asyncio
-import json
+from ru_llm_logging import emit
 import logging
 
 import anyio
@@ -71,11 +71,9 @@ async def _finish_mapping_cleanups(cleanups: dict) -> None:
             with anyio.fail_after(2, shield=True):
                 await callback()
         except Exception as error:
-            logging.getLogger(__name__).warning(json.dumps({
-                "event": "pii_request_cleanup_failed", "request_id": request_id.rsplit(":", 1)[-1],
-                "operation": request_id.split(":", 1)[0],
-                "error_type": type(error).__name__,
-            }))
+            emit(logging.getLogger(__name__), logging.WARNING, "pii_request_cleanup_failed",
+                 request_id=request_id.rsplit(":", 1)[-1], operation=request_id.split(":", 1)[0],
+                 error_type=type(error).__name__)
 
 
 

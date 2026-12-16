@@ -17,6 +17,7 @@ import litellm
 
 from litellm_guardrails.attachment_policy import RejectFileUploadsMiddleware
 from litellm_guardrails.request_cancellation import RequestCancellationMiddleware
+from litellm_guardrails.request_id import RequestIdMiddleware
 
 
 @pytest.mark.parametrize("run_name,invoked", [("__main__", True), ("__mp_main__", False)])
@@ -25,6 +26,7 @@ def test_native_cli_and_spawned_workers(monkeypatch, run_name, invoked):
     server.app = Mock()
     cli.run_server = Mock()
     monkeypatch.setattr(litellm, "run_server", cli.run_server)
+    monkeypatch.setattr("ru_llm_logging.runtime.install", Mock())
     monkeypatch.setitem(sys.modules, server.__name__, server)
     monkeypatch.setitem(sys.modules, cli.__name__, cli)
     argv = ["litellm", "--config", "/app/config.yaml", "--num_workers", "2"]
@@ -33,6 +35,7 @@ def test_native_cli_and_spawned_workers(monkeypatch, run_name, invoked):
     assert server.app.add_middleware.call_args_list == [
         call(RequestCancellationMiddleware),
         call(RejectFileUploadsMiddleware),
+        call(RequestIdMiddleware),
     ]
     assert cli.run_server.call_count == int(invoked)
     assert sys.argv == argv
