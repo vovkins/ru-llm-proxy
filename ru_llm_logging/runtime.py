@@ -1,14 +1,16 @@
 """Install a single output path for controlled Python service processes."""
 
 import atexit
+import fcntl
 import logging
-import multiprocessing
 import os
-from queue import Full, Queue
-import threading
+import stat
 import sys
+import threading
+from queue import Full, Queue
 
 from .events import Event, StructuredFormatter
+from .metrics import register_metrics
 
 
 class Output(logging.Handler):
@@ -18,12 +20,17 @@ class Output(logging.Handler):
         super().__init__()
         self.encoder = StructuredFormatter(service)
         self.fd = fd
+        self.shared = False
         self.pending: Queue[bytes | None] = Queue(maxsize=512)
-        self.dropped = 0
+        self.losses = {"queue_full": 0, "serialization": 0, "write": 0}
         self.start_failed = False
         self.worker = threading.Thread(target=self._write, daemon=True)
         self.worker.start()
         atexit.register(self.stop)
+
+    @property
+    def dropped(self) -> int:
+        return sum(self.losses.values())
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -55,19 +62,34 @@ class Output(logging.Handler):
                     self.start_failed = True
                 line = self.encoder.format(record)
                 self.pending.put_nowait((line + "\n").encode())
+        except Full:
+            self.losses["queue_full"] += 1
         except Exception:  # noqa: BLE001 - never emit logging diagnostics recursively
-            self.dropped += 1
+            self.losses["serialization"] += 1
 
     def _write(self) -> None:
         while (line := self.pending.get()) is not None:
             try:
-                rest = memoryview(line)
-                while rest:
-                    rest = rest[os.write(self.fd, rest):]
+                # Each worker reopens the same Linux inode independently. Lock
+                # the whole line, including short writes and records > PIPE_BUF.
+                if self.shared:
+                    fcntl.flock(self.fd, fcntl.LOCK_EX)
+                try:
+                    rest = memoryview(line)
+                    while rest:
+                        written = os.write(self.fd, rest)
+                        if not written:
+                            raise OSError("No write progress")
+                        rest = rest[written:]
+                finally:
+                    if self.shared:
+                        fcntl.flock(self.fd, fcntl.LOCK_UN)
             except OSError:
-                self.dropped += 1
+                self.losses["write"] += 1
 
     def stop(self) -> None:
+        if not self.worker.is_alive():
+            return
         try:
             self.pending.put(None, timeout=0.25)
         except Full:
@@ -83,6 +105,9 @@ def install(service: str) -> Output:
     global _output
     if _output is None:
         _output = Output(service)
+        if service in ("litellm", "presidio-analyzer"):
+            isolate_output(_output)
+            register_metrics(_output)
     root = logging.getLogger()
     root.handlers[:] = [_output]
     root.setLevel(_output.encoder.settings.level)
@@ -103,11 +128,27 @@ def proxy_output() -> Output:
 
 def isolate_output(handler: Output) -> None:
     """Keep only the structured writer connected to the container's log pipe."""
-    if handler.fd == 1:
-        handler.fd = os.dup(1)
-        with open(os.devnull, "wb") as sink:
-            os.dup2(sink.fileno(), 1)
-            os.dup2(sink.fileno(), 2)
+    if handler.fd != 1:
+        return
+    # Uvicorn spawn closes non-stdio descriptors. Reopen the supervisor's
+    # private writer in the Linux container, never stdout/stderr themselves.
+    key = "_RU_LLM_SUPERVISOR_LOG_FD"
+    parent, _, descriptor = os.environ.pop(key, "").partition(":")
+    with open(os.devnull, "wb") as sink:
+        original = os.dup(1)
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
+    if parent == str(os.getppid()) and descriptor.isdecimal():
+        os.close(original)
+        handler.fd = os.open(f"/proc/{parent}/fd/{descriptor}", os.O_WRONLY | os.O_APPEND)
+    else:
+        handler.fd = original
+    mode = os.fstat(handler.fd).st_mode
+    if stat.S_ISREG(mode):
+        flags = fcntl.fcntl(handler.fd, fcntl.F_GETFL)
+        fcntl.fcntl(handler.fd, fcntl.F_SETFL, flags | os.O_APPEND)
+    handler.shared = stat.S_ISREG(mode) or stat.S_ISFIFO(mode)
+    os.environ[key] = f"{os.getpid()}:{handler.fd}"
 
 
 def prepare_proxy() -> None:
@@ -120,12 +161,6 @@ def prepare_proxy() -> None:
         LITELLM_SUPPRESS_STARTUP_OUTPUT="true",
         LITELLM_DISABLE_REDACT_SECRETS="false",
     )
-    # Spawned workers inherit only stdio. Keep the supervisor's fd until
-    # spawn, then isolate Prisma and other subprocesses in each worker.
-    if multiprocessing.parent_process() is not None or not any(
-        arg.startswith("--num_workers") for arg in sys.argv
-    ):
-        isolate_output(handler)
     sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
     handler.handle(logging.LogRecord("proxy", logging.INFO, "", 0, Event("application_starting", {}), (), None))
 
@@ -133,9 +168,7 @@ def prepare_proxy() -> None:
 def analyzer_output() -> Output:
     """Uvicorn configures the parent and each spawned worker separately."""
     handler = install("presidio-analyzer")
-    if multiprocessing.parent_process() is not None or os.getenv("PRESIDIO_ANALYZER_WORKERS", "1") == "1":
-        isolate_output(handler)
-        sys.excepthook = lambda *_: handler.handle(logging.LogRecord(
-            "analyzer", logging.CRITICAL, "", 0, Event("application_start_failed", {}), (), None,
-        ))
+    sys.excepthook = lambda *_: handler.handle(logging.LogRecord(
+        "analyzer", logging.CRITICAL, "", 0, Event("application_start_failed", {}), (), None,
+    ))
     return handler

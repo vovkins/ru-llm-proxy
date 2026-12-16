@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -17,6 +18,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal
 from ru_llm_logging import emit, request_id as current_request_id
+from ru_llm_logging.events import valid_request_id
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -538,22 +540,13 @@ def _validate_analyzer_correlation(
     text_field_index: object,
 ) -> dict[str, str | int]:
     """Return only canonical bounded internal correlation values."""
-    if not isinstance(request_id, str) or not isinstance(text_field_index, str):
+    if not valid_request_id(request_id) or not isinstance(text_field_index, str):
         return {}
-    try:
-        canonical_request_id = str(uuid.UUID(request_id))
-    except (ValueError, AttributeError, TypeError):
-        return {}
-    if request_id.lower() != canonical_request_id:
-        return {}
-    if len(text_field_index) > 7 or not text_field_index.isascii() or not text_field_index.isdecimal():
-        return {}
-    field_index = int(text_field_index)
-    if not 1 <= field_index <= 1_000_000:
+    if not re.fullmatch(r"[1-9][0-9]{0,5}|1000000", text_field_index):
         return {}
     return {
-        "request_id": canonical_request_id,
-        "text_field_index": field_index,
+        "request_id": request_id,
+        "text_field_index": int(text_field_index),
     }
 
 
@@ -568,10 +561,9 @@ class AnalyzerAccess:
             return await self.app(scope, receive, send)
         started = time.monotonic_ns()
         headers = Request(scope).headers
-        fields = _validate_analyzer_correlation(
-            headers.get(ANALYZER_REQUEST_ID_HEADER), headers.get(ANALYZER_TEXT_FIELD_INDEX_HEADER)
-        )
-        token = current_request_id.set(str(fields.get("request_id") or uuid.uuid4()))
+        uid = headers.get(ANALYZER_REQUEST_ID_HEADER)
+        fields = _validate_analyzer_correlation(uid, headers.get(ANALYZER_TEXT_FIELD_INDEX_HEADER))
+        token = current_request_id.set(uid if valid_request_id(uid) else str(uuid.uuid4()))
         status = None
 
         async def respond(message):

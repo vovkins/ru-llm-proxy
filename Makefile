@@ -248,10 +248,10 @@ test-logging:
 	PYTHONPATH=. $(PYTHON_LOCAL) tests/logging/benchmark.py
 
 test-logging-vector:
-	$(PYTHON_LOCAL) tests/logging/vector.py
+	PYTHONPATH=. $(PYTHON_LOCAL) tests/logging/vector.py
 
 test-logging-elk:
-	$(PYTHON_LOCAL) tests/logging/vector.py --elk
+	PYTHONPATH=. $(PYTHON_LOCAL) tests/logging/vector.py --elk
 
 test-logging-e2e:
 	bash tests/e2e/test_guardrail_request_id.sh

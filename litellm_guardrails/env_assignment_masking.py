@@ -13,6 +13,7 @@ from litellm_guardrails import pii_guardrail as base
 from litellm_guardrails import guardrail_reporting as reporting
 from litellm_guardrails.dictionary_policy import DictionarySubstitutionResult
 from litellm_guardrails.restoration_mapping import RestorationMapping, json_atom_spans
+from ru_llm_logging.contract import ENV_POLICY_VERSION
 
 
 MASKED_ENV_NAMES = frozenset({
@@ -442,7 +443,7 @@ class RuEnvAssignmentGuardrail(base.RuPIIGuardrail):
                     )
                 base._safe_log(logging.INFO, "env_assignment_masked", request_id=request_id,
                                name_count=len({name for aliases in state.fields.values() for name in aliases.values()}),
-                               value_count=len(state.mapping), policy_version="env54-v1")
+                               value_count=len(state.mapping), policy_version=ENV_POLICY_VERSION)
             return result
         finally:
             _STATE.reset(token)

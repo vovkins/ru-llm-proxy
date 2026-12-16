@@ -8,11 +8,20 @@ import re
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
-from uuid import UUID
+from typing import Any, TypeGuard
+
+from .contract import ACTIONS, ENV_COUNTS, ENV_POLICY_VERSION
 
 request_id: ContextVar[str | None] = ContextVar("ru_llm_request_id", default=None)
 AUDIT = "gateway_guardrail_audit"
+_REQUEST_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def valid_request_id(value: object) -> TypeGuard[str]:
+    """Accept only the canonical UUIDv4 representation used by the gateway."""
+    return isinstance(value, str) and _REQUEST_ID.fullmatch(value) is not None
+
+
 LEVELS = {
     name: getattr(logging, name)
     for name in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
@@ -48,7 +57,7 @@ class Event:
     fields: dict[str, Any]
 
     def __str__(self) -> str:
-        details = _safe_fields(self.fields)
+        details = _safe_fields(self.fields, self.action)
         if _label(self.fields.get("error_type")):
             details["error_type"] = self.fields["error_type"]
         return f"{self.action} {json.dumps(details)}"
@@ -101,8 +110,16 @@ def _label(value: Any) -> bool:
     return isinstance(value, str) and _LABEL.fullmatch(value) is not None
 
 
-def _safe_fields(fields: dict[str, Any]) -> dict[str, Any]:
+def _safe_fields(fields: dict[str, Any], action: str) -> dict[str, Any]:
     result: dict[str, Any] = {}
+    if action == "env_assignment_masked":
+        for key in ENV_COUNTS:
+            count = fields.get(key)
+            if type(count) is int and 0 <= count < 2**63:
+                result[key] = count
+        if fields.get("policy_version") == ENV_POLICY_VERSION:
+            result["policy_version"] = ENV_POLICY_VERSION
+        return result
     for key, value in fields.items():
         if (
             key in _NUMBERS
@@ -161,7 +178,7 @@ class StructuredFormatter(logging.Formatter):
             if isinstance(record.msg, Event)
             else Event("application_log", {})
         )
-        action = event.action if _label(event.action) else "application_log"
+        action = event.action if event.action in ACTIONS else "application_log"
         timestamp = datetime.fromtimestamp(record.created, timezone.utc).isoformat(
             timespec="milliseconds"
         )
@@ -177,11 +194,8 @@ class StructuredFormatter(logging.Formatter):
         }
         fields = event.fields
         uid = request_id.get() or fields.get("request_id")
-        if isinstance(uid, str) and len(uid) == 36:
-            try:
-                base["request_id"] = str(UUID(uid))
-            except ValueError:
-                pass
+        if valid_request_id(uid):
+            base["request_id"] = uid
         try:
             doc = self._details(base, fields)
             line = self._serialize(doc)
@@ -215,7 +229,7 @@ class StructuredFormatter(logging.Formatter):
         for key in ("error_type", "error_code"):
             if _label(fields.get(key)):
                 doc.setdefault("error", {})[key.removeprefix("error_")] = fields[key]
-        details = _safe_fields(fields)
+        details = _safe_fields(fields, base["event"]["action"])
         if details:
             namespace = (
                 "analyzer" if self.service == "presidio-analyzer" else "guardrail"

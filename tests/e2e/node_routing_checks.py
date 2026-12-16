@@ -304,9 +304,15 @@ def check_node_responses(*, budget_probe=None, diagnostic=None):
                 return [call(peer, "http://127.0.0.1:5001/_stats")["body"] for peer in (first, second)]
             routing_phase(progress, "healthy-head")
             control("ready", "ready")
-            for _ in range(4):
-                response = call(client, base + "/api/v1/health", method="HEAD")
+            indexes = {str(uuid.uuid4()): value for value in ("1", "1000000", "0", "01", "1000001")}
+            for uid, value in indexes.items():
+                response = call(client, base + "/api/v1/health", method="HEAD", headers={
+                    "X-Ru-LLM-Request-ID": uid, "X-Ru-LLM-Text-Field-Index": value,
+                })
                 assert response == {"status": 200, "body": None, "retry_after": None, "body_bytes": 0}, response
+            observed = {row["request_id"]: row["field"] for row in analyzer_access(output("logs", a).splitlines())
+                        if row["request_id"] in indexes}
+            assert observed == {uid: value if value in ("1", "1000000") else "" for uid, value in indexes.items()}
             for endpoint in ("http://127.0.0.1:5002", f"http://{address_b}:5001"):
                 output("exec", a, "wget", "--spider", "-q", endpoint + "/api/v1/health")
             assert call(client, base + "/api/v1/health", method="PUT")["status"] == 405
