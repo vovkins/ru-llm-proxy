@@ -1,0 +1,197 @@
+"""Only project events can supply fields. Never render third-party messages."""
+
+import json
+import logging
+import math
+import os
+import re
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
+
+request_id: ContextVar[str | None] = ContextVar("ru_llm_request_id", default=None)
+AUDIT = "gateway_guardrail_audit"
+LEVELS = {
+    name: getattr(logging, name)
+    for name in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+}
+
+
+@dataclass(frozen=True)
+class Settings:
+    format: str = "json"
+    level: int = logging.INFO
+    limit: int = 8192
+    audit: bool = True
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        try:
+            limit = int(os.getenv("LOG_MAX_EVENT_BYTES", "8192"))
+        except ValueError:
+            limit = 8192
+        return cls(
+            "text" if os.getenv("LOG_FORMAT", "").lower() == "text" else "json",
+            LEVELS.get(os.getenv("LOG_LEVEL", "").upper(), logging.INFO),
+            limit if 512 <= limit <= 1048576 else 8192,
+            os.getenv("AUDIT_LOG_ENABLED", "").lower() not in ("0", "false", "no"),
+        )
+
+
+@dataclass(frozen=True)
+class Event:
+    """Fields are private until the output formatter selects public values."""
+
+    action: str
+    fields: dict[str, Any]
+
+    def __str__(self) -> str:
+        return self.action
+
+
+def emit(logger: logging.Logger, level: int, action: str, **fields: Any) -> None:
+    """Keep logging failures off the inference path, including custom handlers."""
+    try:
+        logger.log(level, Event(action, fields))
+    except Exception:
+        # Reporting a handler failure through logging would recurse.
+        return
+
+
+# Numeric fields have fixed names. No client-defined dictionary becomes a mapping.
+_NUMBERS = frozenset("""
+    redaction_count finding_count synthetic_allowlist_hit_count dictionary_substitution_count
+    hit_count mapping_size mapping_ttl_seconds masked_count restored_fields substitution_count
+    retry_after_seconds attachment_bytes attachment_count shape_collection_latency_ms
+    message_count input_item_count tool_definition_count text_target_count analyzer_candidate_count
+    text_character_count largest_text_target_character_count opaque_encrypted_item_count
+    input_character_count text_chunk_count entity_count queue_wait_ms windows_processed
+    input_tokens inference_batch_size cluster_count score_threshold o_logit_bias attempt
+    stream previous_response_id_present prompt_cache_key_present warmed_up
+    dictionary_substitutions_enabled text_field_index
+""".split())
+_LABELS = frozenset("""
+    status guardrail_mode policy_mode policy_result failure_mode failure_operation
+    pre_egress_policy_mode final_payload_leak_check_mode regulated_topic_policy_mode
+    dictionary_substitutions_failure_mode block_reason operation phase outcome result
+    failure_reason failure_phase failure_class ner_failure_phase ner_failure_class
+    request_format api reason ner ner_state state precision device_profile stream_failure
+""".split())
+_ENTITY_TYPES = frozenset("""
+    PHONE_NUMBER EMAIL_ADDRESS RU_INN RU_KPP RU_OGRN RU_OGRNIP RU_BIK RU_SETTLEMENT_ACCOUNT
+    RU_CORRESPONDENT_ACCOUNT RU_SNILS RU_PASSPORT CREDIT_CARD RU_ADDRESS INTERNAL_IP
+    INTERNAL_DOMAIN HOSTNAME DB_URL JWT BEARER_TOKEN PRIVATE_KEY BASE64_DATA API_KEY
+    SECRET_KEY AUTH_TOKEN LOGIN PASSWORD PERSON LOCATION ORGANIZATION CONTRACT_NUMBER
+""".split())
+_LABEL = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+
+
+def _label(value: Any) -> bool:
+    return isinstance(value, str) and _LABEL.fullmatch(value) is not None
+
+
+def _safe_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in fields.items():
+        if (
+            key in _NUMBERS
+            and type(value) in (bool, int, float)
+            and math.isfinite(value)
+        ):
+            result[key] = value
+        elif key in _LABELS and _label(value):
+            name = {"guardrail_mode": "mode", "block_reason": "reason"}.get(key, key)
+            result[name] = value
+        elif key in (
+            "entity_counts",
+            "synthetic_allowlist_entity_counts",
+        ) and isinstance(value, dict):
+            counts: dict[str, int] = {}
+            for entity, count in value.items():
+                if type(count) is int and 0 <= count < 2**63:
+                    name = entity if entity in _ENTITY_TYPES else "PII"
+                    counts[name] = counts.get(name, 0) + count
+            result[key] = counts
+    return result
+
+
+class StructuredFormatter(logging.Formatter):
+    """One bounded line, without LogRecord extras, traceback text or printf args."""
+
+    def __init__(self, service: str, settings: Settings | None = None):
+        super().__init__()
+        self.service = service
+        self.settings = settings or Settings.from_env()
+
+    def enabled(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, Event) and record.msg.action == AUDIT:
+            return self.settings.audit
+        return record.levelno >= self.settings.level
+
+    def format(self, record: logging.LogRecord) -> str:
+        event = (
+            record.msg
+            if isinstance(record.msg, Event)
+            else Event("application_log", {})
+        )
+        action = event.action if _label(event.action) else "application_log"
+        timestamp = datetime.fromtimestamp(record.created, timezone.utc).isoformat(
+            timespec="milliseconds"
+        )
+        base: dict[str, Any] = {
+            "@timestamp": timestamp.replace("+00:00", "Z"),
+            "schema_version": "1.0",
+            "service": {"name": self.service},
+            "log": {
+                "level": record.levelname if record.levelname in LEVELS else "INFO"
+            },
+            "event": {"action": action},
+            "message": action.replace("_", " "),
+        }
+        fields = event.fields
+        uid = request_id.get() or fields.get("request_id")
+        if isinstance(uid, str) and len(uid) == 36:
+            try:
+                base["request_id"] = str(UUID(uid))
+            except ValueError:
+                pass
+        try:
+            doc = self._details(base, fields)
+            line = self._serialize(doc)
+            if len(line.encode("utf-8")) <= self.settings.limit:
+                return line
+        except (ValueError, TypeError, OverflowError):
+            pass
+        return self._serialize({**base, "truncated": True})
+
+    def _details(self, base: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+        doc = dict(base)
+        duration = fields.get("duration_ms", fields.get("latency_ms"))
+        if isinstance(duration, (float, int)) and 0 <= duration < 9e12:
+            doc["event"] = {**base["event"], "duration": round(duration * 1_000_000)}
+        method, status = fields.get("method"), fields.get("status_code")
+        if method in ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"):
+            doc["http"] = {"request": {"method": method}}
+        if type(status) is int and 100 <= status <= 599:
+            doc.setdefault("http", {})["response"] = {"status_code": status}
+        for key in ("error_type", "error_code"):
+            if _label(fields.get(key)):
+                doc.setdefault("error", {})[key.removeprefix("error_")] = fields[key]
+        details = _safe_fields(fields)
+        if details:
+            namespace = (
+                "analyzer" if self.service == "presidio-analyzer" else "guardrail"
+            )
+            if base["event"]["action"] == "gateway_request_completed":
+                namespace = "gateway"
+            doc[namespace] = details
+        return doc
+
+    def _serialize(self, doc: dict[str, Any]) -> str:
+        if self.settings.format == "text":
+            return " ".join(f"{key}={value}" for key, value in doc.items())
+        return json.dumps(
+            doc, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        )
