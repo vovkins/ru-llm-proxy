@@ -5,7 +5,7 @@ import copy
 import hashlib
 import json
 import logging
-from ru_llm_logging import emit
+from ru_llm_logging import emit, request_id
 import os
 import ssl
 import time
@@ -273,6 +273,14 @@ async def close_upstream_stream_clients():
 
 class UpstreamStreamAdapter(CustomLogger):
     async def async_pre_call_deployment_hook(self, kwargs, call_type):
+        uid = request_id.get()
+        if uid and kwargs.get("api_base") == "http://codex-lb:2455/v1":
+            headers = kwargs.get("extra_headers") or {}
+            kwargs["extra_headers"] = {
+                **{k: v for k, v in headers.items() if k.lower() not in ("request-id", "x-request-id")},
+                "x-request-id": uid,
+            }
+            _log("codex_lb_request", request_id=uid)
         kind = getattr(call_type, "value", call_type)
         openai_route = kwargs.get("custom_llm_provider") == "openai" or str(kwargs.get("model", "")).startswith("openai/")
         if kind in {"acompletion", "aresponses"} and openai_route and is_messages_route(kwargs):
