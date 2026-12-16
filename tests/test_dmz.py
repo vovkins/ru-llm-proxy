@@ -397,6 +397,32 @@ def test_real_remote_can_never_resume_the_stale_local_copy(tmp_path, monkeypatch
     assert host.journal.phase == "returning"
 
 
+def test_fresh_rollback_resumes_after_starting_base_replicas(tmp_path, monkeypatch):
+    host = fake_primary(tmp_path, monkeypatch)
+    host.journal.save("quiesced", fresh=True)
+    monkeypatch.setattr("builtins.input", lambda prompt: "no")
+    with pytest.raises(common.Stop, match="Нет подтверждения"):
+        host.rollback()
+    assert host.journal.phase == "quiesced"
+    host.switch.assert_not_called()
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+
+    def interrupted(remote):
+        assert not remote and host.basic
+        host.ids.return_value = ["base-1", "base-2"]
+        raise KeyboardInterrupt
+
+    host.switch.side_effect = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        host.rollback()
+    host.journal = common.Journal("A", "test-a", tmp_path)
+    assert host.journal.phase == "resuming"
+    host.switch = Mock()
+    host.rollback()
+    host.switch.assert_called_once_with(False)
+    assert host.journal.phase == "admitted"
+
+
 def test_return_volumes_do_not_reuse_original_pair(tmp_path, monkeypatch):
     env = tmp_path / "env"
     env.write_text("CODEX_LB_API_KEY=test\nCODEX_LB_POSTGRES_PASSWORD=test\nCODEX_LB_RESTORE_ID=" + "a"*32)

@@ -242,8 +242,9 @@ class Primary(Stack):
         if self.journal.phase == "quiesced":
             require(not self.ids("litellm"), "LiteLLM снова запущен, проверьте состояние A")
         if self.journal.info.get("fresh"):
-            self.journal.expect("quiesced", "admitted")
+            self.journal.expect("quiesced", "admitted", "resuming")
             confirm("Вход закрыт, новый пул C остановлен, вернуть базовый GLM без GPT?")
+            self.journal.save("resuming")
             self.basic = True
             self.switch(False)
             self.journal.save("admitted")
