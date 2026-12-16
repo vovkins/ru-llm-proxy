@@ -1,0 +1,34 @@
+{
+  "index_patterns": ["ru-llm-v1-*"],
+  "template": {
+    "mappings": {
+      "dynamic": false,
+      "properties": {
+        "@timestamp": {"type": "date"},
+        "schema_version": {"type": "keyword"},
+        "request_id": {"type": "keyword"},
+        "message": {"type": "text"},
+        "truncated": {"type": "boolean"},
+        "service.name": {"type": "keyword"},
+        "log.level": {"type": "keyword"},
+        "event.action": {"type": "keyword"},
+        "event.duration": {"type": "long"},
+        "http.request.method": {"type": "keyword"},
+        "http.response.status_code": {"type": "integer"},
+        "error.code": {"type": "keyword"},
+        "error.type": {"type": "keyword"},
+        "guardrail.status": {"type": "keyword"},
+        "guardrail.mode": {"type": "keyword"},
+        "guardrail.reason": {"type": "keyword"},
+        "gateway.outcome": {"type": "keyword"},
+        "gateway.stream": {"type": "boolean"},
+        "analyzer.text_field_index": {"type": "integer"},
+        "nginx.upstream_status": {"type": "keyword"},
+        "kubernetes.namespace": {"type": "keyword"},
+        "kubernetes.pod": {"type": "keyword"},
+        "kubernetes.node": {"type": "keyword"},
+        "kubernetes.container": {"type": "keyword"}
+      }
+    }
+  }
+}

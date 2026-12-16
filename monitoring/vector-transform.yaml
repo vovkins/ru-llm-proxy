@@ -1,0 +1,26 @@
+transforms:
+  normalized:
+    type: remap
+    inputs: [app]
+    drop_on_error: true
+    drop_on_abort: true
+    source: |
+      meta = {
+        "namespace": .kubernetes.pod_namespace,
+        "pod": .kubernetes.pod_name,
+        "container": .kubernetes.container_name,
+        "node": .kubernetes.pod_node_name
+      }
+      doc, err = parse_json(.message)
+      if err != null || !is_object(doc) || doc.schema_version != "1.0" ||
+         !is_string(doc.event.action) || !is_string(doc.service.name) ||
+         !is_string(doc.log.level) || !is_string(doc.message) || !is_string(doc."@timestamp") {
+        . = {
+          "@timestamp": now(), "schema_version": "1.0",
+          "service": {"name": "collector"}, "log": {"level": "WARNING"},
+          "event": {"action": "invalid_container_event"}, "message": "Invalid container event"
+        }
+      } else {
+        . = object!(doc)
+      }
+      .kubernetes = meta
