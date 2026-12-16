@@ -34,7 +34,9 @@ mkdir -p \
     "${CONTEXT_DIR}/litellm" \
     "${CONTEXT_DIR}/presidio" \
     "${CONTEXT_DIR}/codex-lb" \
+    "${CONTEXT_DIR}/ru_llm_logging" \
     "${CONTEXT_DIR}/certs"
+cp "${ROOT_DIR}"/ru_llm_logging/*.py "${CONTEXT_DIR}/ru_llm_logging/"
 cp "${ROOT_DIR}/litellm/Dockerfile" "${CONTEXT_DIR}/litellm/Dockerfile"
 cp "${ROOT_DIR}/presidio/Dockerfile" "${CONTEXT_DIR}/presidio/Dockerfile"
 cp "${ROOT_DIR}/codex-lb/Dockerfile" "${CONTEXT_DIR}/codex-lb/Dockerfile"
