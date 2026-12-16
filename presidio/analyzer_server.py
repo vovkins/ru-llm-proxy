@@ -546,7 +546,7 @@ def _validate_analyzer_correlation(
         return {}
     if request_id.lower() != canonical_request_id:
         return {}
-    if not text_field_index.isascii() or not text_field_index.isdecimal():
+    if len(text_field_index) > 7 or not text_field_index.isascii() or not text_field_index.isdecimal():
         return {}
     field_index = int(text_field_index)
     if not 1 <= field_index <= 1_000_000:
@@ -555,6 +555,43 @@ def _validate_analyzer_correlation(
         "request_id": canonical_request_id,
         "text_field_index": field_index,
     }
+
+
+class AnalyzerAccess:
+    """Cover validation failures as well as work performed inside analyze()."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        started = time.monotonic_ns()
+        headers = Request(scope).headers
+        fields = _validate_analyzer_correlation(
+            headers.get(ANALYZER_REQUEST_ID_HEADER), headers.get(ANALYZER_TEXT_FIELD_INDEX_HEADER)
+        )
+        token = current_request_id.set(str(fields.get("request_id") or uuid.uuid4()))
+        status = None
+
+        async def respond(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, respond)
+        except Exception:
+            status = status or 500
+            raise
+        finally:
+            emit(logger, logging.INFO, "http_access", method=scope["method"], status_code=status,
+                 duration_ms=(time.monotonic_ns() - started) / 1_000_000, **fields)
+            current_request_id.reset(token)
+
+
+app.add_middleware(AnalyzerAccess)
 
 
 def _correlation_log_fields() -> dict[str, str | int]:
@@ -629,7 +666,7 @@ async def analyze(
         text_field_index_header,
     )
     context_token = _ANALYZER_CORRELATION_CONTEXT.set(correlation)
-    log_token = current_request_id.set(str(correlation.get("request_id") or uuid.uuid4()))
+    log_token = current_request_id.set(str(correlation.get("request_id") or current_request_id.get() or uuid.uuid4()))
     try:
         try:
             seconds = parse_budget(analysis_budget_header if isinstance(analysis_budget_header, str)

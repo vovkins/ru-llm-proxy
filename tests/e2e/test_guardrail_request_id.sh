@@ -24,7 +24,17 @@ run() {
 }
 
 verify_audit() {
-    "${compose[@]}" logs --no-color --no-log-prefix litellm > "$tmp_dir/audit.log"
+    "${compose[@]}" logs --no-color --no-log-prefix litellm > "$tmp_dir/audit.log" 2>&1
+    "${compose[@]}" logs --no-color --no-log-prefix nginx > "$tmp_dir/access.log" 2>&1
+    python3 - "$tmp_dir/access.log" "$tmp_dir/audit.log" <<'PY'
+import json, sys
+with open(sys.argv[2]) as source:
+    ids = {e["request_id"] for e in map(json.loads, source) if e["event"]["action"] == "gateway_request_completed"}
+with open(sys.argv[1]) as source:
+    rows = list(map(json.loads, source))
+assert rows and all(r["request_id"] in ids and r["event"]["action"] == "http_access" for r in rows)
+assert "SENTINEL" not in str(rows)
+PY
     python3 "$ROOT_DIR/tests/e2e/check_guardrail_request_id.py" \
         verify-audit "$tmp_dir/receipts.jsonl" "$tmp_dir/audit.log"
 }

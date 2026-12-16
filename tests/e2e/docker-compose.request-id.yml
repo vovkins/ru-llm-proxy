@@ -10,7 +10,9 @@ services:
 
   nginx:
     image: nginx:1.27-alpine
+    entrypoint: ["sh", "/etc/nginx/start.sh"]
     volumes:
+      - ../../nginx/start.sh:/etc/nginx/start.sh:ro
       - ../../nginx/conf.d/default.conf:/etc/nginx/conf.d/default.conf:ro
       - ../../nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:

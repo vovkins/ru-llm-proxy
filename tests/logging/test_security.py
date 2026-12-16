@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import subprocess
 import sys
 from uuid import uuid4
 
@@ -9,6 +10,20 @@ import pytest
 from ru_llm_logging import Event, Settings, StructuredFormatter, emit
 from ru_llm_logging.events import LEVELS
 from ru_llm_logging.runtime import Output
+
+
+def test_native_subprocess_cannot_bypass_proxy_output():
+    result = subprocess.run(
+        [sys.executable, "-c", """
+from ru_llm_logging.runtime import prepare_proxy
+import subprocess, sys
+prepare_proxy()
+subprocess.run([sys.executable, '-c', 'import os; os.write(1,b"PRIVATE"); os.write(2,b"PRIVATE")'])
+"""], capture_output=True, check=True, timeout=10,
+        env={**os.environ, "LOG_FORMAT": "json", "LOG_LEVEL": "INFO"},
+    )
+    assert not result.stderr
+    assert json.loads(result.stdout)["event"]["action"] == "application_starting"
 
 
 @pytest.mark.parametrize("level", LEVELS.values())

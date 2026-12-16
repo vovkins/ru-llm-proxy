@@ -2,6 +2,7 @@
 
 import atexit
 import logging
+import multiprocessing
 import os
 from queue import Full, Queue
 import threading
@@ -100,6 +101,15 @@ def proxy_output() -> Output:
     return _output
 
 
+def isolate_output(handler: Output) -> None:
+    """Keep only the structured writer connected to the container's log pipe."""
+    if handler.fd == 1:
+        handler.fd = os.dup(1)
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+
+
 def prepare_proxy() -> None:
     """Before LiteLLM imports: direct Python writes bypass redaction, so isolate them."""
     handler = install("litellm")
@@ -110,7 +120,22 @@ def prepare_proxy() -> None:
         LITELLM_SUPPRESS_STARTUP_OUTPUT="true",
         LITELLM_DISABLE_REDACT_SECRETS="false",
     )
-    # Output writes to the original fd. An unstructured print (including from
-    # a CLI failure) must never be copied into an event as a free-form message.
+    # Spawned workers inherit only stdio. Keep the supervisor's fd until
+    # spawn, then isolate Prisma and other subprocesses in each worker.
+    if multiprocessing.parent_process() is not None or not any(
+        arg.startswith("--num_workers") for arg in sys.argv
+    ):
+        isolate_output(handler)
     sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
     handler.handle(logging.LogRecord("proxy", logging.INFO, "", 0, Event("application_starting", {}), (), None))
+
+
+def analyzer_output() -> Output:
+    """Uvicorn configures the parent and each spawned worker separately."""
+    handler = install("presidio-analyzer")
+    if multiprocessing.parent_process() is not None or os.getenv("PRESIDIO_ANALYZER_WORKERS", "1") == "1":
+        isolate_output(handler)
+        sys.excepthook = lambda *_: handler.handle(logging.LogRecord(
+            "analyzer", logging.CRITICAL, "", 0, Event("application_start_failed", {}), (), None,
+        ))
+    return handler

@@ -29,6 +29,25 @@ from litellm_guardrails.stream_cleanup import finish_stream_cleanup
 from tests.e2e.test_guardrail_flow import llm_logging_lifecycle
 
 
+@pytest.mark.asyncio
+async def test_codex_correlation_is_scoped_to_internal_route():
+    from ru_llm_logging import request_id
+
+    uid = "95465418-b654-4fc7-a829-6df41b13af90"
+    headers = {"X-Request-ID": "caller", "Request-ID": "duplicate", "X-Account": "test"}
+    token = request_id.set(uid)
+    try:
+        for base in ("http://codex-lb:2455/v1", "https://external.invalid/v1"):
+            kwargs = {"api_base": base, "extra_headers": headers}
+            result = await upstream.adapter.async_pre_call_deployment_hook(kwargs, "aresponses")
+            if base.startswith("http:"):
+                assert result["extra_headers"] == {"x-request-id": uid, "X-Account": "test"}
+            else:
+                assert result["extra_headers"] == headers and uid not in str(result)
+    finally:
+        request_id.reset(token)
+
+
 def test_config_loader_returns_the_same_adapter_as_guardrail_imports():
     config = str(Path(__file__).resolve().parents[2] / "litellm-config.yaml")
     for _ in range(2):

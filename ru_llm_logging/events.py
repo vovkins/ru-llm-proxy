@@ -71,7 +71,7 @@ _NUMBERS = frozenset("""
     message_count input_item_count tool_definition_count text_target_count analyzer_candidate_count
     text_character_count largest_text_target_character_count opaque_encrypted_item_count
     input_character_count text_chunk_count entity_count queue_wait_ms windows_processed
-    input_tokens inference_batch_size cluster_count score_threshold o_logit_bias attempt
+    input_tokens inference_batch_size cluster_count score_threshold o_logit_bias attempt deployment_attempts
     stream previous_response_id_present prompt_cache_key_present warmed_up
     dictionary_substitutions_enabled text_field_index
 """.split())
@@ -113,6 +113,10 @@ def _safe_fields(fields: dict[str, Any]) -> dict[str, Any]:
         elif key in _LABELS and _label(value):
             name = {"guardrail_mode": "mode", "block_reason": "reason"}.get(key, key)
             result[name] = value
+        elif key == "call_type" and value in (
+            "completion", "acompletion", "responses", "aresponses", "anthropic_messages", "messages"
+        ):
+            result[key] = value
         elif key in ("rules", "entity_types") and isinstance(value, (tuple, list)):
             allowed = _RULES if key == "rules" else _ENTITY_TYPES
             result[key] = sorted({item for item in value if isinstance(item, str) and item in allowed})
@@ -184,8 +188,19 @@ class StructuredFormatter(logging.Formatter):
             if len(line.encode("utf-8")) <= self.settings.limit:
                 return line
         except (ValueError, TypeError, OverflowError):
-            pass
-        return self._serialize({**base, "truncated": True})
+            return self._serialize({**base, "truncated": True})
+        reduced = {**base, "truncated": True}
+        # Preserve timing, HTTP status and the decision before optional counts.
+        for name in ("event", "http", "guardrail", "gateway", "error"):
+            if name not in doc:
+                continue
+            value = doc[name]
+            if name in ("guardrail", "gateway"):
+                value = {k: v for k, v in value.items() if k in ("status", "mode", "outcome", "stream")}
+            candidate = {**reduced, name: value}
+            if value and len(self._serialize(candidate).encode()) <= self.settings.limit:
+                reduced = candidate
+        return self._serialize(reduced)
 
     def _details(self, base: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
         doc = dict(base)
@@ -205,9 +220,14 @@ class StructuredFormatter(logging.Formatter):
             namespace = (
                 "analyzer" if self.service == "presidio-analyzer" else "guardrail"
             )
-            if base["event"]["action"] == "gateway_request_completed":
+            if base["event"]["action"] in ("gateway_request_completed", "gateway_deployment_attempt"):
                 namespace = "gateway"
             doc[namespace] = details
+        if "type" not in doc.get("error", {}):
+            if type(status) is int and 400 <= status <= 599:
+                doc.setdefault("error", {})["type"] = "http_error"
+            elif base["log"]["level"] in ("ERROR", "CRITICAL"):
+                doc.setdefault("error", {})["type"] = "application_error"
         return doc
 
     def _serialize(self, doc: dict[str, Any]) -> str:
