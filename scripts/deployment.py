@@ -171,6 +171,11 @@ class Context:
             self.files.append("docker-compose.remote.yml")
         elif self.extended:
             self.files.append("docker-compose.codex-lb.yml")
+            restore = setting(self.env_file, "CODEX_LB_RESTORE_ID")
+            if restore:
+                if not re.fullmatch("[a-f0-9]{32}", restore):
+                    raise DeploymentError("Некорректный CODEX_LB_RESTORE_ID")
+                self.files.append("docker-compose.returned.yml")
         if self.topology == "production":
             self.values = resources(ROOT / "deploy/topologies/production.env")
             if os.getenv("TOPOLOGY_ENV"):
@@ -187,6 +192,7 @@ class Context:
             if self.extended and not self.remote:
                 self.files.append("docker-compose.production.primary.codex-lb.yml")
         self.environment = dict(os.environ, **self.values)
+        self.environment.pop("CODEX_LB_RESTORE_ID", None)
         if self.remote:
             # A shell override must not silently change the inspected destination.
             for key in ("CODEX_LB_BASE_URL", "CODEX_LB_API_KEY", "HTTPS_PROXY", "NO_PROXY"):
@@ -368,6 +374,10 @@ class Context:
     def guard(self, operation):
         if operation not in {"preflight", "mutation", "switch"}:
             raise DeploymentError("Неизвестная операция проверки состава")
+        state = ROOT / "deploy/generated/dmz/state.json"
+        if self.extended and self.node_role != "compute" and not self.remote and state.exists():
+            if json.loads(state.read_text())["phase"] not in {"new", "local"}:
+                raise DeploymentError("Запуск местного пула заблокирован: проверьте make dmz ACTION=status")
         if operation == "preflight":
             if self.node_role is not None:
                 self.node_config
@@ -548,6 +558,9 @@ class Context:
                     elif item["Config"]["Labels"].get("ru-llm-proxy.node-config-sha256") != self._bundle.digest:
                         reason = "bundle_mismatch"
                 if service == "litellm":
+                    actual_remote = item["Config"]["Labels"].get("ru-llm-proxy.codex-lb-mode") == "remote"
+                    if actual_remote != self.remote:
+                        reason = "pool_mode_mismatch"
                     mode = next((entry.split("=", 1)[1] for entry in item["Config"]["Env"] if entry.startswith("PII_GUARDRAIL_MODE=")), "mask")
                     if mode != self.mode:
                         reason = "policy_mismatch"
@@ -842,10 +855,11 @@ def main():
                     context.node_config
                     context.load_runtime(validate_current=True)
             else:
+                if args.args and args.args[0] in {"up", "start", "restart", "create", "run"}:
+                    context.guard("mutation")
                 if context.node_role is not None:
                     context.validate_operations(args.args)
                     if args.args and args.args[0] in {"up", "start", "restart", "create", "run"}:
-                        context.guard("mutation")
                         context.prepare_runtime()
                     else:
                         context.load_runtime()

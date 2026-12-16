@@ -43,6 +43,7 @@ endef
 
 # Default target
 help:
+	@echo "  make dmz ACTION=status           — состояние переноса codex-lb (см. docs/dmz.md)"
 	@echo "ru-llm-proxy — команды:"
 	@echo ""
 	@echo "Составы для setup/up/down/restart/logs/health/clean и проверок стенда:"
@@ -107,6 +108,10 @@ setup: require-stack require-deployment
 	@$(DEPLOY) setup
 
 # === Build ===
+.PHONY: dmz
+dmz:
+	@$(PYTHON_LOCAL) scripts/dmz.py
+
 build: require-deployment
 ifdef NODE_ROLE
 	@$(DEPLOY) build

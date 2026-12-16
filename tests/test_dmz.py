@@ -14,6 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import dmz_common as common
+import dmz_primary as primary
 import dmz_probe
 import dmz_server as server
 import dmz_transfer as transfer
@@ -144,3 +145,77 @@ def test_never_overwrite_a_live_pool(tmp_path):
     with pytest.raises(common.Stop):
         transfer.restore_pool(stack, "to-c", digest)
     stack.up.assert_not_called()
+
+
+def fake_primary(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "STATE", tmp_path)
+    host = primary.Primary.__new__(primary.Primary)
+    host.journal = common.Journal("A", "test-a", tmp_path)
+    host.folder = tmp_path
+    host.ctx = Mock(remote=False)
+    host.sql = Mock(return_value="4096")
+    host.inventory = Mock(return_value="2|1|t")
+    host.url = "https://pool.example.org/v1"
+    host.test_route = Mock()
+    host.drain = Mock()
+    host.stop_pool = Mock()
+    host.switch = Mock()
+    host.ids = Mock(return_value=[])
+    return host
+
+
+@pytest.mark.parametrize("reason", ["check-only", "proxy", "inspection", "busy"])
+def test_no_downtime_on_failed_admission(tmp_path, monkeypatch, reason):
+    host = fake_primary(tmp_path, monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    if reason == "check-only":
+        monkeypatch.setenv("CHECK_ONLY", "1")
+        host.export()
+    else:
+        monkeypatch.delenv("CHECK_ONLY", raising=False)
+        if reason == "proxy":
+            host.test_route.side_effect = common.Stop("tls")
+        if reason == "inspection":
+            monkeypatch.setattr("builtins.input", lambda prompt: "no")
+        if reason == "busy":
+            host.drain.side_effect = common.Stop("busy")
+        with pytest.raises(common.Stop):
+            host.export()
+    host.stop_pool.assert_not_called()
+    assert host.journal.phase == "new"
+
+
+def test_activation_requires_both_replicas_and_denies_changed_catalog(tmp_path, monkeypatch):
+    host = fake_primary(tmp_path, monkeypatch)
+    host.journal.save("exported")
+    host.test_route.side_effect = common.Stop("bad catalog")
+    with pytest.raises(common.Stop):
+        host.activate()
+    host.switch.assert_not_called()
+    host.ctx.counts = {"litellm": 2}
+    host.ids.return_value = ["only-one"]
+    with pytest.raises(common.Stop):
+        host.replicas()
+
+
+def test_real_remote_can_never_resume_the_stale_local_copy(tmp_path, monkeypatch):
+    host = fake_primary(tmp_path, monkeypatch)
+    host.journal.save("remote", transfer="a" * 32)
+    host.path = tmp_path / "env"
+    host.path.write_text("CODEX_LB_MODE=remote\n")
+    host.reload = Mock()
+    host.up = Mock()
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    with pytest.raises(common.Stop):
+        host.rollback()
+    host.up.assert_not_called()
+    assert host.journal.phase == "returning"
+
+
+def test_return_volumes_do_not_reuse_original_pair(tmp_path, monkeypatch):
+    env = tmp_path / "env"
+    env.write_text("CODEX_LB_API_KEY=test\nCODEX_LB_POSTGRES_PASSWORD=test\nCODEX_LB_RESTORE_ID=" + "a"*32)
+    monkeypatch.setenv("COMPOSE_PROJECT_NAME", "dmz-restore-test")
+    model = primary.Context(stack="litellm-presidio-codex-lb", env_file=str(env)).model
+    for volume in ("codex-lb-data", "codex-lb-pgdata"):
+        assert model["volumes"][volume]["name"].startswith("dmz-restore-test_returned_" + "a"*32)

@@ -174,6 +174,8 @@ class Server(Stack):
             print("OK: C не запускался. Далее на A: ACTION=rollback")
             return
         confirm("Доступ закрыт, активные потоки завершены и вход на C отключён?")
+        if self.ids(POOL):
+            self.drain()
         self.journal.save("returning")
         self.stop_pool()
         self.up(DB)

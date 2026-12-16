@@ -153,6 +153,22 @@ class Stack:
             self.compose("stop", "-t", "90", POOL)
         require(not self.ids(POOL), "Прежний пул не остановлен")
 
+    def drain(self):
+        # Refuse to cut an active connection, including an idle keep-alive.
+        script = """
+from pathlib import Path
+import time
+for _ in range(120):
+    if not any(row.split()[1].endswith(':0997') and row.split()[3] == '01'
+               for p in Path('/proc/net').glob('tcp*') for row in p.read_text().splitlines()[1:]):
+        break
+    time.sleep(1)
+else:
+    raise SystemExit(1)
+"""
+        run("docker", "exec", self.one(POOL), "python", "-c", script)
+        print("OK: no established inbound pool connections")
+
     def verify_inventory(self):
         require(self.inventory() == self.journal.info["inventory"], "Расхождение подписок или ключей")
 

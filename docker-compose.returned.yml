@@ -1,0 +1,6 @@
+# New, empty volumes for a reverse transfer. Never overwrite the previous pair.
+volumes:
+  codex-lb-data:
+    name: ${COMPOSE_PROJECT_NAME}_returned_${CODEX_LB_RESTORE_ID:?}_data
+  codex-lb-pgdata:
+    name: ${COMPOSE_PROJECT_NAME}_returned_${CODEX_LB_RESTORE_ID:?}_pgdata
