@@ -148,6 +148,8 @@ def set_decision(policy_result, *, decision=None, status=None, rules=None, rule_
 
 def stream_failure(decision, result, operation, error=None, *, error_type=None):
     """Cleanup and exception translation must preserve the first diagnosed failure."""
+    from litellm_guardrails.request_id import mark_failure
+    mark_failure(result if result in PUBLIC_RESULTS else "stream_error")
     if decision is not None and decision.get("status") not in {FAILED, INTERVENED}:
         set_decision(result, decision=decision, status=FAILED, failure_operation=operation,
                      error_type=error_type if error is None else type(error).__name__)

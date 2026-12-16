@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, TypeVar
 
 from litellm_guardrails.stream_cleanup import finish_stream_cleanup
+from litellm_guardrails.request_id import mark_failure
 
 _DISCONNECTED: ContextVar[asyncio.Event | None] = ContextVar(
     "ru_pii_http_disconnected", default=None,
@@ -47,6 +48,7 @@ def mark_guardrail_http_refusal(
 ) -> None:
     state = _AUDIT_RESPONSE.get()
     if state is not None and request_id is not None and state.request_id == request_id:
+        mark_failure("guardrail_refusal")
         state.refusal_status = status
         state.retry_after_seconds = retry_after_seconds
 
