@@ -75,6 +75,25 @@ def test_default_backend_is_triton():
     assert resolve_backend({}).backend == 'triton'
 
 
+@pytest.mark.parametrize("endpoint,step", [
+    ("/ready", "triton_ready"), ("/config", "triton_config"), ("invalid", "triton_contract"),
+])
+def test_failed_startup_probe_identifies_operation_without_replaying(endpoint, step):
+    model, state = fixture_model()
+    state["requests"].clear()
+    def response(req):
+        if req.url.path.endswith(endpoint):
+            return httpx.Response(502, text="private")
+        return httpx.Response(200, json={})
+    state["response"] = response
+    steps = []
+    with pytest.raises((NERConfigurationError, NERUnavailableError)):
+        model.check_contract(startup_step=steps.append)
+    assert steps[-1] == step
+    assert len(state["requests"]) == (1 if endpoint == "/ready" else 2)
+    model.close()
+
+
 @pytest.mark.parametrize('changes', [
     {'PRESIDIO_ANALYZER_NER_BACKEND': 'typo'},
     {'PRESIDIO_ANALYZER_TRITON_URL': 'http://user:secret@server'},

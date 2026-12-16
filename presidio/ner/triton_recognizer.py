@@ -619,6 +619,7 @@ class TritonNERRecognizer:
         self._state = NER_STATE_NOT_LOADED
         self._failure_phase: str | None = None
         self._failure_class: str | None = None
+        self._startup_step: str | None = None
         self._state_lock = threading.RLock()
         self._probe_lock = threading.Lock()
         self._next_probe_at = 0.0
@@ -761,6 +762,29 @@ class TritonNERRecognizer:
             clear_components=False,
         )
 
+    def _set_startup_step(self, step: str) -> None:
+        self._startup_step = step
+
+    def startup_failure_details(self, error: Exception) -> dict[str, str]:
+        """Preserve the broad failure latch while reporting the failing startup operation."""
+        if self._startup_step is None:
+            return {}
+        if isinstance(error, NERUnavailableError) and error.failure_class == "triton_load_failed":
+            error = error.__cause__ or error
+        if isinstance(error, NERBackendError):
+            cause = error.failure_class
+        elif isinstance(error, NERConfigurationError):
+            cause = "configuration"
+        elif isinstance(error, OSError):
+            cause = "io_error"
+        elif isinstance(error, ValueError):
+            cause = "invalid_value"
+        elif isinstance(error, ImportError):
+            cause = "dependency_import_failed"
+        else:
+            cause = "unknown"
+        return {"startup_step": self._startup_step, "startup_cause": cause}
+
     def load_model(self) -> None:
         if self.is_ready():
             return
@@ -768,12 +792,14 @@ class TritonNERRecognizer:
             self.require_ready()
         self._state = NER_STATE_LOADING
         self._clear_failure()
+        self._startup_step = "artifact"
         try:
             manifest = load_and_verify_runtime_artifact(self.model_directory)
         except Exception:
             self._mark_failed(phase="artifact_verification", failure_class="artifact_invalid",
                               clear_components=True)
             raise
+        self._startup_step = "manifest"
         try:
             self._validate_manifest(manifest)
         except Exception:
@@ -814,18 +840,24 @@ class TritonNERRecognizer:
         ]
 
     def _load_triton(self, manifest: ModelManifest) -> None:
+        self._startup_step = "imports"
         from .tokenization import ContentTokenizer
         from .triton_model import TritonModel
         model = None
         try:
+            self._startup_step = "tokenizer"
             tokenizer = ContentTokenizer(self.model_directory)
+            self._startup_step = "local_config"
             config = json.loads((self.model_directory / "config.json").read_text())
+            self._startup_step = "triton_client"
             model = TritonModel(
                 self._backend_settings,
                 manifest,
                 config,
                 dynamic_padding=self._dynamic_padding,
+                startup_step=self._set_startup_step,
             )
+            self._startup_step = "runtime_contract"
             self._validate_runtime_components(tokenizer, model)
             if len(tokenizer) != config["vocab_size"]:
                 raise NERConfigurationError("Tokenizer vocabulary does not match model config")
@@ -833,7 +865,9 @@ class TritonNERRecognizer:
                 raise NERConfigurationError("NER batch exceeds Triton maximum batch size")
             self._tokenizer, self._model, self._manifest = tokenizer, model, manifest
             self._state = NER_STATE_WARMING_UP
+            self._startup_step = "warmup"
             self._warm_up()
+            self._startup_step = None
             self._state = NER_STATE_READY
             logger.info("NER backend=triton model_profile=%s graph_sha256=%s",
                         self._profile.name, model.graph_digest)

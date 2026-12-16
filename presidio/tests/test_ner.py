@@ -1142,7 +1142,7 @@ def test_artifact_verification_failure_marks_backend_failed(monkeypatch, tmp_pat
 def test_component_load_failure_marks_backend_failed(monkeypatch, tmp_path, component):
     _mock_runtime(monkeypatch, tmp_path)
     path = "presidio.ner." + ("tokenization." if component == "ContentTokenizer" else "triton_model.") + component
-    def fail(*_a):
+    def fail(*_a, **_kw):
         raise RuntimeError("private component detail")
     monkeypatch.setattr(path, fail)
     r = make_recognizer(model_directory=tmp_path)
@@ -1150,6 +1150,10 @@ def test_component_load_failure_marks_backend_failed(monkeypatch, tmp_path, comp
         r.load_model()
     assert "private" not in str(exc.value)
     assert r.failure_class() == "triton_load_failed" and not r.is_loaded()
+    assert r.startup_failure_details(exc.value) == {
+        "startup_step": "tokenizer" if component == "ContentTokenizer" else "triton_client",
+        "startup_cause": "unknown",
+    }
 
 
 def test_runtime_contract_failure_marks_backend_failed(monkeypatch, tmp_path):
@@ -1157,16 +1161,20 @@ def test_runtime_contract_failure_marks_backend_failed(monkeypatch, tmp_path):
     model.config.id2label[1] = "B-UNKNOWN"
     _mock_runtime(monkeypatch, tmp_path, model=model)
     r = make_recognizer(model_directory=tmp_path)
-    with pytest.raises(NERUnavailableError):
+    with pytest.raises(NERUnavailableError) as exc:
         r.load_model()
+    assert r.startup_failure_details(exc.value) == {
+        "startup_step": "runtime_contract", "startup_cause": "configuration",
+    }
     assert r.state() == "failed" and not r.is_loaded()
 
 
 def test_warmup_failure_clears_loaded_components(monkeypatch, tmp_path):
     model = _mock_runtime(monkeypatch, tmp_path, model=FakeModel(error=RuntimeError("warmup failed")))
     r = make_recognizer(model_directory=tmp_path)
-    with pytest.raises(NERUnavailableError):
+    with pytest.raises(NERUnavailableError) as exc:
         r.load_model()
+    assert r.startup_failure_details(exc.value)["startup_step"] == "warmup"
     assert not r.is_loaded() and not r.is_warmed_up() and not r.is_ready()
     assert r.state() == "failed" and r.failure_class() == "triton_load_failed"
     with pytest.raises(NERUnavailableError):

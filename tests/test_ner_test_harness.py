@@ -622,7 +622,7 @@ def test_ci_paths_include_every_shared_runtime_test_helper():
         patterns = triggers[event]["paths"]
         for name in ("model_smoke.py", "ner_integration.py", "ner_test_support.py",
                      "dynamic_padding_checks.py",
-                     "triton_routing_checks.py", "deployment_topology_gate.py",
+                     "triton_routing_checks.py", "deployment_topology_gate.py", "topology_diagnostics.py",
                      "node_routing_checks.py", "node_timeout_budget_checks.py", "node_role_checks.py",
                      "mock_node_analyzer.py", "mock_syn_blackhole.py", "syn_capability_check.py",
                      "topology-resources.env", "nginx.ner-proxy.conf", "check_responses_history.py"):

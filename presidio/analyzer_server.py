@@ -431,7 +431,7 @@ async def lifespan(_app: FastAPI):
             o_logit_bias=runtime.get("o_logit_bias", 0.0),
             span_postprocessing=runtime.get("span_postprocessing", "none"),
         )
-    except Exception:
+    except Exception as exc:
         phase = ner_recognizer.failure_phase() or "startup"
         failure_class = ner_recognizer.failure_class() or "startup_failed"
         ANALYZER_FAILURES.labels(reason="ner_startup_failed").inc()
@@ -446,6 +446,7 @@ async def lifespan(_app: FastAPI):
             failure_class=failure_class,
             model=MODEL_ID,
             revision=MODEL_REVISION,
+            **ner_recognizer.startup_failure_details(exc),
         )
         raise RuntimeError(
             "CPU Triton NER is required but failed to load. "

@@ -830,7 +830,7 @@ def test_invalid_local_gate_binding_fails_explicitly(topology_gate, binding):
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("mode,expected", [("mask", 200), ("block", 422)])
 def test_topology_http_failure_keeps_status_without_disclosing_body(topology_module, monkeypatch, api, stream, mode, expected):
-    monkeypatch.setattr(topology_module, "request", lambda *args: (502, "DO_NOT_PRINT_RESPONSE_BODY"))
+    monkeypatch.setattr(topology_module, "request", lambda *args, **kwargs: (502, "DO_NOT_PRINT_RESPONSE_BODY", {}))
     with pytest.raises(topology_module.HTTPStatusFailure) as failure:
         topology_module.assert_request("http://localhost", mode, api, stream, "sk-private-test")
     assert failure.value.details == {"http_status": 502, "expected_status": expected,
@@ -842,7 +842,7 @@ def test_topology_http_failure_keeps_status_without_disclosing_body(topology_mod
 
 @pytest.mark.parametrize("body", ["Not restored", "+79031234567 <PII_1>", "+79031234567 +79031234568"])
 def test_topology_success_status_does_not_weaken_restoration_checks(topology_module, monkeypatch, body):
-    monkeypatch.setattr(topology_module, "request", lambda *args: (200, body))
+    monkeypatch.setattr(topology_module, "request", lambda *args, **kwargs: (200, body, {}))
     with pytest.raises(AssertionError):
         topology_module.assert_request("http://localhost", "mask", "responses", False, "sk-private-test")
 
@@ -891,6 +891,63 @@ def test_topology_failure_evidence_is_private_bounded_and_outlives_cleanup(topol
     assert (directory / "response.body").is_file()
 
 
+def test_startup_report_filters_private_logs_and_old_processes(topology_module, tmp_path, monkeypatch, capsys):
+    gate = make_diagnostic_gate(topology_module, tmp_path, monkeypatch)
+    row = container("presidio-analyzer", "new")
+    row.update(RestartCount=0, NetworkSettings={"Networks": {}})
+    row["State"].update(Running=False, Status="exited", ExitCode=3,
+                        StartedAt="2026-12-16T12:00:01.123456789Z", FinishedAt="2026-12-16T12:00:04Z")
+    gate.last_context = SimpleNamespace(containers=lambda: [row])
+    event = {"event": "presidio_ner_startup_failed", "phase": "triton_loading",
+             "failure_class": "triton_load_failed", "startup_step": "triton_config",
+             "startup_cause": "triton_unavailable", "body": "DO_NOT_PRINT"}
+    logged = "CRITICAL:analyzer:" + json.dumps(event)
+    lines = ["2026-12-16T12:00:01.010Z " + logged,
+             '2026-12-16T12:00:02Z {"event":"presidio_ner_startup_begin"}',
+             "2026-12-16T12:00:03.123456789Z " + logged,
+             "2026-12-16T12:00:03Z DO_NOT_PRINT"]
+    collect = subprocess.CompletedProcess([], 0, stdout=b"", stderr="\n".join(lines).encode())
+    monkeypatch.setattr(topology_module.subprocess, "run", lambda *a, **kw: collect)
+    with pytest.raises(RuntimeError):
+        with gate.step("force-recreate"):
+            raise RuntimeError("DO_NOT_PRINT")
+    gate.capture_failure(RuntimeError("DO_NOT_PRINT"))
+    assert gate.result["steps"][-1]["status"] == "failed"
+    item, = gate.result["diagnostics"]["containers"]
+    assert item["exit_code"] == 3 and item["finished_at"] > item["started_at"]
+    begin, failed = item["startup"]
+    assert begin["event"] == "presidio_ner_startup_begin"
+    assert failed["startup_step"] == "triton_config" and failed["startup_cause"] == "triton_unavailable"
+    assert "DO_NOT_PRINT" not in json.dumps(gate.result) + str(capsys.readouterr())
+    event.update(phase=["DO_NOT_PRINT"], startup_step="DO_NOT_PRINT", startup_cause={})
+    bad = ["2026-12-16T12:00:03Z " + json.dumps(event)]
+    unknown, = topology_module.diagnostics.startup_events(bad, item["started_at"])
+    assert unknown["startup_step"] == unknown["startup_cause"] == "unknown"
+    assert "DO_NOT_PRINT" not in str(unknown)
+    assert not topology_module.diagnostics.startup_events(lines, None)
+
+
+def test_nginx_report_keeps_all_attempts_and_only_generated_ids(topology_module, monkeypatch):
+    diagnostics = topology_module.diagnostics
+    rid = "a" * 32
+    record = (f"2026-12-16T12:00:01Z GATE {rid} chat 200|172.30.0.3:4000, 172.30.0.4:4000|"
+              "502, 200|-, 0.003|-, 0.004|0.021, 0.009")
+    rows = diagnostics.route_events([record] * 100 + [record.replace(rid, "DO_NOT_PRINT"),
+                                    record.replace("chat", "DO_NOT_PRINT")],
+                                    {"172.30.0.3": "a"}, {"172.30.0.4": "b"})
+    assert len(rows) == 32 and rows[-1]["status"] == 200
+    first, second = rows[-1]["attempts"]
+    assert first["peer"] == "removed" and first["status"] == 502 and first["connect_s"] is None
+    assert second["peer"] == "current" and second["header_s"] == 0.004
+    assert "172.30." not in str(rows) and "DO_NOT_PRINT" not in str(rows)
+    monkeypatch.setattr(topology_module, "request", lambda *args, **kwargs: (
+        502, "DO_NOT_PRINT", {"X-Topology-Request-Id": rid, "Authorization": "DO_NOT_PRINT"}))
+    with pytest.raises(topology_module.HTTPStatusFailure) as failed:
+        topology_module.assert_request("http://localhost", "mask", "chat/completions", True, "DO_NOT_PRINT")
+    assert failed.value.details["request_id"] == rows[-1]["request_id"]
+    assert "DO_NOT_PRINT" not in str(failed.value.details)
+
+
 def test_topology_inspection_failure_preserves_http_evidence(topology_module, tmp_path, monkeypatch):
     gate = make_diagnostic_gate(topology_module, tmp_path, monkeypatch)
     gate.last_context = MagicMock()
@@ -908,8 +965,6 @@ def test_topology_captures_before_cleanup_without_masking_original_failure(topol
     gate = make_diagnostic_gate(topology_module, tmp_path, monkeypatch)
     events = []
     failure = topology_module.HTTPStatusFailure(503, 200, "private-body", "/v1/chat/completions")
-    monkeypatch.setitem(sys.modules, "triton_routing_checks", SimpleNamespace(
-        check_no_replay=MagicMock(), check_replica_recovery=MagicMock(), _command_diagnostic=MagicMock()))
     monkeypatch.setattr(topology_module.threading, "Thread", MagicMock())
     monkeypatch.setattr(topology_module, "image_id", lambda image: image)
     monkeypatch.setattr(topology_module, "identities", MagicMock(side_effect=failure))
