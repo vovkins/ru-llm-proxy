@@ -18,12 +18,14 @@ on:
       - "deploy/topologies/**"
       - "nginx/**"
       - "scripts/deployment.py"
+      - "scripts/litellm_pool.py"
       - "scripts/node_config.py"
       - "scripts/node_bundle.py"
       - "tests/test_node_bundle.py"
       - "tests/test_node_role_config.py"
       - "scripts/setup_codex_lb.py"
       - "tests/e2e/deployment_topology_gate.py"
+      - "tests/e2e/litellm_scale_checks.py"
       - "tests/e2e/dynamic_padding_checks.py"
       - "tests/e2e/model_smoke.py"
       - "tests/e2e/ner_integration.py"
@@ -73,12 +75,14 @@ on:
       - "deploy/topologies/**"
       - "nginx/**"
       - "scripts/deployment.py"
+      - "scripts/litellm_pool.py"
       - "scripts/node_config.py"
       - "scripts/node_bundle.py"
       - "tests/test_node_bundle.py"
       - "tests/test_node_role_config.py"
       - "scripts/setup_codex_lb.py"
       - "tests/e2e/deployment_topology_gate.py"
+      - "tests/e2e/litellm_scale_checks.py"
       - "tests/e2e/dynamic_padding_checks.py"
       - "tests/e2e/model_smoke.py"
       - "tests/e2e/ner_integration.py"
@@ -212,6 +216,10 @@ jobs:
       - name: Run real Analyzer proxy flow
         if: matrix.variant == 'standard'
         run: make test-ner-proxy
+
+      - name: Check production LiteLLM scale-down with Docker DNS
+        if: matrix.variant == 'standard'
+        run: python3 tests/e2e/litellm_scale_checks.py
 
       - name: Build LiteLLM for logistic Base64
         if: matrix.variant == 'logistic'

@@ -139,6 +139,7 @@ _NGINX_FILES = {
     "/etc/nginx/node-config/default.conf": "default.conf",
     "/etc/nginx/conf.d/default.conf": "nginx/conf.d/node-runtime.conf",
     "/etc/nginx/conf.d/triton.conf": "nginx/conf.d/triton.conf",
+    "/etc/nginx/conf.d/litellm-readiness.conf": "nginx/conf.d/litellm-readiness.conf",
     "/etc/nginx/nginx.conf": "nginx.conf",
 }
 _NGINX_REASONS = {
@@ -210,13 +211,18 @@ def docker_error(exc, stage, image=None):
                        "Проверьте журнал Docker на этом узле за время запуска.", returncode=status)
 
 
-def validate_nginx(root, directory, image):
+def validate_nginx(root, directory, image, role=None):
     # No application networks, published ports, secrets, or host sysctls.
+    readiness = root / "nginx/conf.d/litellm-readiness.conf"
+    primary_mount = []
+    if role == "primary":
+        primary_mount = ["--mount", f"type=bind,src={readiness},dst=/etc/nginx/conf.d/litellm-readiness.conf,readonly"]
     try:
         subprocess.run(["docker", "run", "--rm", "--pull=never", "--network", "none",
             "--mount", f"type=bind,src={directory},dst=/etc/nginx/node-config,readonly",
             "--mount", f"type=bind,src={root / 'nginx/conf.d/node-runtime.conf'},dst=/etc/nginx/conf.d/default.conf,readonly",
             "--mount", f"type=bind,src={root / 'nginx/conf.d/triton.conf'},dst=/etc/nginx/conf.d/triton.conf,readonly",
+            *primary_mount,
             "--entrypoint", "nginx", image, "-t"], capture_output=True, check=True, timeout=VALIDATION_TIMEOUT)
     except (OSError, subprocess.SubprocessError) as exc:
         raise docker_error(exc, "validation", image) from exc
@@ -263,7 +269,7 @@ def prepare(root, project, role, config, image):
         for name, data in files.items():
             with _file_step("staging", "записать временный файл", name, write=True):
                 (staging / name).write_bytes(data)
-        validate_nginx(root, staging, image)
+        validate_nginx(root, staging, image, role)
         with _file_step("compare", "проверить каталог поколения", directory):
             try:
                 target.stat()
