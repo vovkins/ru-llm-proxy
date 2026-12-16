@@ -1,9 +1,3 @@
-log_format node_attempts escape=json
-    '{"request_id":"$http_x_ru_llm_request_id","field":"$http_x_ru_llm_text_field_index",'
-    '"connection":"$connection","connection_requests":$connection_requests,'
-    '"method":"$request_method","status":$status,"upstream":"$upstream_addr",'
-    '"upstream_status":"$upstream_status","time":"$upstream_response_time"}';
-
 upstream analyzer_instances {
     zone analyzer_instances 64k;
     least_conn;
@@ -25,7 +19,6 @@ server {
 server {
     listen 5001;
     client_max_body_size 25m;
-    access_log /dev/stdout node_attempts;
     allow 127.0.0.1;
     ${SOURCE_RULES}
     deny all;

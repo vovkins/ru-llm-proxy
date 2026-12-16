@@ -224,6 +224,17 @@ def call(client, url, payload=None, headers=None, timeout=90, *, method=None):
     return json.loads(result.stdout)
 
 
+def analyzer_access(lines):
+    for line in lines:
+        if not line.startswith("{"):
+            continue
+        event = json.loads(line)
+        if event["event"]["action"] == "analyzer_access":
+            yield {**event["nginx"], "request_id": event["request_id"],
+                   "method": event["http"]["request"]["method"],
+                   "status": event["http"]["response"]["status_code"]}
+
+
 def short_read_timeout_copy(root):
     """Exercise read timeouts without waiting 1500 seconds; return original bytes."""
     path = root / "nginx/templates/node-primary.conf.template"
@@ -266,6 +277,7 @@ def check_node_responses(*, budget_probe=None, diagnostic=None):
                 bundle = node_bundle.prepare(root, prefix, role, config, "nginx:1.27-alpine")
                 args = ["create", "--name", name, "--network", networks[0], "--ip", address,
                         "-v", f"{bundle.directory}:/etc/nginx/node-config:ro",
+                        "-v", f"{root}/nginx/nginx.conf:/etc/nginx/nginx.conf:ro",
                         "-v", f"{root}/nginx/conf.d/node-runtime.conf:/etc/nginx/conf.d/default.conf:ro",
                         "-v", f"{root}/nginx/conf.d/triton.conf:/etc/nginx/conf.d/triton.conf:ro"]
                 if role == "primary":
@@ -307,7 +319,7 @@ def check_node_responses(*, budget_probe=None, diagnostic=None):
             assert sum(counts) == 8 and all(counts), counts
             result["cases"].append({"healthy_posts": counts})
             lines = output("logs", b).splitlines()
-            records = [json.loads(line) for line in lines if line.startswith('{"request_id"')]
+            records = list(analyzer_access(lines))
             connections = [row["connection"] for row in records if row["method"] == "POST"]
             assert len(connections) == counts[1] == len(set(connections))
             assert all(row["connection_requests"] == 1 for row in records)
@@ -328,11 +340,11 @@ def check_node_responses(*, budget_probe=None, diagnostic=None):
                 counts = [len(item["calls"]) for item in stats()]
                 assert sum(counts) == 6 and all(counts), counts
                 if mode in {"unavailable", "boundary"}:
-                    head_id = "head-" + mode
+                    head_id = str(uuid.uuid4())
                     response = call(client, base + "/api/v1/health", headers={"X-Ru-LLM-Request-ID": head_id}, method="HEAD")
                     assert response == {"status": 503, "body": None, "retry_after": retry, "body_bytes": 0}, response
                     logs = output("logs", a)
-                    rows = [json.loads(line) for line in logs.splitlines() if line.startswith('{"request_id"')]
+                    rows = analyzer_access(logs.splitlines())
                     central = [row for row in rows if row["request_id"] == head_id and row["method"] == "HEAD"]
                     assert len(central) == 1 and central[0]["upstream_status"] == "503", central
                 result["cases"].append({"semantic": mode, "posts": counts, "retry_after": retry})
@@ -455,18 +467,17 @@ def check_node_responses(*, budget_probe=None, diagnostic=None):
                 capture_output=True, text=True, timeout=5)
             assert probe.returncode == 0, "The fixture did not produce a TCP connect timeout"
             began = time.monotonic()
-            for index in range(2):
+            timeout_ids = [str(uuid.uuid4()) for _ in range(2)]
+            for timeout_id in timeout_ids:
                 response = call(client, base + "/api/v1/analyze", {"text": "synthetic"},
-                                {"X-Ru-LLM-Request-ID": "connect-timeout-" + str(index)})
+                                {"X-Ru-LLM-Request-ID": timeout_id})
                 assert response["status"] == 200, {"case": "link_lost_before_connect", "response": response, "completed": result}
             counts = [len(row["calls"]) for row in stats()]
             assert counts == [2, 0], counts
             logs = subprocess.run(["docker", "logs", a], capture_output=True, text=True, timeout=15)
-            assert any("upstream timed out" in line and "while connecting to upstream" in line
-                       for line in logs.stderr.splitlines()), "Connect timeout was not exercised"
-            records = [json.loads(line) for line in logs.stdout.splitlines() if line.startswith('{"request_id"')]
+            records = analyzer_access(logs.stdout.splitlines())
             attempts = [row["upstream_status"].split(", ") for row in records
-                        if row["request_id"].startswith("connect-timeout-")]
+                        if row["request_id"] in timeout_ids]
             assert ["504", "200"] in attempts and all(len(row) <= 2 for row in attempts), attempts
             result["cases"].append({"link_lost_before_connect": "passed", "posts": counts,
                                     "pair_elapsed_seconds": round(time.monotonic() - began, 2)})

@@ -16,7 +16,7 @@ from dkb_corpus_checks import payload_for
 from ner_instruction_checks import _restored_text
 from ner_protocol_checks import native_json_result
 from ner_test_support import IMAGE_TAGS, ROOT, configure_test_ipv4_subnet, image_id, wait_ready
-from node_routing_checks import call, output
+from node_routing_checks import analyzer_access, call, output
 from deployment import Context, DeploymentError
 
 DICTIONARY_SOURCE = "Словарь Тестовый Альфа"
@@ -30,8 +30,7 @@ def replicas(context, service):
 
 def gateway_posts(context):
     gateway, = replicas(context, "nginx")
-    rows = (json.loads(line) for line in output("logs", "--tail", "128", gateway["Id"]).splitlines()
-            if line.startswith('{"request_id"'))
+    rows = analyzer_access(output("logs", "--tail", "128", gateway["Id"]).splitlines())
     return [row for row in rows if row["method"] == "POST"]
 
 
