@@ -806,10 +806,16 @@ def fake_docker(tmp_path, model):
         "with open(os.environ['DOCKER_TRACE'], 'a') as stream: stream.write(json.dumps(sys.argv[1:]) + '\\n')\n" +
         "if 'config' in sys.argv:\n" +
         "    with open(os.environ['DOCKER_MODEL']) as stream: print(stream.read())\n" +
+        "elif sys.argv[1] == 'ps' and os.environ.get('FAKE_DAEMON_DOWN'):\n" +
+        "    sys.exit('Cannot connect to the Docker daemon at unix:///private-sentinel')\n" +
         "elif sys.argv[1] == 'ps':\n" +
         "    if os.environ.get('DOCKER_CONTAINERS'): print('existing-container')\n" +
         "elif sys.argv[1] == 'inspect': print(os.environ['DOCKER_CONTAINERS'])\n" +
-        "elif sys.argv[1] == 'run' and 'nginx' in sys.argv and '-t' in sys.argv: pass\n" +
+        "elif sys.argv[1] == 'run' and 'nginx' in sys.argv and '-t' in sys.argv:\n" +
+        "    if os.environ.get('FAKE_NGINX_ERROR'):\n" +
+        "        print('private-sentinel stdout')\n" +
+        "        print(os.environ['FAKE_NGINX_ERROR'], file=sys.stderr)\n" +
+        "        sys.exit(125)\n" +
         "elif 'pull' not in sys.argv and 'build' not in sys.argv: sys.exit(91)\n")
     script.chmod(0o755)
     env = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
@@ -817,6 +823,64 @@ def fake_docker(tmp_path, model):
     for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "NODE_ROLE", "NODE_CONFIG", "STACK"):
         env.pop(key, None)
     return env, trace
+
+
+@pytest.mark.parametrize("role", ["primary", "compute"])
+@pytest.mark.parametrize("target", ["setup", "up", "restart"])
+def test_make_reports_bundle_failure_before_service_changes(tmp_path, node_file, role, target):
+    # Keep the pointer and generation independent of all other Make invocations.
+    project = "node-config-contract-only"
+    model = {"name": project, "services": {"nginx": {"image": "nginx:1.27-alpine"}}}
+    env, trace = fake_docker(tmp_path, model)
+    env_path = tmp_path / "private-sentinel.env"
+    env_path.write_text("LITELLM_MASTER_KEY=private-sentinel\nLITELLM_SALT_KEY=local\n"
+                        "POSTGRES_PASSWORD=local\nUI_PASSWORD=local\n")
+    env["FAKE_NGINX_ERROR"] = ("docker: Error response from daemon: No such image: nginx:1.27-alpine\n"
+                               "private-sentinel 192.0.2.20")
+    command = ["make", "--no-print-directory", target, "STACK=litellm-presidio",
+               "NODE_ROLE=" + role, "TOPOLOGY=production", "NODE_CONFIG=" + str(node_file),
+               "ENV_FILE=" + str(env_path), "PYTHON_LOCAL=" + sys.executable,
+               "DOCKER_DESKTOP_BIN=" + str(tmp_path)]
+    result = subprocess.run(command, cwd=ROOT, env=env, text=True, capture_output=True)
+    assert result.returncode == 2
+    assert "[NGINX_IMAGE_MISSING]" in result.stderr
+    assert f"role={role} stage=validation" in result.stderr
+    assert "exit=125" in result.stderr and "docker image inspect" in result.stderr
+    for private in ("private-sentinel", "192.0.2.20", "Traceback", str(ROOT), str(tmp_path)):
+        assert private not in result.stdout + result.stderr
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert calls[-1][0] == "run" and calls[-1][-1] == "-t"
+    assert all(not {"stop", "up", "create", "pull", "restart"}.intersection(call) for call in calls)
+    assert not (ROOT / "deploy/generated" / project / role / "current.json").exists()
+
+    env["FAKE_DAEMON_DOWN"] = "1"
+    early = subprocess.run(command, cwd=ROOT, env=env, text=True, capture_output=True)
+    assert early.returncode == 2 and "[NGINX_DOCKER_UNAVAILABLE]" in early.stderr
+    assert "private-sentinel" not in early.stdout + early.stderr
+
+
+def test_unknown_nginx_failure_reports_only_status_and_keeps_installed_bundle(tmp_path, node_file):
+    project, role = "node-config-contract-only", "compute"
+    model = {"name": project, "services": {"nginx": {"image": "private-sentinel"}}}
+    env, _ = fake_docker(tmp_path, model)
+    env.update(STACK="litellm-presidio", TOPOLOGY="production", NODE_ROLE=role, NODE_CONFIG=str(node_file))
+    command = [sys.executable, "-B", "scripts/deployment.py", "setup"]
+    first = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
+    assert first.returncode == 0, first.stderr
+    parent = ROOT / "deploy/generated" / project / role
+    before = {p: p.read_bytes() for p in parent.rglob("*") if p.is_file()}
+    assert parent / "current.json" in before
+    env["FAKE_NGINX_ERROR"] = "private-sentinel\n192.0.2.20\n" + "x" * 12000
+    failed = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
+    assert failed.returncode == 2 and not failed.stdout
+    assert "[NGINX_VALIDATION_FAILED]" in failed.stderr and "exit=125" in failed.stderr
+    assert len(failed.stderr) < 512 and "current.json" in failed.stderr
+    for private in ("private-sentinel", "192.0.2.20", "Traceback", str(ROOT), str(tmp_path)):
+        assert private not in failed.stderr
+    assert before == {p: p.read_bytes() for p in parent.rglob("*") if p.is_file()}
+    del env["FAKE_NGINX_ERROR"]
+    retry = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
+    assert retry.returncode == 0 and retry.stdout == first.stdout and not retry.stderr
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Compose CLI not installed")

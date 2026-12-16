@@ -1,5 +1,6 @@
 """Immutable node configuration, fail-closed publication and network contracts."""
 
+import errno
 import importlib.util
 import json
 from pathlib import Path
@@ -62,13 +63,41 @@ def test_failed_validation_preserves_current_pointer_and_all_old_bytes(root, mon
     pointer = (parent / "current.json").read_bytes()
     files = {p.name: p.read_bytes() for p in old.directory.iterdir()}
     def fail(*_):
-        raise bundle.BundleError("synthetic syntax failure")
+        raise bundle.BundleError("NGINX_CONFIG_INVALID", "validation", "synthetic syntax failure", "check file")
     monkeypatch.setattr(bundle, "validate_nginx", fail)
     with pytest.raises(bundle.BundleError):
         bundle.prepare(root, "node-test", "primary", config("192.0.2.21"), "image")
     assert (parent / "current.json").read_bytes() == pointer
     assert {p.name: p.read_bytes() for p in old.directory.iterdir()} == files
     assert sorted(p.name for p in parent.iterdir()) == sorted([old.digest, "current.json"])
+
+
+@pytest.mark.parametrize("role", ["primary", "compute"])
+def test_retry_distinguishes_write_access_and_relocated_mounts(root, monkeypatch, role):
+    old = bundle.prepare(root, "node-test", role, config(), "image")
+    pointer = old.directory.parent / "current.json"
+    original = pointer.read_bytes()
+    with monkeypatch.context() as patch:
+        def denied(*args, **kwargs):
+            raise PermissionError(errno.EACCES, "private-sentinel", "/private-sentinel")
+        patch.setattr(bundle.tempfile, "TemporaryDirectory", denied)
+        with pytest.raises(bundle.BundleError) as failure:
+            bundle.prepare(root, "node-test", role, config(), "image")
+        assert failure.value.code == "NGINX_WRITE_DENIED"
+        assert "EACCES" in str(failure.value) and "errno=13" in str(failure.value)
+        assert "private-sentinel" not in str(failure.value)
+    moved = root / "private-sentinel"
+    for name in ("nginx", "deploy"):
+        shutil.copytree(root / name, moved / name)
+    for operation in (lambda: bundle.prepare(moved, "node-test", role, config(), "image"),
+                      lambda: bundle.load(moved, "node-test", role)):
+        with pytest.raises(bundle.BundleError) as failure:
+            operation()
+        assert failure.value.code == "NGINX_BUNDLE_MISMATCH"
+        assert "compose.json" in str(failure.value) and "пути монтирования" in str(failure.value)
+        assert str(root) not in str(failure.value)
+    assert (moved / pointer.relative_to(root)).read_bytes() == pointer.read_bytes() == original
+    assert bundle.prepare(root, "node-test", role, config(), "image") == old
 
 
 @pytest.mark.parametrize("address", ["ner-b.internal", "[2001:db8::20]", "127.0.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255"])
@@ -240,3 +269,135 @@ def test_short_read_timeout_changes_only_the_temporary_central_post(root, monkey
         short_read_timeout_copy(root)
     (root / "nginx/templates/node-primary.conf.template").write_bytes(normal)
     assert bundle.render(root, "primary", config()) == primary
+
+
+@pytest.mark.parametrize("role", ["primary", "compute"])
+def test_readiness_mount_on_primary_only(tmp_path, monkeypatch, role):
+    calls = []
+    monkeypatch.setattr(bundle.subprocess, "run", lambda command, **kw: calls.append(command))
+    bundle.validate_nginx(tmp_path, tmp_path, "nginx", role)
+    assert any(arg.endswith("dst=/etc/nginx/conf.d/litellm-readiness.conf,readonly")
+               for arg in calls[0]) == (role == "primary")
+
+
+@pytest.mark.parametrize("stderr,code,detail", [
+    (b"docker: Error response from daemon: No such image: private-sentinel",
+     "NGINX_IMAGE_MISSING", "docker image ls"),
+    (b"invalid mount config for type bind: bind source path does not exist: /private-sentinel",
+     "NGINX_MOUNT_FAILED", "triton.conf"),
+    (b"permission denied while trying to connect to the Docker API at /private-sentinel",
+     "NGINX_DOCKER_UNAVAILABLE", "docker info"),
+    (b'nginx: [emerg] unknown directive "private-sentinel" in /etc/nginx/node-config/default.conf:17\n'
+     b"nginx: configuration file /etc/nginx/nginx.conf test failed",
+     "NGINX_CONFIG_INVALID", "default.conf:17"),
+    (b'nginx: [emerg] invalid parameter "private-sentinel" in /etc/nginx/conf.d/triton.conf:3',
+     "NGINX_CONFIG_INVALID", "triton.conf:3"),
+    (b'nginx: [emerg] host not found in upstream "192.0.2.20" in /private-sentinel:42',
+     "NGINX_CONFIG_INVALID", "upstream"),
+    (b"\xff\nprivate-sentinel\n" + b"x" * 16000, "NGINX_VALIDATION_FAILED", "Docker"),
+    (b"", "NGINX_VALIDATION_FAILED", "Docker"),
+])
+def test_validation_classifies_only_safe_facts(tmp_path, monkeypatch, stderr, code, detail):
+    def run(command, **kwargs):
+        assert command[:6] == ["docker", "run", "--rm", "--pull=never", "--network", "none"]
+        assert command[-4:] == ["--entrypoint", "nginx", "private-sentinel", "-t"]
+        assert sum(arg.endswith(",readonly") for arg in command) == 3
+        assert kwargs["timeout"] == 30 and kwargs["capture_output"] and kwargs["check"]
+        raise bundle.subprocess.CalledProcessError(125, command, output=b"private-sentinel", stderr=stderr)
+    monkeypatch.setattr(bundle.subprocess, "run", run)
+    with pytest.raises(bundle.BundleError) as caught:
+        bundle.validate_nginx(tmp_path, tmp_path, "private-sentinel")
+    error = caught.value
+    diagnostic = error.diagnostic("compute")
+    assert error.code == code and detail in diagnostic and "exit=125" in diagnostic
+    assert len(diagnostic) < 512 and "private-sentinel" not in diagnostic
+    assert "192.0.2.20" not in diagnostic and str(tmp_path) not in diagnostic
+    assert isinstance(error.__cause__, bundle.subprocess.CalledProcessError)
+
+
+@pytest.mark.parametrize("failure,code,detail", [
+    (FileNotFoundError(errno.ENOENT, "private-sentinel"), "NGINX_DOCKER_UNAVAILABLE", "ENOENT"),
+    (bundle.subprocess.TimeoutExpired("private-sentinel", 30, stderr=b"private-sentinel"),
+     "NGINX_VALIDATION_TIMEOUT", "30 с"),
+])
+def test_docker_start_failure_never_publishes(tmp_path, monkeypatch, failure, code, detail):
+    shutil.copytree(ROOT / "nginx", tmp_path / "nginx")
+    def fail(*args, **kwargs):
+        raise failure
+    monkeypatch.setattr(bundle.subprocess, "run", fail)
+    with pytest.raises(bundle.BundleError) as caught:
+        bundle.prepare(tmp_path, "node-test", "primary", config(), "image")
+    assert caught.value.code == code and detail in str(caught.value)
+    assert "private-sentinel" not in str(caught.value)
+    assert not list(bundle.location(tmp_path, "node-test", "primary").iterdir())
+
+
+@pytest.mark.parametrize("operation,errnum,code,stage", [
+    ("write_bytes", errno.EROFS, "NGINX_READ_ONLY_FS", "staging"),
+    ("copy2", errno.ENOSPC, "NGINX_DISK_FULL", "copy"),
+    ("mkstemp", errno.EPERM, "NGINX_WRITE_DENIED", "publish"),
+    ("replace", errno.EIO, "NGINX_PUBLISH_FAILED", "publish"),
+])
+def test_failed_install_keeps_generation_and_allows_retry(root, monkeypatch, operation, errnum, code, stage):
+    old = bundle.prepare(root, "node-test", "compute", config(), "image")
+    parent = old.directory.parent
+    before = {file: file.read_bytes() for file in parent.rglob("*") if file.is_file()}
+    owner = {"write_bytes": Path, "copy2": shutil, "mkstemp": bundle.tempfile, "replace": bundle.os}
+    new = config("192.0.2.21")
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            if operation == "copy2":
+                args[1].write_bytes(b"incomplete")
+            raise OSError(errnum, "private-sentinel", "/private-sentinel")
+        patch.setattr(owner[operation], operation, fail)
+        with pytest.raises(bundle.BundleError) as caught:
+            bundle.prepare(root, "node-test", "compute", new, "image")
+        error = caught.value
+        assert (error.code, error.stage, error.errno) == (code, stage, errnum)
+        assert "private-sentinel" not in str(error)
+        assert error.resource == ("current.json" if stage == "publish" else "default.conf")
+    assert all(file.read_bytes() == data for file, data in before.items())
+    assert not list(parent.glob(".*"))
+    assert bundle.load(root, "node-test", "compute") == old
+    installed = bundle.prepare(root, "node-test", "compute", new, "image")
+    assert installed != old and bundle.load(root, "node-test", "compute") == installed
+
+
+@pytest.mark.parametrize("name", ["default.conf", "metadata.json", "compose.json"])
+def test_compare_distinguishes_missing_and_changed_files(root, name):
+    installed = bundle.prepare(root, "node-test", "primary", config(), "image")
+    path = installed.directory / name
+    data = path.read_bytes()
+    path.unlink()
+    with pytest.raises(bundle.BundleError) as missing:
+        bundle.prepare(root, "node-test", "primary", config(), "image")
+    assert missing.value.code == "NGINX_BUNDLE_MISSING" and missing.value.resource == name
+    path.write_bytes(data + b"\n")
+    with pytest.raises(bundle.BundleError) as changed:
+        bundle.prepare(root, "node-test", "primary", config(), "image")
+    assert changed.value.code == "NGINX_BUNDLE_MISMATCH" and changed.value.resource == name
+    assert "пути монтирования" not in str(changed.value)
+    assert path.read_bytes() == data + b"\n"
+
+
+def test_missing_template_and_unreadable_pointer_name_only_logical_files(root, monkeypatch):
+    deployment, context, _ = context_at(root, monkeypatch)
+    installed = bundle.prepare(root, "node-test", "compute", config(), "image")
+    (root / "nginx/templates/node-compute.conf.template").unlink()
+    with pytest.raises(deployment.DeploymentError) as missing:
+        context.prepare_runtime()
+    assert "NGINX_TEMPLATE_MISSING" in str(missing.value) and "node-compute.conf.template" in str(missing.value)
+    assert str(root) not in str(missing.value)
+    pointer = installed.directory.parent / "current.json"
+    pointer.write_bytes(b"\xffprivate-sentinel")
+    with pytest.raises(deployment.DeploymentError) as damaged:
+        context.load_runtime()
+    assert "NGINX_BUNDLE_CORRUPTED" in str(damaged.value) and "current.json" in str(damaged.value)
+    assert "private-sentinel" not in str(damaged.value)
+    def deny(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "private-sentinel")
+    monkeypatch.setattr(Path, "read_text", deny)
+    with pytest.raises(deployment.DeploymentError) as denied:
+        context.load_runtime()
+    assert "NGINX_READ_DENIED" in str(denied.value) and "private-sentinel" not in str(denied.value)
+    assert context._bundle is None

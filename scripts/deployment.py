@@ -17,6 +17,7 @@ from pathlib import Path
 from setup_codex_lb import update_env_value
 from node_config import NodeConfigurationError, load_node_configuration
 import node_bundle
+import litellm_pool
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -185,7 +186,9 @@ class Context:
                 config = load_node_configuration(self.node_config_path)
                 node_bundle.endpoint(config)
                 self._node_config = config
-            except (NodeConfigurationError, node_bundle.BundleError) as error:
+            except node_bundle.BundleError as error:
+                raise DeploymentError(error.diagnostic(self.node_role)) from error
+            except NodeConfigurationError as error:
                 raise DeploymentError(str(error)) from None
         return self._node_config
 
@@ -259,29 +262,42 @@ class Context:
         try:
             self._bundle = node_bundle.prepare(ROOT, model["name"], self.node_role,
                                                config, model["services"]["nginx"]["image"])
-        except (node_bundle.BundleError, OSError, subprocess.SubprocessError) as error:
-            raise DeploymentError("Не удалось подготовить bundle Nginx; действующий комплект не применяется заново") from error
+        except node_bundle.BundleError as error:
+            raise DeploymentError(f"{error.diagnostic(self.node_role)}\nУказатель current.json не изменён.") from error
         self._model = None
 
     def load_runtime(self, validate_current=False):
         if self.node_role is None or self._bundle is not None:
             return
         project = self.model["name"]
-        if not (node_bundle.location(ROOT, project, self.node_role) / "current.json").exists():
-            return
         try:
-            self._bundle = node_bundle.load(ROOT, project, self.node_role)
+            installed = node_bundle.load(ROOT, project, self.node_role, optional=True)
+            if installed is None:
+                return
             if validate_current:
                 config = self.node_config
                 expected = node_bundle.payload(self.node_role, project, config,
                     node_bundle.render(ROOT, self.node_role, config))
-                if node_bundle.checksum(expected) != self._bundle.digest:
-                    raise node_bundle.BundleError("NODE_CONFIG или шаблон изменён; примените setup/up с текущим комплектом")
+                if node_bundle.checksum(expected) != installed.digest:
+                    raise node_bundle.BundleError("NGINX_BUNDLE_MISMATCH", "compare",
+                        "NODE_CONFIG или шаблон изменён", "Проверьте настройки роли и выполните setup/up.")
         except node_bundle.BundleError as error:
-            raise DeploymentError(str(error)) from None
+            raise DeploymentError(error.diagnostic(self.node_role)) from error
+        self._bundle = installed
         self._model = None
 
+    def _docker_query(self, command, stage, **kwargs):
+        # Role checks run before bundle validation. Docker errors here can also
+        # include private paths, container IDs or the complete Compose command.
+        try:
+            return subprocess.check_output(command, text=True, errors="replace", stderr=subprocess.PIPE, **kwargs)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            error = node_bundle.docker_error(exc, stage)
+            raise DeploymentError(error.diagnostic(self.node_role)) from exc
+
     def compose(self, *args, capture=False):
+        if self.node_role and capture and args[:1] == ("config",):
+            return self._docker_query(self.command + list(args), "compose", env=self.environment, cwd=ROOT)
         result = subprocess.run(self.command + list(args), env=self.environment, cwd=ROOT, text=True, capture_output=capture)
         if result.returncode:
             # Do not relay config output or environment values containing credentials.
@@ -294,15 +310,27 @@ class Context:
             self._model = json.loads(self.compose("config", "--format", "json", capture=True))
         return self._model
 
-    def container_ids(self):
-        output = subprocess.check_output(["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={self.model['name']}", "--filter", "label=com.docker.compose.oneoff=False"], text=True)
+    def _container_query(self, command, stage, deadline):
+        options = {}
+        if deadline is not None:
+            options["timeout"] = max(0, deadline - time.monotonic())
+        if self.node_role:
+            return self._docker_query(command, stage, **options)
+        return subprocess.check_output(command, text=True, **options)
+
+    def container_ids(self, deadline=None):
+        command = ["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={self.model['name']}",
+                   "--filter", "label=com.docker.compose.oneoff=False"]
+        output = self._container_query(command, "ps", deadline)
         return output.split()
 
-    def containers(self):
-        ids = self.container_ids()
+    def containers(self, deadline=None):
+        ids = self.container_ids(deadline)
         if not ids:
             return []
-        return json.loads(subprocess.check_output(["docker", "inspect", *ids], text=True))
+        command = ["docker", "inspect", *ids]
+        output = self._container_query(command, "inspect", deadline)
+        return json.loads(output)
 
     def guard(self, operation):
         if operation not in {"preflight", "mutation", "switch"}:
@@ -685,6 +713,14 @@ class Context:
             self.compose("up", "-d", "--no-build", "--no-deps", *flags, "--scale", f"litellm={count}", "litellm")
             self.health(timeout, {"litellm": count})
             flags = []
+        previous_lite = sum(1 for item in serving if item["State"]["Running"] and
+                            item["Config"]["Labels"].get("com.docker.compose.service") == "litellm")
+        desired_lite = self.counts.get("litellm")
+        if self.topology == "production" and desired_lite and previous_lite > desired_lite:
+            try:
+                timeout = litellm_pool.wait_for_pool(self.containers, previous_lite, desired_lite, timeout)
+            except TimeoutError as error:
+                raise DeploymentError(f"Nginx: не подтверждён состав LiteLLM после уменьшения пула ({error})") from error
         self.health(timeout)
 
     def start_counts(self, previous, service):
