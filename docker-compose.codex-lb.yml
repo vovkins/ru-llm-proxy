@@ -14,6 +14,7 @@ services:
       - ./litellm-config.codex-lb.yaml:/app/config.yaml:ro
     environment:
       - CODEX_LB_API_KEY=${CODEX_LB_API_KEY:?Set CODEX_LB_API_KEY}
+      - CODEX_LB_BASE_URL=http://codex-lb:2455/v1
     depends_on:
       codex-lb:
         condition: service_healthy
