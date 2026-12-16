@@ -446,6 +446,136 @@ sum(rate(ru_final_payload_leak_check_blocked_total[5m])) > 0
 
 ## Структурированные журналы
 
+### Как найти запрос
+
+Скопируйте `X-Ru-Llm-Proxy-Request-Id` из HTTP-ответа, включая ошибку или
+начало SSE. LiteLLM создаёт UUID v4 до аутентификации и проверки тела,
+заменяет все входные `x-litellm-call-id` и хранит UUID в контексте запроса.
+Клиентские `metadata`, `trace_id` и `session_id` не задают этот UUID.
+У основного вызова он совпадает с `x-litellm-call-id`. Для сопоставления
+со штатной записью SpendLogs используйте **`metadata.litellm_call_id`**:
+у успешного ответа первичный ключ `request_id` строки может быть ID ответа
+провайдера. До вызова модели записи может не быть.
+
+```bash
+docker compose logs --no-log-prefix --no-color litellm nginx presidio-analyzer |
+  jq -c --arg id '95465418-b654-4fc7-a829-6df41b13af90' 'select(.request_id == $id)'
+```
+
+Сначала проверьте `gateway_request_completed`: `http.response.status_code`
+показывает отправленный HTTP-статус, `gateway.stream` — началась ли выдача SSE,
+`gateway.outcome` — итог обработки. HTTP 200 совместим с `incomplete`,
+`upstream_failure`, `post_call_failure`, `client_disconnected` и `cancelled`.
+При обрыве до отправки заголовков статуса может не быть.
+`gateway.deployment_attempts` считает вызовы хука развёртывания LiteLLM,
+включая повторы; внутренние повторы SDK он не видит. На DEBUG каждой такой
+попытке соответствует `gateway_deployment_attempt` с `gateway.attempt`.
+Событие `gateway_guardrail_audit` описывает отдельное решение защиты:
+для нескольких guardrails решений может быть несколько. Различайте
+`guardrail.mode=pre_call` и отказ при восстановлении `post_call`.
+
+Входной Nginx берёт UUID из ответа LiteLLM. При отсутствии ответа, например
+при локальном 413, используется собственный 32-значный `$request_id`.
+На внутренних маршрутах `analyzer_access` и `triton_access` принимается
+только UUID v4. В A+B порядок `nginx.upstream`, `nginx.upstream_status` и
+`nginx.time` соответствует порядку попыток; `"502, 200"` — успешное переключение.
+У Analyzer различайте поля по `analyzer.text_field_index`, в Nginx — по `nginx.field`.
+Для Triton UUID передаётся также как `id` HTTP V2 infer. Для внутреннего
+маршрута codex-lb — как `x-request-id`; отправка отмечена `codex_lb_request`.
+Нативные записи этих процессов могут не содержать ID. Для поиска отдельного
+инференса используйте `triton_access`, а не строку запуска модели.
+
+### Настройки и переход на схему 1.0
+
+| Переменная | По умолчанию | Действие |
+| --- | --- | --- |
+| `LOG_FORMAT` | `json` | Один объект NDJSON на строку; `text` — локальное чтение без JSON-парсера |
+| `LOG_LEVEL` | `INFO` | Порог `DEBUG`, `INFO`, `WARNING`, `ERROR` или `CRITICAL` |
+| `LOG_MAX_EVENT_BYTES` | `8192` | Предел UTF-8 без разделителя строки для Python, включая адаптеры; диапазон 512–1048576 |
+| `AUDIT_LOG_ENABLED` | `true` | `gateway_guardrail_audit` независимо от порога; `false` выключает только этот аудит процесса |
+
+После изменения пересоздайте затронутые контейнеры, на A+B — на обоих узлах.
+При сокращении удаляются необязательные детали, остаются базовые поля,
+`request_id` и `truncated: true`. Очередь Python ограничена 512 событиями
+на обработчик; при заполнении или отказе записи возможна потеря событий.
+Уровень аудита не гарантирует доставку при сбое. Ротация, хранение и лимиты
+суммарного объёма — ответственность инфраструктуры.
+
+Штатный `--log_config` и обработчики Uvicorn используют единый форматтер.
+Произвольные сообщения библиотек заменяются классификацией источника и уровня,
+прямой вывод дочерних программ, включая Prisma, изолирован. У Triton и codex-lb
+адаптер запуска учитывает также миграции: `vendor_log` не содержит исходной
+строки или стека. У Nginx фиксированный access-формат без URI, IP клиента и
+User-Agent; `LOG_MAX_EVENT_BYTES` к нему не применяется. Вместо сырого
+текста сетевых ошибок используйте статусы попыток. Для проверки конфигурации
+есть `application_start_failed`. Redis и PostgreSQL имеют собственные журналы.
+
+При обновлении переключите читателей и индекс одновременно: старое строковое
+`event` несовместимо с объектом. Двойной записи нет. Ниже точки обозначают
+вложенные поля. Обязательные поля: `@timestamp` (UTC RFC 3339, `date`),
+`schema_version`, `service.name`, `log.level`, `event.action` (`keyword`)
+и `message` (`text`). ID запроса — `keyword`, `truncated` — `boolean`.
+
+| Раньше | Теперь | Тип / смысл |
+| --- | --- | --- |
+| `event` | `event.action` | `keyword`, название события |
+| `latency_ms`, `duration_ms` | `event.duration` | `long`, наносекунды; для мс делите на 1 000 000 |
+| `status`, `guardrail_mode`, `block_reason` аудита | `guardrail.status`, `guardrail.mode`, `guardrail.reason` | `keyword` |
+| `error_type`, `error_code` | `error.type`, `error.code` | `keyword`, без текста исключения |
+| `redaction_count`, `entity_counts` | `guardrail.redaction_count`, `guardrail.entity_counts` | целое, объект счётчиков |
+| `outcome`, `capacity`, `text_field_index` Analyzer | `analyzer.outcome`, `analyzer.capacity`, `analyzer.text_field_index` | строка, объект, целое |
+| `method`, `status` Nginx | `http.request.method`, `http.response.status_code` | `keyword`, `integer` |
+| `upstream_status`, `field` | `nginx.upstream_status`, `nginx.field` | строки |
+| Произвольные `model`, имена политик и ID словарей | Не экспортируются | Не подставляйте пользовательские строки в индекс |
+
+### Vector, Elasticsearch и Kibana
+
+Сборщик можно заменить без изменения приложений. Эталон для Vector 0.49.0:
+[источник и доставка](../monitoring/vector-kubernetes.yaml) +
+[преобразование](../monitoring/vector-transform.yaml). Укажите адрес
+`ELASTICSEARCH_URL` и отберите только Pod приложений с меткой
+`app.kubernetes.io/part-of=ru-llm-proxy`. Проверьте имена исключённых контейнеров.
+`kubernetes_logs` снимает оболочку CRI и объединяет частичные строки до разбора
+`parse_json(.message)`. В `kubernetes` попадают только `namespace`, `pod`,
+`container`, `node`. Остаточные фрагменты, текст и неизвестная схема заменяются
+`invalid_container_event` без исходного содержимого. Штатные события не требуют
+регулярных выражений. `LOG_FORMAT=text` не предназначен для этой цепочки.
+
+```bash
+export ELASTICSEARCH_URL=http://127.0.0.1:9200
+vector validate --no-environment monitoring/vector-*.yaml
+curl -fsS -X PUT "$ELASTICSEARCH_URL/_index_template/ru-llm" \
+  -H 'Content-Type: application/json' --data-binary @monitoring/index-template.json
+vector -c monitoring/vector-kubernetes.yaml -c monitoring/vector-transform.yaml
+```
+
+Установите [шаблон](../monitoring/index-template.json) до первой записи
+в `ru-llm-v1-*`. `dynamic: false` оставляет дополнительные поля в `_source`
+без автоматического расширения mapping. Создайте в Kibana представление
+`ru-llm-v1-*` с полем времени `@timestamp`. Примеры KQL для Discover:
+
+```text
+request_id: "95465418-b654-4fc7-a829-6df41b13af90"
+service.name: "presidio-analyzer" AND log.level: "ERROR"
+event.action: "gateway_guardrail_audit" AND guardrail.status: "blocked"
+http.response.status_code: 503
+http.response.status_code: 200 AND gateway.stream: true AND NOT gateway.outcome: "success"
+truncated: true
+event.action: "invalid_container_event"
+```
+
+Локально `make test-logging` запускает pytest с pytest-asyncio и измеряет CPU
+и байты трёх событий на синтетический запрос, без сети и записи в Docker.
+`make test-logging-e2e` проверяет LiteLLM и Nginx с тестовым провайдером.
+`make test-logging-vector` подаёт в Vector корректные и повреждённые записи
+после CRI. `make test-logging-elk` дополнительно запускает Elasticsearch и
+Kibana 8.17.3 на случайных loopback-портах, проверяет готовность Kibana,
+устанавливает шаблон, индексирует результат Vector через REST, ищет по UUID
+и удаляет окружение. Для двух последних целей нужен `vector` в PATH или
+`VECTOR=/путь/к/vector`. Для контейнерных проверок нужен Docker Compose.
+
+### События защиты
+
 Перед анализом шлюз пишет `gateway_guardrail_request_shape`. Событие содержит
 только форму запроса: `call_type`, вид нагрузки, признак потоковой передачи,
 количество сообщений, элементов `input`, определений инструментов и текстовых
@@ -462,9 +592,10 @@ sum(rate(ru_final_payload_leak_check_blocked_total[5m])) > 0
 политик. Имена файлов и их содержимое в события не включаются.
 
 Основной итоговый контракт решения на уровне шлюза — `gateway_guardrail_audit`.
-Он содержит `request_id`, `model`, `status`, `latency_ms`, `guardrail_mode`,
-`call_type`, `policy_mode`, `policy_result`, `redaction_count`, `entity_counts`,
-а при ошибке — `block_reason`, `error_code` и ограниченные правила/категории.
+Он содержит `request_id`, `event.duration`, `guardrail.status`, `guardrail.mode`,
+а также поля `call_type`, `policy_mode`, `policy_result`, `redaction_count`,
+`entity_counts` внутри `guardrail`. При отказе проверяйте `guardrail.reason`,
+`error.code` и разрешённые правила.
 
 В поставляемом образе LiteLLM откройте **Logs → запрос → Evaluation Details**
 и раскройте нужную pre-call или post-call карточку `ru-llm-proxy`. При
