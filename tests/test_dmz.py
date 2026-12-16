@@ -2,6 +2,8 @@
 import io
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -23,6 +25,22 @@ import dmz_transfer as transfer
 def config():
     values = (ROOT / "deploy/dmz.env.example").read_text().splitlines()
     return dict(line.split("=", 1) for line in values if line and not line.startswith("#"))
+
+
+def test_documented_c_files_run_without_a_checkout(tmp_path):
+    doc = (ROOT / "docs/dmz.md").read_text()
+    archive = next(line for line in doc.splitlines() if line.startswith("git archive "))
+    for path in shlex.split(archive)[5:]:
+        assert not Path(path).is_absolute() and ".." not in Path(path).parts
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, tmp_path / path)
+    values = config()
+    values["DMZ_TRANSFER_DIR"] = str(tmp_path / "exchange")
+    values.update({key: "sha256:" + "0"*64 for key in server.IMAGES})
+    (tmp_path / ".env.dmz").write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+    result = subprocess.run(["make", "dmz", "ACTION=invalid"], cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode != 0 and "prepare" in result.stderr and "import" in result.stderr
+    assert not (tmp_path / "deploy/generated/dmz/db.password").exists()
 
 
 def test_dmz_model_has_no_public_db_pool_or_credentials():
@@ -219,3 +237,38 @@ def test_return_volumes_do_not_reuse_original_pair(tmp_path, monkeypatch):
     model = primary.Context(stack="litellm-presidio-codex-lb", env_file=str(env)).model
     for volume in ("codex-lb-data", "codex-lb-pgdata"):
         assert model["volumes"][volume]["name"].startswith("dmz-restore-test_returned_" + "a"*32)
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_synthetic_smoke_requires_a_completed_stream(complete):
+    class Response(io.BytesIO):
+        status = 200
+
+    opener = Mock()
+    delta = b'data: {"type":"response.output_text.delta","delta":"ready"}\n\n'
+    done = b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+    opener.open.side_effect = [
+        Response(b'{"id":"r1","output":[{}],"status":"completed"}'),
+        Response(delta + (done if complete else b""))]
+    if complete:
+        primary.smoke_dialog(opener, "http://127.0.0.1:4000/v1/responses", "test")
+    else:
+        with pytest.raises(common.Stop):
+            primary.smoke_dialog(opener, "http://127.0.0.1:4000/v1/responses", "test")
+    one, two = [json.loads(call.args[0].data) for call in opener.open.call_args_list]
+    assert one["prompt_cache_key"] == two["prompt_cache_key"] and two["previous_response_id"] == "r1"
+
+
+def test_interrupted_restore_requires_the_same_package(tmp_path):
+    stack = fake_pool(tmp_path)
+    digest = transfer.export_pool(stack, "to-c")
+    stack.journal.phase = "restoring"
+    stack.journal.info.update(digest="0" * 64)
+    with pytest.raises(common.Stop, match="тот же архив"):
+        transfer.restore_pool(stack, "to-c", digest)
+    stack.fresh_destination.assert_not_called()
+    stack.journal.info.update(digest=digest)
+    stack.sql.return_value = "1"
+    with pytest.raises(common.Stop, match="не пуста"):
+        transfer.restore_pool(stack, "to-c", digest)
+    stack.fresh_destination.assert_called_once()

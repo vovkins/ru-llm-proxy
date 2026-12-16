@@ -1,0 +1,49 @@
+name: DMZ rehearsal
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/dmz.yml'
+      - 'scripts/dmz*.py'
+      - 'scripts/deployment.py'
+      - 'deploy/dmz*.example'
+      - 'docker-compose.dmz.yml'
+      - 'docker-compose.remote.yml'
+      - 'docker-compose.returned.yml'
+      - 'docker-compose.codex-lb.yml'
+      - 'codex-lb/Dockerfile'
+      - 'nginx/templates/dmz.conf.template'
+      - 'tests/e2e/dmz_lab.py'
+      - 'docs/dmz.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dmz-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Prepare the three existing images on the build host
+        run: |
+          docker build -f codex-lb/Dockerfile -t dmz-codex-lb:1.24.0 .
+          docker pull nginx:1.27-alpine
+          pg=postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+          docker pull "$pg"
+          docker image tag "$pg" dmz-postgres:16
+      - name: Rehearse manual save and load, preserving image identities
+        run: |
+          images=(dmz-codex-lb:1.24.0 nginx:1.27-alpine dmz-postgres:16)
+          docker image inspect --format '{{.Id}}' "${images[@]}" > "$RUNNER_TEMP/ids"
+          docker image save -o "$RUNNER_TEMP/images.tar" "${images[@]}"
+          docker image rm "${images[@]}"
+          docker image load -i "$RUNNER_TEMP/images.tar"
+          docker image inspect --format '{{.Id}}' "${images[@]}" | diff "$RUNNER_TEMP/ids" -
+      - name: Check the documented C files and transfer both ways on internal networks
+        env:
+          LAB_POOL_IMAGE: dmz-codex-lb:1.24.0
+          LAB_DB_IMAGE: dmz-postgres:16
+          LAB_CHECK_BUNDLE: '1'
+        run: python3 tests/e2e/dmz_lab.py

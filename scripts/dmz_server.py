@@ -89,10 +89,23 @@ class Server(Stack):
         self.env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_CONFIG")}
         self.env.update(self.config)
         secret = STATE / "db.password"
-        if not secret.exists() and self.journal.phase == "new":
-            write(secret, secrets.token_urlsafe(36))
-        self.env["DMZ_DB_PASSWORD"] = secret.read_text()
+        if not secret.exists():
+            require(self.journal.phase == "new", "Утрачен локальный пароль БД. Восстановите состояние C")
+            self.env["DMZ_DB_PASSWORD"] = secrets.token_urlsafe(36)
+        else:
+            self.env["DMZ_DB_PASSWORD"] = secret.read_text()
         require(re.fullmatch("[a-zA-Z0-9_-]{48}", self.env["DMZ_DB_PASSWORD"]), "Проверьте локальный пароль БД")
+        if self.journal.info.get("generation"):
+            self.env["CODEX_LB_RESTORE_ID"] = self.journal.info["generation"]
+            self.command.extend(["-f", "docker-compose.returned.yml"])
+
+    def fresh_destination(self):
+        confirm("Предыдущая попытка не завершена. Сохранить тома и повторить в новых?")
+        self.compose("rm", "--stop", "--force", DB)
+        if not self.journal.info.get("generation"):
+            self.command.extend(["-f", "docker-compose.returned.yml"])
+        self.journal.save("restoring", generation=secrets.token_hex(16))
+        self.env["CODEX_LB_RESTORE_ID"] = self.journal.info["generation"]
 
     def validate(self):
         check_tls(self.config)
@@ -113,43 +126,37 @@ class Server(Stack):
         self.journal.expect("new", "preparing", "prepared")
         self.validate()
         require(not self.ids(POOL, True) and not self.ids(DB, True), "На C уже есть пул или БД")
-        for volume in ("codex-lb-data", "codex-lb-pgdata"):
-            name = self.project + "_" + volume
-            require(not run("docker", "volume", "ls", "-q", "--filter", "name=^" + name + "$"),
-                    "Уже существуют тома C, автоматическое использование запрещено")
         if self.journal.phase == "new":
+            for volume in ("codex-lb-data", "codex-lb-pgdata"):
+                name = self.project + "_" + volume
+                require(not run("docker", "volume", "ls", "-q", "--filter", "name=^" + name + "$"),
+                        "Уже существуют тома C, автоматическое использование запрещено")
             require(not self.ids("nginx", True) and not self.ids("probe", True), "Имя проекта C уже занято")
+            write(STATE / "db.password", self.env["DMZ_DB_PASSWORD"])
         info = json.loads(run("docker", "info", "--format", '{"cpus":{{.NCPU}},"memory":{{.MemTotal}}}'))
         print("CPU:", info["cpus"], "RAM MiB:", info["memory"] // 2**20,
               "transfer free MiB:", shutil.disk_usage(self.folder).free // 2**20)
-        if not self.ids("nginx", True):
-            for role in ("API", "ADMIN"):
-                with socket.socket() as sock:
-                    sock.bind((self.config[f"DMZ_{role}_BIND_IP"], 443))
+        # Probe local addresses without asking the operator to bind a privileged
+        # port. Docker's publication of both ports is the authoritative check.
+        for role in ("API", "ADMIN"):
+            with socket.socket() as sock:
+                sock.bind((self.config[f"DMZ_{role}_BIND_IP"], 0))
         self.journal.save("preparing")
         self.compose("run", "--rm", "--no-deps", "--pull", "never", "-T", "--entrypoint", "python",
                      "probe", "-c", "import ssl,socket\nfor host in ('chatgpt.com','auth.openai.com'):\n"
                      " with socket.create_connection((host,443),timeout=10) as sock:\n"
                      "  ssl.create_default_context().wrap_socket(sock,server_hostname=host).close()")
         print("OK: DNS and TLS (not OAuth/WS)")
-        run("docker", "run", "--rm", "--pull", "never", "--network", "none",
-            "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
-            "--entrypoint", "sh", IMAGES["DMZ_POSTGRES_ID"], "-ec",
-            'docker-entrypoint.sh postgres & pid=$!; trap "kill $pid" EXIT; '
-            'for i in $(seq 1 45); do pg_isready -h 127.0.0.1 -U postgres && break; sleep 1; done; '
-            'export PGHOST=127.0.0.1 PGUSER=postgres; createdb sample; createdb restored; '
-            'psql -d sample -c "CREATE TABLE probe(id int)"; pg_dump -Fc sample -f /tmp/dump; '
-            'pg_restore -e -d restored /tmp/dump; psql -d restored -c "SELECT * FROM probe"')
-        print("OK: isolated pg_dump/pg_restore")
+        check_postgres(IMAGES["DMZ_POSTGRES_ID"])
         self.up("probe", recreate=True)
         self.gateway(probe=True)
         self.journal.save("prepared")
         print("OK: ответчик доступен до 30 минут. Далее на A: ACTION=export")
 
     def receive(self):
-        self.journal.expect("prepared", "restored", "starting")
+        self.journal.expect("prepared", "restoring", "restored", "starting")
         self.validate()
-        if self.journal.phase == "prepared":
+        if self.journal.phase in {"prepared", "restoring"}:
             confirm("Старый пул остановлен, повторный запуск исключён, архив актуален?")
             digest = input("SHA-256 из результата export на A: ").strip()
             self.compose("rm", "--stop", "--force", "probe", "nginx")
@@ -203,6 +210,25 @@ class Server(Stack):
         output = run("docker", "exec", self.one(POOL), "python", "-c",
                      "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9090/metrics',"
                      "timeout=5).read(16777216).decode())")
+        hits = 0
         for line in output.splitlines():
-            if not line.startswith("#") and "bridge" in line.partition(" ")[0]:
-                print(line)
+            if line.startswith("#") or "bridge" not in line.split("{", 1)[0]:
+                continue
+            match = re.fullmatch(r"([a-zA-Z0-9_:]+)(?:\{([^}]*)\})? ([0-9.eE+-]+)", line)
+            if match:
+                labels = re.findall(r'(\w+)="(bridge|create|reuse|reconnect)"', match[2] or "")
+                print(match[1], " ".join(f"{k}={v}" for k, v in labels), match[3])
+                hits += 1
+        require(hits, "Метрики bridge не найдены, повторное использование не подтверждено")
+
+
+def check_postgres(image):
+    run("docker", "run", "--rm", "--pull", "never", "--network", "none",
+        "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
+        "--entrypoint", "sh", image, "-ec",
+        'docker-entrypoint.sh postgres & pid=$!; trap "kill $pid" EXIT; '
+        'for i in $(seq 1 45); do pg_isready -h 127.0.0.1 -U postgres && break; sleep 1; done; '
+        'export PGHOST=127.0.0.1 PGUSER=postgres; createdb sample; createdb restored; '
+        'psql -d sample -c "CREATE TABLE probe(id int)"; pg_dump -Fc sample -f /tmp/dump; '
+        'pg_restore -e -d restored /tmp/dump; psql -d restored -c "SELECT * FROM probe"')
+    print("OK: isolated pg_dump/pg_restore")

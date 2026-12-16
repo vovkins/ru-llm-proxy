@@ -1,9 +1,13 @@
 """A-side cutover. Only the operator can attest to inspection and ownership across hosts."""
 from __future__ import annotations
 
+import getpass
+import json
 import os
 import secrets
 import shutil
+import sys
+import urllib.request
 from pathlib import Path
 
 from deployment import Context, check_remote_url, setting
@@ -11,6 +15,39 @@ from dmz_common import (DB, POOL, ROOT, Journal, Stack, confirm, parameters,
                         private_dir, require, run)
 from dmz_transfer import export_pool, restore_pool
 from setup_codex_lb import update_env_value
+
+
+def smoke_dialog(opener, url, key):
+    # Two client calls only, no client retries or printing response content.
+    group = secrets.token_hex(16)
+    previous = None
+    for stream in (False, True):
+        body = {"model": "gpt-6-luna", "stream": stream, "prompt_cache_key": group,
+                "input": "Reply with the word ready."}
+        if stream:
+            body.update(previous_response_id=previous, input="Repeat your previous word.")
+        request = urllib.request.Request(url, data=json.dumps(body).encode(),
+            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        with opener.open(request, timeout=240) as response:
+            require(response.status == 200, "Ошибка контрольного запроса")
+            if not stream:
+                result = json.load(response)
+                previous = result.get("id")
+                require(previous and result.get("status") == "completed" and result.get("output"),
+                        "Первый ответ Responses не завершён")
+                continue
+            text = done = False
+            for line in response:
+                if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+                    continue
+                event = json.loads(line[5:])
+                kind = event.get("type")
+                require(kind not in {"error", "response.failed", "response.incomplete"}, "Ошибка потока")
+                if kind == "response.output_text.delta" and event.get("delta"):
+                    text = True
+                if kind == "response.completed":
+                    done = event.get("response", {}).get("status") == "completed"
+            require(text and done, "Неполный ответ SSE")
 
 
 class Primary(Stack):
@@ -40,6 +77,12 @@ class Primary(Stack):
         replicas = self.ids("litellm")
         require(len(replicas) == self.ctx.counts["litellm"], "Неверное число реплик LiteLLM")
         return replicas
+
+    def fresh_destination(self):
+        confirm("Предыдущая попытка не завершена. Оставить её тома и восстановить в новую пару?")
+        self.compose("rm", "--stop", "--force", DB)
+        update_env_value(self.path, "CODEX_LB_RESTORE_ID", secrets.token_hex(16))
+        self.reload()
 
     def test_route(self, action):
         cfg = self.ctx.model["services"]["litellm"]["environment"]
@@ -105,9 +148,29 @@ class Primary(Stack):
         self.journal.save("remote")
         print("OK: remote. До открытия проверьте политику, GLM, GPT и SSE по инструкции")
 
+    def health(self):
+        self.journal.expect("remote")
+        require(self.ctx.remote, "Ожидается remote")
+        self.ctx.health()
+        self.test_route("catalog")
+
+    def smoke(self):
+        self.health()
+        require(sys.stdin.isatty(), "Требуется интерактивный терминал")
+        confirm("Отправить два реальных синтетических запроса gpt-6-luna через локальный LiteLLM?")
+        key = getpass.getpass("Временный пользовательский ключ LiteLLM: ")
+        require(key and key != setting(self.path, "LITELLM_MASTER_KEY"), "Нужен пользовательский ключ")
+        port = int(setting(self.path, "LITELLM_PORT") or "4000")
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args):
+                return None
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        smoke_dialog(opener, f"http://127.0.0.1:{port}/v1/responses", key)
+        print("OK: Responses и продолжение SSE. Сверьте Up WS и reuse на C отдельно.")
+
     def rollback(self):
         self.journal.expect("freezing", "dumped", "exported", "activating", "remote",
-                            "returning", "restored", "resuming")
+                            "returning", "restoring", "restored", "resuming")
         confirm("Вход закрыт, запросы завершены и пул на C остановлен?")
         if self.journal.phase in {"exported", "activating", "remote"}:
             fresh = self.journal.phase != "exported"
@@ -121,6 +184,7 @@ class Primary(Stack):
             update_env_value(self.path, "CODEX_LB_RESTORE_ID", self.journal.info["transfer"])
             update_env_value(self.path, "CODEX_LB_MODE", "local")
             self.reload()
+        if self.journal.phase in {"returning", "restoring"}:
             restore_pool(self, "to-a", input("SHA-256 результата rollback с C: ").strip())
         self.journal.save("resuming")
         self.up(DB)

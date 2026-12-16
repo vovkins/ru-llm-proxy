@@ -1,8 +1,9 @@
 """Isolated, offline rehearsal using local images and synthetic data only."""
 import json
 import os
+import shlex
+import shutil
 import secrets
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -12,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from dmz_common import DB, POOL, Stack, run
 from dmz_transfer import export_pool, restore_pool
-from dmz_server import check_tls, render
+from dmz_server import IMAGES, check_postgres, check_tls, render
 
 
 class Lab(Stack):
@@ -20,7 +21,7 @@ class Lab(Stack):
         self.project = f"dmz-lab-{token[:10]}-{role}"
         self.folder = folder
         self.env = dict(os.environ, DMZ_DB_PASSWORD=secrets.token_urlsafe(30), **tls)
-        self.journal = SimpleNamespace(info={"transfer": token})
+        self.journal = SimpleNamespace(info={"transfer": token}, phase="new")
         self.journal.save = lambda phase, **values: self.journal.info.update(values)
         self.file = folder / (role + ".json")
         self.command = ["docker", "compose", "-p", self.project, "--env-file", os.devnull, "-f", str(self.file)]
@@ -41,10 +42,10 @@ class Lab(Stack):
         self.services[DB]["image"] = os.getenv("LAB_DB_IMAGE", "postgres:16-alpine")
         for key in ("probe", POOL):
             self.services[key]["image"] = os.getenv("LAB_POOL_IMAGE", "ru-llm-proxy-codex-lb:latest")
-        self.services[POOL]["entrypoint"] = ["python", "-c", "import time; time.sleep(600)"]
+        self.services[POOL]["entrypoint"] = ["python", "-c",
+            "import time, signal, sys; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); time.sleep(600)"]
         self.services[POOL].pop("healthcheck")
         self.services["probe"].pop("profiles", None)
-        self.services["nginx"]["volumes"][0:0] = []
         for mount in self.services["nginx"]["volumes"]:
             if mount["target"].endswith("default.conf"):
                 mount["source"] = str(folder / "nginx.conf")
@@ -69,6 +70,26 @@ class Lab(Stack):
             self.compose("down", "--volumes", "--remove-orphans", "--timeout", "2")
 
 
+def check_bundle(folder, config):
+    # Run in a clean directory containing only the paths named in the runbook.
+    bundle = folder / "bundle"
+    archive = next(line for line in (ROOT / "docs/dmz.md").read_text().splitlines()
+                   if line.startswith("git archive -o dmz-files.tar HEAD "))
+    for path in shlex.split(archive)[5:]:
+        if Path(path).is_absolute() or ".." in Path(path).parts:
+            raise ValueError("Unexpected bundle path")
+        (bundle / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, bundle / path)
+    env = dict(config, DMZ_TRANSFER_DIR=folder / "handoff")
+    for key, image in IMAGES.items():
+        env[key] = run("docker", "image", "inspect", "--format", "{{.Id}}", image)
+    (bundle / ".env.dmz").write_text("".join(f"{k}={v}\n" for k, v in env.items()))
+    run("make", "-C", str(bundle), "dmz", "ACTION=status")
+    run(sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from dmz_server import Server; Server().validate()", str(bundle / "scripts"))
+    check_postgres(IMAGES["DMZ_POSTGRES_ID"])
+
+
 def rehearse(folder):
     cert, key = folder / "cert.pem", folder / "key.pem"
     run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -80,6 +101,8 @@ def rehearse(folder):
                   DMZ_ALLOWED_ADMIN_IPS="192.0.2.6/32",
                   DMZ_TLS_CERT_FILE=str(cert), DMZ_TLS_KEY_FILE=str(key), DMZ_CA_FILE=str(cert))
     check_tls(config)
+    if os.getenv("LAB_CHECK_BUNDLE") == "1":
+        check_bundle(folder, config)
     conf = folder / "nginx.conf"
     conf.write_text(render(config, True))
     token = secrets.token_hex(16)

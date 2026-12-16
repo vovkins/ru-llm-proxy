@@ -124,10 +124,14 @@ def restore_pool(stack, direction, expected_digest):
             and path.stat().st_uid == os.getuid(), "Проверьте файл переноса и права 0600")
     require(len(expected_digest) == 64 and secrets.compare_digest(checksum(path), expected_digest),
             "SHA-256 не совпадает с результатом экспорта")
+    if stack.journal.phase == "restoring":
+        require(stack.journal.info["digest"] == expected_digest, "Нужен тот же архив")
     require(not stack.ids(POOL, stopped=True), "Назначение уже содержит контейнер пула")
     with tempfile.TemporaryDirectory(dir=stack.folder) as tmp:
         work = Path(tmp)
         meta = unpack(path, work, direction, stack.journal.info.get("transfer"))
+        if stack.journal.phase == "restoring":
+            stack.fresh_destination()
         stack.journal.save("restoring", transfer=meta["transfer"], inventory=meta["inventory"],
                            digest=expected_digest)
         stack.up(DB)

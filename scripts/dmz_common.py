@@ -8,7 +8,6 @@ import os
 import re
 import subprocess
 import tempfile
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -151,6 +150,8 @@ class Stack:
             require(len(ids) == 1, "Обнаружено несколько владельцев OAuth")
             run("docker", "update", "--restart=no", ids[0])
             self.compose("stop", "-t", "90", POOL)
+            exit_code = run("docker", "inspect", "--format", "{{.State.ExitCode}}", ids[0])
+            require(exit_code in {"0", "143"}, "Пул завершился нештатно. Проверьте его состояние")
         require(not self.ids(POOL), "Прежний пул не остановлен")
 
     def drain(self):
@@ -176,3 +177,7 @@ else:
         print("host:", self.journal.info["host"], "phase:", self.journal.phase)
         for name in self.services:
             print(name, "running:", len(self.ids(name)))
+        if self.journal.phase in ("exported", "returned"):
+            print("SHA-256:", self.journal.info["digest"])
+        if self.journal.phase == "restoring":
+            print("STOP: продолжайте только с тем же архивом в новых томах")

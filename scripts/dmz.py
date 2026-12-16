@@ -19,7 +19,8 @@ def main():
         else:
             from dmz_primary import Primary
             host = Primary()
-            actions = {"export": host.export, "activate": host.activate}
+            actions = {"export": host.export, "activate": host.activate,
+                       "health": host.health, "smoke": host.smoke}
         actions.update(status=host.status, rollback=host.rollback)
         require(action in actions, "Проверьте локальный шаблон и ACTION: " + ", ".join(actions))
         require(os.environ.get("CHECK_ONLY", "0") in ("0", "1")
@@ -32,7 +33,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (Stop, Exception, KeyboardInterrupt) as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         # Malformed inputs, TLS failures and DB errors can include private data.
         safe = str(exc) if isinstance(exc, Stop) else type(exc).__name__
         print("STOP:", safe, "Проверьте make dmz ACTION=status до продолжения.", file=sys.stderr)
