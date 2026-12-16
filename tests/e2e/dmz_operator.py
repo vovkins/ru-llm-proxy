@@ -21,21 +21,61 @@ IMAGES = {"DMZ_POOL_ID": POOL, "DMZ_NGINX_ID": "nginx:1.27-alpine", "DMZ_POSTGRE
 EXTENDED = "litellm-presidio-codex-lb"
 
 
+def pool_observation():
+    """Classify live connections on the test pool, without publishing endpoints."""
+    peers = {}
+    pool_id = None
+    for role in ("litellm", "nginx", "codex-lb"):
+        ids = docker("ps", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}",
+                     "--filter", "label=com.docker.compose.service=" + role).split()
+        if not ids:
+            continue
+        if role == "codex-lb":
+            pool_id, = ids
+        addresses = docker("inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", *ids)
+        peers.update({address: role for address in addresses.split()})
+    if not pool_id:
+        return
+    counts = docker("exec", "-i", pool_id, "python", "-c", """
+from collections import Counter
+from pathlib import Path
+import ipaddress, json, sys
+peers, counts = json.load(sys.stdin), Counter()
+for table in Path('/proc/net').glob('tcp*'):
+    for line in table.read_text().splitlines()[1:]:
+        row = line.split()
+        if row[1].endswith(':0997') and row[3] == '01':
+            raw = bytes.fromhex(row[2].split(':')[0])
+            addr = ipaddress.ip_address(b''.join(raw[i:i+4][::-1] for i in range(0,len(raw),4)))
+            addr = getattr(addr, 'ipv4_mapped', None) or addr
+            counts['loopback' if addr.is_loopback else peers.get(str(addr), 'other')] += 1
+print(json.dumps(counts))
+""", stdin=json.dumps(peers))
+    print("A pool established connections:", counts)
+
+
 def dialogue(cmd, cwd, env, answers):
     # Compose exec -T can drain a pipe. Like the operator, answer *after*
     # each prompt, never feed confirmations to a nested Docker process.
     pending = answers.splitlines()
     output = bytearray()
+    observe = "ACTION=export" in cmd
+    deadline = time.monotonic() + 720
     with subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as process:
         try:
             while True:
-                if not select.select([process.stdout], [], [], 360)[0]:
+                if not select.select([process.stdout], [], [], 15 if observe and not pending else 360)[0]:
+                    if observe and not pending and time.monotonic() < deadline:
+                        pool_observation()
+                        continue
                     raise TimeoutError("No operator progress")
                 block = os.read(process.stdout.fileno(), 8192)
                 if not block:
                     break
                 output.extend(block)
+                if b"OK: freezing" in output:
+                    observe = False
                 if output.endswith((b" [yes]: ", "SHA-256 из результата export на A: ".encode(),
                                      "SHA-256 результата rollback с C: ".encode())):
                     if not pending:
@@ -43,6 +83,8 @@ def dialogue(cmd, cwd, env, answers):
                     answer = pending.pop(0)
                     if output.endswith(b" [yes]: ") != (answer in ("yes", "no")):
                         raise AssertionError("Unexpected prompt type")
+                    if observe and not pending:
+                        pool_observation()
                     process.stdin.write((answer + "\n").encode())
                     process.stdin.flush()
                     output.extend(b"\n")
