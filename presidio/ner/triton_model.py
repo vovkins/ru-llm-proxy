@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import httpx
 import numpy as np
+from ru_llm_logging import request_id
 
 from .work_budget import check_work, remaining_seconds, work_scope
 
@@ -249,6 +250,9 @@ class TritonModel:
         remaining = remaining_seconds()
         if remaining is not None:
             header['parameters'] = {'timeout': max(1, min(60_000_000, int(remaining * 1_000_000)))}
+        correlation = request_id.get()
+        if correlation:
+            header["id"] = correlation
         encoded = json.dumps(header, separators=(',', ':')).encode()
         body = encoded + b''.join(value.tobytes() for value in arrays.values())
         if not self._slots.acquire(blocking=False):
@@ -261,7 +265,8 @@ class TritonModel:
             headers, body = self._request('POST', '/infer', limit=expected_bytes + HEADER_LIMIT,
                 binary_bytes=expected_bytes, content=body,
                 headers={'Content-Type': 'application/octet-stream',
-                         'Inference-Header-Content-Length': str(len(encoded))})
+                         **({'X-Ru-LLM-Request-ID': correlation} if correlation else {}),
+                          'Inference-Header-Content-Length': str(len(encoded))})
             try:
                 if headers.get('content-type', 'application/octet-stream').split(';')[0] != 'application/octet-stream':
                     raise ValueError('Unexpected tensor format')

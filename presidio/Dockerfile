@@ -158,6 +158,8 @@ COPY presidio/triton_entrypoint.py /opt/ru-ner/triton_entrypoint.py
 COPY presidio/model_artifact.py presidio/model_contract.py presidio/onnx_artifact.py /opt/ru-ner/
 COPY presidio/model_manifest.json /opt/ru-ner/
 COPY presidio/verify_triton_service.py /opt/ru-ner/
+COPY ru_llm_logging/ /opt/ru-ner/ru_llm_logging/
+ENV PYTHONPATH=/opt/ru-ner
 ENV TRITON_MODEL_INSTANCES=2
 EXPOSE 8000 8002
-ENTRYPOINT ["python3", "/opt/ru-ner/triton_entrypoint.py"]
+ENTRYPOINT ["python3", "-m", "ru_llm_logging.vendor", "triton", "python3", "/opt/ru-ner/triton_entrypoint.py"]
