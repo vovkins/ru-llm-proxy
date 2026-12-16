@@ -26,7 +26,7 @@ def test_native_cli_and_spawned_workers(monkeypatch, run_name, invoked):
     server.app = Mock()
     cli.run_server = Mock()
     monkeypatch.setattr(litellm, "run_server", cli.run_server)
-    monkeypatch.setattr("ru_llm_logging.runtime.install", Mock())
+    monkeypatch.setattr("ru_llm_logging.runtime.prepare_proxy", Mock())
     monkeypatch.setitem(sys.modules, server.__name__, server)
     monkeypatch.setitem(sys.modules, cli.__name__, cli)
     argv = ["litellm", "--config", "/app/config.yaml", "--num_workers", "2"]
@@ -38,7 +38,10 @@ def test_native_cli_and_spawned_workers(monkeypatch, run_name, invoked):
         call(RequestIdMiddleware),
     ]
     assert cli.run_server.call_count == int(invoked)
-    assert sys.argv == argv
+    assert sys.argv[:len(argv)] == argv
+    if invoked:
+        assert sys.argv[-2] == "--log_config"
+        assert Path(sys.argv[-1]).is_file()
 
 
 @pytest.fixture
