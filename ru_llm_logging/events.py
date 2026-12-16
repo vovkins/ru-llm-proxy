@@ -118,6 +118,13 @@ def _safe_fields(fields: dict[str, Any]) -> dict[str, Any]:
             result[key] = sorted({item for item in value if isinstance(item, str) and item in allowed})
         elif key == "rule_counts" and isinstance(value, dict):
             result[key] = {k: v for k, v in value.items() if k in _RULES and type(v) is int}
+        elif key == "capacity" and isinstance(value, dict):
+            result[key] = {
+                name: item for name, item in value.items()
+                if name in {"active", "waiting", "concurrency_limit", "queue_limit",
+                            "queue_timeout_seconds", "retry_after_seconds", "service_time_ewma_seconds"}
+                and type(item) in (float, int) and math.isfinite(item)
+            }
         elif key in (
             "entity_counts",
             "synthetic_allowlist_entity_counts",

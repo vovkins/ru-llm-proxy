@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal
+from ru_llm_logging import emit, request_id as current_request_id
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -65,7 +66,6 @@ ANALYZER_JSON_SCALAR_CHUNK_MAX_ITEMS = 128
 ANALYZER_JSON_SCALAR_CHUNK_MAX_CHARS = 32_768
 
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 try:
@@ -629,6 +629,7 @@ async def analyze(
         text_field_index_header,
     )
     context_token = _ANALYZER_CORRELATION_CONTEXT.set(correlation)
+    log_token = current_request_id.set(str(correlation.get("request_id") or uuid.uuid4()))
     try:
         try:
             seconds = parse_budget(analysis_budget_header if isinstance(analysis_budget_header, str)
@@ -647,6 +648,7 @@ async def analyze(
                 return Response(status_code=499)
     finally:
         _ANALYZER_CORRELATION_CONTEXT.reset(context_token)
+        current_request_id.reset(log_token)
 
 
 async def _analyze_until_disconnect(
@@ -1529,21 +1531,7 @@ def _record_ner_inference(telemetry: NERInferenceTelemetry) -> None:
 
 def _safe_log(level: int, event: str, **fields) -> None:
     """Write structured Analyzer logs without request text or raw entity values."""
-    try:
-        logger.log(
-            level,
-            json.dumps(
-                {"event": event, **fields},
-                ensure_ascii=False,
-                sort_keys=True,
-            ),
-        )
-    except Exception as exc:
-        logger.warning(
-            "Structured log emission failed: event=%s error_type=%s",
-            event,
-            type(exc).__name__,
-        )
+    emit(logger, level, event, **fields)
 
 
 def _entity_counts_from_response(response: AnalyzeResponse) -> dict[str, int]:
