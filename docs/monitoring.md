@@ -467,6 +467,10 @@ docker compose logs --no-log-prefix --no-color litellm nginx presidio-analyzer |
 `gateway.outcome` — итог обработки. HTTP 200 совместим с `incomplete`,
 `upstream_failure`, `post_call_failure`, `client_disconnected` и `cancelled`.
 При обрыве до отправки заголовков статуса может не быть.
+Для HTTP 401/403 до первой попытки вызова модели итог — `auth_error`,
+после попытки — `upstream_failure`. Явно отмеченный отказ защиты или
+обрыв потока имеет приоритет над этой классификацией. Успешный повтор
+после HTTP-ошибки отражается как `success` с несколькими попытками.
 `gateway.deployment_attempts` считает вызовы хука развёртывания LiteLLM,
 включая повторы; внутренние повторы SDK он не видит. На DEBUG каждой такой
 попытке соответствует `gateway_deployment_attempt` с `gateway.attempt`.
@@ -477,7 +481,9 @@ docker compose logs --no-log-prefix --no-color litellm nginx presidio-analyzer |
 Входной Nginx берёт UUID из ответа LiteLLM. При отсутствии ответа, например
 при локальном 413, используется собственный 32-значный `$request_id`.
 На внутренних маршрутах `analyzer_access` и `triton_access` принимается
-только UUID v4. В A+B порядок `nginx.upstream`, `nginx.upstream_status` и
+только канонический UUID v4 в нижнем регистре. Индекс поля — от 1 до
+1 000 000 без ведущих нулей. При неверном индексе ID сохраняется, а индекс
+не используется. В A+B порядок `nginx.upstream`, `nginx.upstream_status` и
 `nginx.time` соответствует порядку попыток; `"502, 200"` — успешное переключение.
 У Analyzer различайте поля по `analyzer.text_field_index`, в Nginx — по `nginx.field`.
 Для Triton UUID передаётся также как `id` HTTP V2 infer. Для внутреннего
@@ -500,6 +506,25 @@ docker compose logs --no-log-prefix --no-color litellm nginx presidio-analyzer |
 на обработчик; при заполнении или отказе записи возможна потеря событий.
 Уровень аудита не гарантирует доставку при сбое. Ротация, хранение и лимиты
 суммарного объёма — ответственность инфраструктуры.
+
+LiteLLM и Analyzer публикуют метрики процесса через Prometheus.
+`ru_llm_logging_dropped_total` разделяет `queue_full` (очередь заполнена),
+`serialization` (сбой формирования записи) и `write` (ошибка вывода).
+Для оповещения о потерях используйте условие:
+
+```promql
+sum by (service, reason) (increase(ru_llm_logging_dropped_total[5m])) > 0
+```
+
+Заполнение очереди: `ru_llm_logging_queue_size / ru_llm_logging_queue_capacity`.
+При нескольких workers и callback `prometheus` LiteLLM настраивает
+`PROMETHEUS_MULTIPROC_DIR` до запуска дочерних процессов. `/metrics/`
+показывает сумму потерь за время жизни экземпляра и сумму размеров и ёмкостей
+очередей активных workers (`livesum`). Два workers дают ёмкость 1024 события.
+Фоновая публикация выполняется раз в 250 мс; после аварии последние изменения
+могут потеряться. При замене worker LiteLLM очищает метрики размера и ёмкости
+завершившегося процесса. Без multiprocess, в том числе у штатного Analyzer,
+scrape показывает один процесс. Счётчик не учитывает потери после записи в stdout.
 
 Штатный `--log_config` и обработчики Uvicorn используют единый форматтер.
 Произвольные сообщения библиотек заменяются классификацией источника и уровня,
@@ -538,7 +563,13 @@ User-Agent; `LOG_MAX_EVENT_BYTES` к нему не применяется. Вм�
 `kubernetes_logs` снимает оболочку CRI и объединяет частичные строки до разбора
 `parse_json(.message)`. В `kubernetes` попадают только `namespace`, `pod`,
 `container`, `node`. Остаточные фрагменты, текст и неизвестная схема заменяются
-`invalid_container_event` без исходного содержимого. Штатные события не требуют
+`invalid_container_event` без исходного содержимого. Для схемы 1.0 Vector
+заново собирает документ из разрешённых полей, формирует `message` по
+`event.action`, проверяет типы и имена счётчиков. Неизвестное действие также
+даёт `invalid_container_event`. При добавлении события внесите его в
+`ru_llm_logging/contract.py` и список `actions` в преобразовании. Определите
+допустимые поля в `events.py` и Vector, добавьте mapping для поисковых полей
+и проверьте результат через `tests/logging/vector.py`. Штатные события не требуют
 регулярных выражений. `LOG_FORMAT=text` не предназначен для этой цепочки.
 
 ```bash
@@ -564,7 +595,7 @@ truncated: true
 event.action: "invalid_container_event"
 ```
 
-Локально `make test-logging` запускает pytest с pytest-asyncio и измеряет CPU
+Локально `make test-logging` запускает pytest с pytest-asyncio и prometheus-client и измеряет CPU
 и байты трёх событий на синтетический запрос, без сети и записи в Docker.
 `make test-logging-e2e` проверяет LiteLLM и Nginx с тестовым провайдером.
 `make test-logging-vector` подаёт в Vector корректные и повреждённые записи

@@ -29,7 +29,7 @@ class Lifecycle:
             return self.failure
         if not self.complete:
             return "incomplete"
-        if self.status in (401, 403):
+        if self.status in (401, 403) and not self.attempts:
             return "auth_error"
         if self.status is not None and self.status >= 400 and self.attempts:
             return "upstream_failure"

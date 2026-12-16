@@ -4,8 +4,30 @@ import logging
 
 import pytest
 
-from litellm_guardrails.request_id import RequestIdMiddleware, mark_failure
+from litellm_guardrails.request_id import RequestIdMiddleware, deployment_attempt, mark_failure
 from ru_llm_logging import StructuredFormatter, request_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, attempts, expected", [
+    (401, 0, "auth_error"), (403, 0, "auth_error"), (401, 1, "upstream_failure"),
+    (403, 2, "upstream_failure"), (503, 1, "upstream_failure"), (200, 2, "success"),
+])
+async def test_auth_and_retry_outcomes(caplog, status, attempts, expected):
+    async def app(scope, receive, send):
+        for _ in range(attempts):
+            deployment_attempt()
+        await send({"type": "http.response.start", "status": status})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def send(message):
+        pass
+
+    with caplog.at_level(logging.INFO):
+        await RequestIdMiddleware(app)({"type": "http", "method": "POST"}, None, send)
+    completion, = [r.msg for r in caplog.records if getattr(r.msg, "action", "") == "gateway_request_completed"]
+    assert completion.fields["outcome"] == expected
+    assert completion.fields["deployment_attempts"] == attempts
 
 
 @pytest.mark.asyncio

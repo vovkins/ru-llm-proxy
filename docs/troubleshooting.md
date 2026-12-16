@@ -80,6 +80,20 @@
 сбой не может изменить заголовки: проверьте `gateway.outcome` в
 [`gateway_request_completed`](monitoring.md#структурированные-журналы).
 
+Если событий нет, проверьте порог `LOG_LEVEL`, `AUDIT_LOG_ENABLED` и прирост
+`ru_llm_logging_dropped_total` по `reason`. При `queue_full` сравните размер
+очереди с лимитом и проверьте скорость чтения stdout; при `write` проверьте
+доступность канала вывода. Если запись есть в контейнере, но в индексе
+появился `invalid_container_event`, сверьте версию схемы, `event.action`
+и версию преобразования Vector. Для 401/403 различайте отказ на входе
+(`auth_error`) и отказ после обращения к провайдеру (`upstream_failure`).
+
+Если при нескольких workers в LiteLLM нет `ru_llm_logging_*`, проверьте
+callback `prometheus`, ответ `/metrics/` конкретной реплики и доступность
+`PROMETHEUS_MULTIPROC_DIR` для записи. Не используйте один каталог между
+репликами: при старте LiteLLM очищает его. Если в перенаправленном файле
+повреждены строки, проверьте поддержку `flock` и наличие сторонних писателей.
+
 При временных `503` от guardrail (`analyzer_overloaded`, повторяемый
 `analyzer_unavailable` и `guardrail_dependency_unavailable`) Chat Completions,
 Responses и Messages возвращают `Retry-After`. Например, значение `2` означает,

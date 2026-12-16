@@ -146,14 +146,35 @@ jobs:
 
   logging:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: python -m pip install pytest pytest-asyncio
+      - run: python -m pip install pytest pytest-asyncio prometheus-client bandit
+      - run: bandit -q -r ru_llm_logging -ll
       - run: make test-logging test-logging-e2e
+      - name: Check native LiteLLM output with spawned workers
+        run: |
+          image=$(docker compose -f tests/e2e/docker-compose.pre-egress-proxy.yml config --format json | jq -er '.services.litellm.image')
+          for workers in 1 2; do
+            docker run --rm --network none --entrypoint python -w /app \
+              -v "$PWD/ru_llm_logging:/app/ru_llm_logging:ro" \
+              -v "$PWD/litellm_guardrails:/app/litellm_guardrails:ro" \
+              -v "$PWD/tests/logging:/app/test-logging:ro" \
+              "$image" test-logging/probe_litellm.py "$workers"
+          done
+      - name: Validate Vector and indexed events
+        env:
+          ELASTICSEARCH_URL: http://127.0.0.1:9200
+        run: |
+          curl -fsSL --retry 3 https://packages.timber.io/vector/0.49.0/vector-0.49.0-x86_64-unknown-linux-gnu.tar.gz -o vector.tar.gz
+          echo '8ca83bb9a82010b3af1812819be5df9d9c457218e29056b43aea64355c4be221  vector.tar.gz' | sha256sum --check
+          tar -xzf vector.tar.gz -C "$RUNNER_TEMP" --strip-components=2 ./vector-x86_64-unknown-linux-gnu/bin/vector
+          export VECTOR="$RUNNER_TEMP/bin/vector"
+          "$VECTOR" validate --no-environment monitoring/vector-*.yaml
+          make test-logging-elk
 
   guardrail-unit:
     runs-on: ubuntu-latest

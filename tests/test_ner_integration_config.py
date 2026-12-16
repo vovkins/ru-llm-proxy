@@ -83,7 +83,7 @@ def test_ner_workflow_tracks_actual_litellm_image_definition(event):
 def test_ner_workflow_tracks_shared_ner_and_node_configuration(event):
     workflow = yaml.load(_read(WORKFLOW), Loader=yaml.BaseLoader)
     paths = workflow["on"][event]["paths"]
-    for path in ("docker-compose.ner.yml", ".env.compute.example", "deploy/nodes*.json",
+    for path in ("ru_llm_logging/**", "docker-compose.ner.yml", ".env.compute.example", "deploy/nodes*.json",
                  "scripts/node_config.py", "tests/test_node_role_config.py"):
         assert path in paths
     assert "docker-compose.production*.yml" in paths
