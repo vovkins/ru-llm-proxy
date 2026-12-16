@@ -1,0 +1,146 @@
+"""Offline contracts for the two operator terminals. No production state or subscriptions."""
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import dmz_common as common
+import dmz_probe
+import dmz_server as server
+import dmz_transfer as transfer
+
+
+def config():
+    values = (ROOT / "deploy/dmz.env.example").read_text().splitlines()
+    return dict(line.split("=", 1) for line in values if line and not line.startswith("#"))
+
+
+def test_dmz_model_has_no_public_db_pool_or_credentials():
+    env = dict(os.environ, **config(), DMZ_DB_PASSWORD="synthetic")
+    command = ["docker", "compose", "--env-file", os.devnull, "-f", "docker-compose.dmz.yml",
+               "--profile", "admission", "config", "--format", "json"]
+    services = json.loads(subprocess.check_output(command, cwd=ROOT, env=env))["services"]
+    assert {s["image"] for s in services.values()} == set(server.IMAGES.values())
+    assert all(s["pull_policy"] == "never" and "build" not in s for s in services.values())
+    assert {n for n, s in services.items() if s.get("ports")} == {"nginx"}
+    assert {p["host_ip"] for p in services["nginx"]["ports"]} == {"192.0.2.40", "192.0.2.41"}
+    assert not services["probe"].get("environment")
+    assert set(services["probe"]["networks"]) == {"api"}
+    assert set(services[common.DB]["networks"]) == {"database"}
+    pool = services[common.POOL]["environment"]
+    assert pool["CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED"] == "true"
+    assert pool["CODEX_LB_UPSTREAM_STREAM_TRANSPORT"] == "auto"
+    assert "CODEX_LB_API_KEY" not in pool
+
+
+@pytest.mark.parametrize("key,value", [
+    ("DMZ_API_HOST", "foo;return 200;"), ("DMZ_ADMIN_HOST", "codex-dmz.example.org"),
+    ("DMZ_ADMIN_BIND_IP", "192.0.2.40"), ("DMZ_API_BIND_IP", "0.0.0.0"),
+    ("DMZ_ALLOWED_ADMIN_IPS", "0.0.0.0/0"), ("DMZ_ALLOWED_PROXY_IPS", "all;"),
+])
+def test_invalid_access_rules_rejected(key, value):
+    with pytest.raises((ValueError, common.Stop)):
+        server.render({**config(), key: value}, False)
+
+
+def test_api_surface_and_temporary_backend():
+    gateway = server.render(config(), False)
+    api, admin = gateway.split("listen 9443")
+    assert "allow 192.0.2.5/32;\n    deny all;" in api
+    assert "allow 192.0.2.6/32;" in admin
+    assert "proxy_buffering off;" in api and "proxy_next_upstream off;" in api
+    assert api.count("location = /v1/") == api.count("Bearer ") == 3
+    assert "return 404" in api and "http://probe:" not in gateway
+    probe = server.render(config(), True)
+    assert "http://probe:2455" in probe and "Bearer " not in probe
+
+
+def test_buffered_events_cannot_pass_admission():
+    client = Mock()
+    client.post.side_effect = lambda url, json: Mock(status_code=200, json=lambda: {"nonce": json["input"]})
+
+    def buffered(method, url, json):
+        from contextlib import nullcontext
+        lines = ["data: " + json["input"], "data: DMZ-LATE-" + json["input"], "data: [DONE]"]
+        return nullcontext(Mock(status_code=200, headers={"content-type": "text/event-stream"},
+                                iter_lines=lambda: lines))
+
+    client.stream.side_effect = buffered
+    with pytest.raises(ValueError, match="mismatch"):
+        dmz_probe.probe(client, "https://test/v1")
+
+
+def test_journal_is_bound_to_the_local_project(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "STATE", tmp_path)
+    with common.locked():
+        journal = common.Journal("C", "test", tmp_path)
+        journal.save("serving")
+        with pytest.raises(common.Stop), common.locked():
+            pass
+    with pytest.raises(common.Stop):
+        common.Journal("C", "other", tmp_path)
+    with pytest.raises(common.Stop):
+        common.Journal("C", "test", tmp_path).expect("new", "prepared")
+
+
+def fake_pool(tmp_path, member="encryption.key"):
+    def dump(*args, stdout, **kwargs):
+        if args[0] == "exec":
+            stdout.write(b"synthetic database")
+        else:
+            with tarfile.open(fileobj=stdout, mode="w") as tar:
+                info = tarfile.TarInfo(member)
+                info.size = 4
+                tar.addfile(info, io.BytesIO(b"fake"))
+    stack = Mock(folder=tmp_path)
+    stack.ids.return_value = []
+    stack.compose.side_effect = dump
+    stack.inventory.return_value = "2|1|t"
+    stack.journal.info = {"transfer": "e" * 32}
+    return stack
+
+
+@pytest.mark.parametrize("member", ["../out", "/absolute", "file-but-no-key"])
+def test_invalid_volume_never_published(tmp_path, member):
+    with pytest.raises(common.Stop):
+        transfer.export_pool(fake_pool(tmp_path, member), "to-c")
+    assert not list(tmp_path.iterdir())
+
+
+def test_package_requires_matching_direction_age_and_content(tmp_path, monkeypatch):
+    stack = fake_pool(tmp_path)
+    digest = transfer.export_pool(stack, "to-c")
+    archive = tmp_path / "to-c.dmz.tar"
+    assert archive.stat().st_mode & 0o777 == 0o600 and digest == common.checksum(archive)
+    result = transfer.unpack(archive, tmp_path, "to-c")
+    assert result["transfer"] == stack.journal.info["transfer"]
+    with pytest.raises(common.Stop):
+        transfer.unpack(archive, tmp_path, "to-a")
+    with pytest.raises(common.Stop):
+        transfer.unpack(archive, tmp_path, "to-c", "d" * 32)
+    other = tmp_path / "other"
+    other.mkdir()
+    archive.write_bytes(archive.read_bytes().replace(b"synthetic database", b"corrupted database"))
+    with pytest.raises(common.Stop, match="SHA-256"):
+        transfer.unpack(archive, other, "to-c")
+    monkeypatch.setattr(time, "time", lambda: result["created"] + 86401)
+    with pytest.raises(common.Stop, match="устаревшая"):
+        transfer.unpack(archive, other, "to-c")
+
+
+def test_never_overwrite_a_live_pool(tmp_path):
+    stack = fake_pool(tmp_path)
+    digest = transfer.export_pool(stack, "to-c")
+    stack.ids.return_value = ["already-running"]
+    with pytest.raises(common.Stop):
+        transfer.restore_pool(stack, "to-c", digest)
+    stack.up.assert_not_called()

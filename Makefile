@@ -158,6 +158,7 @@ test-static: test-routing-diagnostics
 		tests/test_codex_lb_litellm_config.py \
 		tests/test_stack_lifecycle.py \
 		tests/test_deployment_topologies.py \
+		tests/test_dmz.py \
 		tests/test_node_role_config.py \
 		tests/test_node_bundle.py \
 		tests/test_guardrail_entity_contract.py \

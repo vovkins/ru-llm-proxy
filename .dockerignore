@@ -9,6 +9,8 @@
 
 .env
 .env.*
+*.dmz.tar
+.codex-attachments/
 deploy/nodes.local.json
 deploy/generated/
 docker-compose.override.yml

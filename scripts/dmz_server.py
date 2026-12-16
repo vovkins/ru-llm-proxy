@@ -1,0 +1,206 @@
+"""Local operations on the DMZ server, independent of the primary's environment."""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import ssl
+from pathlib import Path
+
+from dmz_common import (DB, POOL, ROOT, STATE, VERSION, Journal, Stack, confirm, parameters,
+                        private_dir, require, run, write)
+from dmz_transfer import export_pool, restore_pool
+
+IMAGES = {"DMZ_POOL_ID": "dmz-codex-lb:" + VERSION, "DMZ_POSTGRES_ID": "dmz-postgres:16",
+          "DMZ_NGINX_ID": "nginx:1.27-alpine"}
+KEYS = {"DMZ_API_HOST", "DMZ_ADMIN_HOST", "DMZ_API_BIND_IP", "DMZ_ADMIN_BIND_IP",
+        "DMZ_ALLOWED_PROXY_IPS", "DMZ_ALLOWED_ADMIN_IPS", "DMZ_TLS_CERT_FILE", "DMZ_TLS_KEY_FILE",
+        "DMZ_CA_FILE", "DMZ_TRANSFER_DIR", *IMAGES}
+
+
+def acl(value):
+    networks = [ipaddress.IPv4Network(item.strip()) for item in value.split(",")]
+    require(all(net.prefixlen for net in networks), "Не допускается доступ от всех источников")
+    return " ".join(f"allow {net};" for net in networks)
+
+
+def render(config, probe):
+    for role in ("API", "ADMIN"):
+        host = config[f"DMZ_{role}_HOST"]
+        require(re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z][a-z0-9-]+", host), "Проверьте FQDN")
+        ip = ipaddress.IPv4Address(config[f"DMZ_{role}_BIND_IP"])
+        require(not (ip.is_unspecified or ip.is_multicast), "Укажите конкретный адрес интерфейса")
+    require(config["DMZ_API_BIND_IP"] != config["DMZ_ADMIN_BIND_IP"]
+            and config["DMZ_API_HOST"] != config["DMZ_ADMIN_HOST"], "Нужны разные входы API и управления")
+    fields = dict(API_HOST=config["DMZ_API_HOST"], ADMIN_HOST=config["DMZ_ADMIN_HOST"],
+                  PROXY_ACL=acl(config["DMZ_ALLOWED_PROXY_IPS"]),
+                  ADMIN_ACL=acl(config["DMZ_ALLOWED_ADMIN_IPS"]),
+                  BACKEND="probe" if probe else POOL,
+                  AUTH=('if ($http_authorization != "") { return 403; }' if probe
+                        else 'if ($http_authorization !~ "^Bearer [^ ]+$") { return 401; }'))
+    text = (ROOT / "nginx/templates/dmz.conf.template").read_text()
+    for key, value in fields.items():
+        text = text.replace("@" + key + "@", value)
+    return text
+
+
+def check_tls(config):
+    for name in ("DMZ_TLS_CERT_FILE", "DMZ_TLS_KEY_FILE", "DMZ_CA_FILE"):
+        path = Path(config[name])
+        require(path.is_absolute() and path.is_file(), "Проверьте путь " + name)
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(config["DMZ_TLS_CERT_FILE"], config["DMZ_TLS_KEY_FILE"], password="")
+    client = ssl.create_default_context(cafile=config["DMZ_CA_FILE"])
+    # In-memory handshakes check both SANs and chain without binding any port.
+    for role in ("API", "ADMIN"):
+        a, b, c, d = [ssl.MemoryBIO() for _ in range(4)]
+        peer = server.wrap_bio(a, b, server_side=True)
+        caller = client.wrap_bio(c, d, server_hostname=config[f"DMZ_{role}_HOST"])
+        for _ in range(8):
+            try:
+                caller.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                a.write(d.read())
+            try:
+                peer.do_handshake()
+            except ssl.SSLWantReadError:
+                pass
+            c.write(b.read())
+        else:
+            require(False, "Не удалось проверить TLS")
+
+
+class Server(Stack):
+    project = "ru-codex-dmz"
+    services = ("nginx", "probe", DB, POOL)
+
+    def __init__(self):
+        path = ROOT / ".env.dmz"
+        self.config = parameters(path, KEYS)
+        self.folder = private_dir(Path(self.config["DMZ_TRANSFER_DIR"]))
+        self.journal = Journal("C", self.project, path)
+        self.command = ["docker", "compose", "-p", self.project, "--env-file", os.devnull,
+                        "-f", "docker-compose.dmz.yml", "--profile", "admission"]
+        self.env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_CONFIG")}
+        self.env.update(self.config)
+        secret = STATE / "db.password"
+        if not secret.exists() and self.journal.phase == "new":
+            write(secret, secrets.token_urlsafe(36))
+        self.env["DMZ_DB_PASSWORD"] = secret.read_text()
+        require(re.fullmatch("[a-zA-Z0-9_-]{48}", self.env["DMZ_DB_PASSWORD"]), "Проверьте локальный пароль БД")
+
+    def validate(self):
+        check_tls(self.config)
+        render(self.config, True)
+        self.compose("config", "--quiet")
+        for key, image in IMAGES.items():
+            expected = self.config[key]
+            require(re.fullmatch("sha256:[a-f0-9]{64}", expected), f"Нужен полный ID {key}")
+            actual = run("docker", "image", "ls", "--no-trunc", "-q", image)
+            require(actual == expected, f"Перенесите со сборочного сервера нужный образ {image}")
+        print("OK: images, TLS, Compose")
+
+    def gateway(self, probe=False):
+        write(STATE / "nginx.conf", render(self.config, probe))
+        self.up("nginx", recreate=True)
+
+    def prepare(self):
+        self.journal.expect("new", "preparing", "prepared")
+        self.validate()
+        require(not self.ids(POOL, True) and not self.ids(DB, True), "На C уже есть пул или БД")
+        for volume in ("codex-lb-data", "codex-lb-pgdata"):
+            name = self.project + "_" + volume
+            require(not run("docker", "volume", "ls", "-q", "--filter", "name=^" + name + "$"),
+                    "Уже существуют тома C, автоматическое использование запрещено")
+        if self.journal.phase == "new":
+            require(not self.ids("nginx", True) and not self.ids("probe", True), "Имя проекта C уже занято")
+        info = json.loads(run("docker", "info", "--format", '{"cpus":{{.NCPU}},"memory":{{.MemTotal}}}'))
+        print("CPU:", info["cpus"], "RAM MiB:", info["memory"] // 2**20,
+              "transfer free MiB:", shutil.disk_usage(self.folder).free // 2**20)
+        if not self.ids("nginx", True):
+            for role in ("API", "ADMIN"):
+                with socket.socket() as sock:
+                    sock.bind((self.config[f"DMZ_{role}_BIND_IP"], 443))
+        self.journal.save("preparing")
+        self.compose("run", "--rm", "--no-deps", "--pull", "never", "-T", "--entrypoint", "python",
+                     "probe", "-c", "import ssl,socket\nfor host in ('chatgpt.com','auth.openai.com'):\n"
+                     " with socket.create_connection((host,443),timeout=10) as sock:\n"
+                     "  ssl.create_default_context().wrap_socket(sock,server_hostname=host).close()")
+        print("OK: DNS and TLS (not OAuth/WS)")
+        run("docker", "run", "--rm", "--pull", "never", "--network", "none",
+            "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
+            "--entrypoint", "sh", IMAGES["DMZ_POSTGRES_ID"], "-ec",
+            'docker-entrypoint.sh postgres & pid=$!; trap "kill $pid" EXIT; '
+            'for i in $(seq 1 45); do pg_isready -h 127.0.0.1 -U postgres && break; sleep 1; done; '
+            'export PGHOST=127.0.0.1 PGUSER=postgres; createdb sample; createdb restored; '
+            'psql -d sample -c "CREATE TABLE probe(id int)"; pg_dump -Fc sample -f /tmp/dump; '
+            'pg_restore -e -d restored /tmp/dump; psql -d restored -c "SELECT * FROM probe"')
+        print("OK: isolated pg_dump/pg_restore")
+        self.up("probe", recreate=True)
+        self.gateway(probe=True)
+        self.journal.save("prepared")
+        print("OK: ответчик доступен до 30 минут. Далее на A: ACTION=export")
+
+    def receive(self):
+        self.journal.expect("prepared", "restored", "starting")
+        self.validate()
+        if self.journal.phase == "prepared":
+            confirm("Старый пул остановлен, повторный запуск исключён, архив актуален?")
+            digest = input("SHA-256 из результата export на A: ").strip()
+            self.compose("rm", "--stop", "--force", "probe", "nginx")
+            restore_pool(self, "to-c", digest)
+        self.journal.save("starting")
+        self.up(DB)
+        self.verify_inventory()
+        self.up(POOL)
+        self.gateway()
+        self.journal.save("serving")
+        print("OK: проверьте подписки через закрытый вход. Далее на A: ACTION=activate")
+
+    def rollback(self):
+        self.journal.expect("prepared", "preparing", "restoring", "restored", "starting", "serving",
+                            "stopped", "returning")
+        if self.journal.phase in {"prepared", "preparing", "restoring", "restored"}:
+            require(not self.ids(POOL, True), "Нельзя подтвердить отсутствие запуска C")
+            self.compose("rm", "--stop", "--force", "probe", "nginx")
+            if self.ids(DB):
+                self.compose("stop", DB)
+            self.journal.save("cancelled")
+            print("OK: C не запускался. Далее на A: ACTION=rollback")
+            return
+        confirm("Доступ закрыт, активные потоки завершены и вход на C отключён?")
+        self.journal.save("returning")
+        self.stop_pool()
+        self.up(DB)
+        digest = export_pool(self, "to-a")
+        self.compose("stop", "nginx", DB)
+        self.journal.save("returned", digest=digest)
+        print("OK: to-a.dmz.tar SHA-256:", digest, "Перенесите на A, ACTION=rollback")
+
+    def stop(self):
+        self.journal.expect("serving")
+        confirm("Доступ закрыт и все активные запросы завершены?")
+        self.compose("stop", "nginx", POOL, DB)
+        self.journal.save("stopped")
+
+    def start(self):
+        self.journal.expect("stopped", "serving")
+        self.validate()
+        self.up(DB)
+        self.up(POOL)
+        self.gateway()
+        self.journal.save("serving")
+
+    def metrics(self):
+        self.journal.expect("serving")
+        output = run("docker", "exec", self.one(POOL), "python", "-c",
+                     "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9090/metrics',"
+                     "timeout=5).read(16777216).decode())")
+        for line in output.splitlines():
+            if not line.startswith("#") and "bridge" in line.partition(" ")[0]:
+                print(line)
