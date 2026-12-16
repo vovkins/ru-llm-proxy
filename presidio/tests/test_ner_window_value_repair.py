@@ -314,5 +314,5 @@ def test_remaining_boundary_log_is_bounded_and_does_not_include_source(monkeypat
     instance, _, _ = recognizer(monkeypatch, [prediction("PERSON", 4, 8, left=True)], [])
     with caplog.at_level("INFO"):
         instance.analyze(source)
-    assert "presidio_ner_boundary_fallback cluster_count=1" in caplog.text
+    assert "presidio_ner_boundary_fallback" in caplog.text and '"cluster_count": 1' in caplog.text
     assert source not in "\n".join(r.getMessage() for r in caplog.records)

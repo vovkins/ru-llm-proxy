@@ -7,6 +7,7 @@ import hmac
 import inspect
 import json
 import logging
+from ru_llm_logging import emit, request_id as http_request_id
 import math
 import os
 import re
@@ -101,15 +102,6 @@ except ImportError:  # pragma: no cover - local lightweight test env without Fas
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-if not any(
-    getattr(handler, "_ru_llm_proxy_guardrail_handler", False)
-    for handler in logger.handlers
-):
-    _guardrail_log_handler = logging.StreamHandler()
-    _guardrail_log_handler.setLevel(logging.INFO)
-    _guardrail_log_handler.setFormatter(logging.Formatter("%(message)s"))
-    _guardrail_log_handler._ru_llm_proxy_guardrail_handler = True
-    logger.addHandler(_guardrail_log_handler)
 
 
 # Presidio Analyzer service URL from environment
@@ -896,14 +888,7 @@ async def close_guardrail_dependency_clients() -> None:
 
 def _safe_log(level: int, event: str, **fields) -> None:
     """Write structured logs without prompt text or raw PII values."""
-    logger.log(
-        level,
-        json.dumps(
-            {"event": event, **fields},
-            ensure_ascii=False,
-            sort_keys=True,
-        ),
-    )
+    emit(logger, level, event, **fields)
 
 
 def _latency_ms(started_at: float) -> float:
@@ -3695,7 +3680,7 @@ class RuPIIGuardrail(CustomGuardrail):
 
     def _get_request_id(self, data: dict) -> str:
         """Generate a server-side mapping ID for request-scoped PII."""
-        return str(uuid.uuid4())
+        return http_request_id.get() or str(uuid.uuid4())
 
     @staticmethod
     def _get_response_request_id(data: dict) -> Optional[str]:

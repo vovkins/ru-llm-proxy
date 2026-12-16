@@ -47,8 +47,10 @@ def invoke(base, api, stream, guardrails, content, *, metadata=None):
     request = urllib.request.Request(base + path, data=json.dumps(data).encode(), headers=HEADERS)
     try:
         with urllib.request.urlopen(request, timeout=40) as response:
+            assert response.headers["x-ru-llm-proxy-request-id"] == response.headers["x-litellm-call-id"]
             return response.status, response.headers["x-litellm-call-id"], response.read().decode()
     except urllib.error.HTTPError as error:
+        assert error.headers["x-ru-llm-proxy-request-id"] == error.headers["x-litellm-call-id"]
         return error.code, error.headers["x-litellm-call-id"], error.read().decode()
 
 

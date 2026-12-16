@@ -12,6 +12,8 @@ run_suite() {
     "${compose[@]}" up --build -d --wait
     base="http://$("${compose[@]}" port litellm 4000)"
     curl --retry 180 --retry-delay 1 --retry-all-errors -fsS "$base/health/liveliness" >/dev/null
+    "${compose[@]}" logs --no-color --no-log-prefix litellm 2>&1 |
+        python3 -c 'import json,sys; rows=[json.loads(line) for line in sys.stdin]; assert rows and all(r["service"]["name"] == "litellm" for r in rows)'
     # LiteLLM creates its schema during startup; install the first-INSERT witness
     # only in this disposable functional database, before any measured request.
     "${compose[@]}" exec -T db psql -v ON_ERROR_STOP=1 -U postgres \

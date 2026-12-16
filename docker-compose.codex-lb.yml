@@ -31,6 +31,9 @@ services:
     ports:
       - "${CODEX_LB_METRICS_PORT:-9090}:9090"
     environment:
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_MAX_EVENT_BYTES: ${LOG_MAX_EVENT_BYTES:-8192}
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,db,redis,presidio-analyzer,litellm,nginx,codex-lb,codex-lb-db}

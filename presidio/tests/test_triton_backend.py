@@ -88,10 +88,19 @@ def test_reject_invalid_backend_settings(changes):
 
 
 def test_binary_transport_preserves_shapes_and_logits():
+    from ru_llm_logging import request_id
+    from uuid import uuid4
     model, state = fixture_model()
     inputs = {name: np.zeros((2, 386), dtype=np.int64) for name in
               ['input_ids', 'attention_mask', 'token_type_ids']}
-    result = model(**inputs).logits
+    uid = str(uuid4())
+    token = request_id.set(uid)
+    try:
+        result = model(**inputs).logits
+    finally:
+        request_id.reset(token)
+    assert state["last_inputs"]["id"] == uid
+    assert state["requests"][-1].headers["X-Ru-LLM-Request-ID"] == uid
     assert tuple(result.shape) == (2, 386, 17)
     assert result.dtype == np.float32
     assert np.all(result[..., 0] == 5)

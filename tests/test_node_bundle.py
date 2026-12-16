@@ -292,7 +292,8 @@ def test_validation_classifies_only_safe_facts(tmp_path, monkeypatch, stderr, co
     def run(command, **kwargs):
         assert command[:6] == ["docker", "run", "--rm", "--pull=never", "--network", "none"]
         assert command[-4:] == ["--entrypoint", "nginx", "private-sentinel", "-t"]
-        assert sum(arg.endswith(",readonly") for arg in command) == 3
+        assert sum(arg.endswith(",readonly") for arg in command) == 4
+        assert any("dst=/etc/nginx/nginx.conf,readonly" in arg for arg in command)
         assert kwargs["timeout"] == 30 and kwargs["capture_output"] and kwargs["check"]
         raise bundle.subprocess.CalledProcessError(125, command, output=b"private-sentinel", stderr=stderr)
     monkeypatch.setattr(bundle.subprocess, "run", run)

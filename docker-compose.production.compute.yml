@@ -1,10 +1,18 @@
 services:
   nginx:
     image: nginx:1.27-alpine
+    entrypoint: ["sh", "/etc/nginx/start.sh"]
+    environment:
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      NGINX_ENTRYPOINT_QUIET_LOGS: "1"
+      TZ: UTC
     restart: unless-stopped
     cpus: ${NGINX_CPUS}
     mem_limit: ${NGINX_MEMORY}
     volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/start.sh:/etc/nginx/start.sh:ro
       - ./nginx/conf.d/compute.conf:/etc/nginx/conf.d/default.conf:ro
       - ./nginx/conf.d/triton.conf:/etc/nginx/conf.d/triton.conf:ro
     healthcheck:

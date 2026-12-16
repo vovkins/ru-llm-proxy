@@ -152,14 +152,25 @@ Admin API закрываются SSO, VPN, mTLS, частной сетью ил�
 ## Подтверждения наблюдаемости
 
 `gateway_guardrail_audit` записывает одно решение до вызова
-модели: `request_id`, `model`, `status`, `latency_ms`, `guardrail_mode`,
-`call_type`, `policy_mode`, `policy_result`, `redaction_count`, `entity_counts`,
-а для блокировок — `block_reason`, `error_code` и ограниченные правила.
+модели: `request_id`, `event.duration`, `guardrail.status`, `guardrail.mode`,
+`guardrail.policy_mode`, `guardrail.policy_result`, `guardrail.redaction_count`,
+`guardrail.entity_counts`, а для блокировок — `guardrail.reason`, `error.code`
+(прежнее `error_code`) и разрешённые правила.
 
 При ошибке восстановления тот же `request_id` может фигурировать и в более
 позднем отказе. Наличие события аудита не доказывает, что в PostgreSQL
 появилась карточка. Сверяйте [режим журналирования](monitoring.md#структурированные-журналы)
 и [границы очистки и доступа](admin-access.md#доступ-к-monitor-и-logs).
+
+В эталонной цепочке Vector удаляет неизвестные поля до индексации и
+заменяет исходное сообщение названием события. `dynamic: false` сам по себе
+не очищает `_source`. Разрешённые диагностические метки заполняет доверенный
+код приложения: проверка формата метки не обнаруживает персональные данные.
+Проверка `make test-logging-elk` сравнивает `_source` с результатом фильтрации.
+В том числе проверяются `pii_guardrail_stream_restored`,
+`pii_guardrail_stream_incomplete` и `env_assignment_masked`. Для последнего
+индексируются только счётчики и разрешённая версия политики в `guardrail`,
+без имён и значений переменных.
 
 Событие `gateway_guardrail_request_shape` фиксирует форму и размер нагрузки до
 Analyzer. По серверному `request_id` оно сопоставляется с каждым безопасным

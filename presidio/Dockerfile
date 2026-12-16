@@ -83,6 +83,7 @@ COPY --from=model-download /opt/models /opt/models
 COPY presidio/model_artifact.py presidio/model_profiles.py presidio/result_merging.py presidio/entity_types.py ./
 COPY presidio/model_contract.py presidio/onnx_artifact.py presidio/string_spans.py ./
 COPY presidio/ner/ ./ner/
+COPY ru_llm_logging/ ./ru_llm_logging/
 COPY presidio/export_triton_model.py ./
 RUN set -eu; \
     if [ "$NER_DYNAMIC_SEQUENCE" = "1" ]; then \
@@ -125,6 +126,8 @@ ENV HF_HUB_OFFLINE=1 \
 
 COPY --from=runtime-artifact /runtime-models /opt/models
 COPY presidio/analyzer_server.py .
+COPY presidio/logging.json .
+COPY ru_llm_logging/ ./ru_llm_logging/
 COPY presidio/capacity.py .
 COPY presidio/entity_types.py .
 COPY presidio/model_artifact.py .
@@ -141,7 +144,7 @@ COPY presidio/ner/ ./ner/
 
 EXPOSE 5001
 ENV PRESIDIO_ANALYZER_WORKERS=1
-CMD ["sh", "-c", "exec uvicorn analyzer_server:app --host 0.0.0.0 --port 5001 --workers \"$PRESIDIO_ANALYZER_WORKERS\""]
+CMD ["sh", "-c", "exec uvicorn analyzer_server:app --log-config /app/logging.json --host 0.0.0.0 --port 5001 --workers \"$PRESIDIO_ANALYZER_WORKERS\""]
 
 FROM analyzer-runtime AS analyzer
 COPY --from=analyzer-common-build /usr/local /usr/local
@@ -155,6 +158,8 @@ COPY presidio/triton_entrypoint.py /opt/ru-ner/triton_entrypoint.py
 COPY presidio/model_artifact.py presidio/model_contract.py presidio/onnx_artifact.py /opt/ru-ner/
 COPY presidio/model_manifest.json /opt/ru-ner/
 COPY presidio/verify_triton_service.py /opt/ru-ner/
+COPY ru_llm_logging/ /opt/ru-ner/ru_llm_logging/
+ENV PYTHONPATH=/opt/ru-ner
 ENV TRITON_MODEL_INSTANCES=2
 EXPOSE 8000 8002
-ENTRYPOINT ["python3", "/opt/ru-ner/triton_entrypoint.py"]
+ENTRYPOINT ["python3", "-m", "ru_llm_logging.vendor", "triton", "python3", "/opt/ru-ner/triton_entrypoint.py"]

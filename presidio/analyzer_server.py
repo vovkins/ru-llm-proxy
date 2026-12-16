@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -16,6 +17,8 @@ from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal
+from ru_llm_logging import emit, request_id as current_request_id
+from ru_llm_logging.events import valid_request_id
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -65,7 +68,6 @@ ANALYZER_JSON_SCALAR_CHUNK_MAX_ITEMS = 128
 ANALYZER_JSON_SCALAR_CHUNK_MAX_CHARS = 32_768
 
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 try:
@@ -538,23 +540,50 @@ def _validate_analyzer_correlation(
     text_field_index: object,
 ) -> dict[str, str | int]:
     """Return only canonical bounded internal correlation values."""
-    if not isinstance(request_id, str) or not isinstance(text_field_index, str):
+    if not valid_request_id(request_id) or not isinstance(text_field_index, str):
         return {}
-    try:
-        canonical_request_id = str(uuid.UUID(request_id))
-    except (ValueError, AttributeError, TypeError):
-        return {}
-    if request_id.lower() != canonical_request_id:
-        return {}
-    if not text_field_index.isascii() or not text_field_index.isdecimal():
-        return {}
-    field_index = int(text_field_index)
-    if not 1 <= field_index <= 1_000_000:
+    if not re.fullmatch(r"[1-9][0-9]{0,5}|1000000", text_field_index):
         return {}
     return {
-        "request_id": canonical_request_id,
-        "text_field_index": field_index,
+        "request_id": request_id,
+        "text_field_index": int(text_field_index),
     }
+
+
+class AnalyzerAccess:
+    """Cover validation failures as well as work performed inside analyze()."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        started = time.monotonic_ns()
+        headers = Request(scope).headers
+        uid = headers.get(ANALYZER_REQUEST_ID_HEADER)
+        fields = _validate_analyzer_correlation(uid, headers.get(ANALYZER_TEXT_FIELD_INDEX_HEADER))
+        token = current_request_id.set(uid if valid_request_id(uid) else str(uuid.uuid4()))
+        status = None
+
+        async def respond(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, respond)
+        except Exception:
+            status = status or 500
+            raise
+        finally:
+            emit(logger, logging.INFO, "http_access", method=scope["method"], status_code=status,
+                 duration_ms=(time.monotonic_ns() - started) / 1_000_000, **fields)
+            current_request_id.reset(token)
+
+
+app.add_middleware(AnalyzerAccess)
 
 
 def _correlation_log_fields() -> dict[str, str | int]:
@@ -629,6 +658,7 @@ async def analyze(
         text_field_index_header,
     )
     context_token = _ANALYZER_CORRELATION_CONTEXT.set(correlation)
+    log_token = current_request_id.set(str(correlation.get("request_id") or current_request_id.get() or uuid.uuid4()))
     try:
         try:
             seconds = parse_budget(analysis_budget_header if isinstance(analysis_budget_header, str)
@@ -647,6 +677,7 @@ async def analyze(
                 return Response(status_code=499)
     finally:
         _ANALYZER_CORRELATION_CONTEXT.reset(context_token)
+        current_request_id.reset(log_token)
 
 
 async def _analyze_until_disconnect(
@@ -1529,21 +1560,7 @@ def _record_ner_inference(telemetry: NERInferenceTelemetry) -> None:
 
 def _safe_log(level: int, event: str, **fields) -> None:
     """Write structured Analyzer logs without request text or raw entity values."""
-    try:
-        logger.log(
-            level,
-            json.dumps(
-                {"event": event, **fields},
-                ensure_ascii=False,
-                sort_keys=True,
-            ),
-        )
-    except Exception as exc:
-        logger.warning(
-            "Structured log emission failed: event=%s error_type=%s",
-            event,
-            type(exc).__name__,
-        )
+    emit(logger, level, event, **fields)
 
 
 def _entity_counts_from_response(response: AnalyzeResponse) -> dict[str, int]:

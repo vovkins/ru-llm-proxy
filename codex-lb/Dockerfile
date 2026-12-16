@@ -27,4 +27,7 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
     CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 
+COPY ru_llm_logging/ /app/ru_llm_logging/
+ENV CODEX_LB_LOG_FORMAT=json
+CMD ["python", "-m", "ru_llm_logging.vendor", "codex-lb", "/app/scripts/docker-entrypoint.sh"]
 USER app

@@ -69,19 +69,30 @@
 `pii guardrail unavailable` недостаточно для установления причины.
 
 Для отказов guardrail возьмите серверный UUID из HTTP-заголовка
-`X-Ru-Llm-Proxy-Request-Id` и найдите `event=gateway_guardrail_audit` с тем же
-`request_id` и `status=blocked` в журналах LiteLLM. При сбое восстановления
-может быть и более ранняя запись `status=allowed` с тем же ID: исходящий запрос
+`X-Ru-Llm-Proxy-Request-Id` и найдите `event.action=gateway_guardrail_audit` с тем же
+`request_id` и `guardrail.status=blocked` в журналах LiteLLM. При сбое восстановления
+может быть и более ранняя запись `guardrail.status=allowed` с тем же ID: исходящий запрос
 уже прошёл проверку, а ошибка возникла при обработке ответа. В обращении к
 администратору достаточно указать UUID, время и HTTP-статус.
 
-Заголовок возвращается для `pii_blocked`, `pre_egress_policy_blocked`,
-`final_payload_leak_check_blocked`, `regulated_topic_policy_blocked`,
-`guardrail_dependency_unavailable`, `analyzer_overloaded`, `analyzer_unavailable`
-и `pii_preprocessing_timeout` в Chat Completions, Responses и Messages. Он не
-добавляется на успешные ответы, ошибки провайдера и другие отказы (например,
-`pii_history_storage_unavailable`). Если SSE уже начался с HTTP 200, последующий
-сбой не может изменить отправленные заголовки.
+Заголовок возвращается на успешных ответах LiteLLM, при ошибках аутентификации,
+отказах защиты и ошибках провайдера. Если SSE уже начался с HTTP 200, последующий
+сбой не может изменить заголовки: проверьте `gateway.outcome` в
+[`gateway_request_completed`](monitoring.md#структурированные-журналы).
+
+Если событий нет, проверьте порог `LOG_LEVEL`, `AUDIT_LOG_ENABLED` и прирост
+`ru_llm_logging_dropped_total` по `reason`. При `queue_full` сравните размер
+очереди с лимитом и проверьте скорость чтения stdout; при `write` проверьте
+доступность канала вывода. Если запись есть в контейнере, но в индексе
+появился `invalid_container_event`, сверьте версию схемы, `event.action`
+и версию преобразования Vector. Для 401/403 различайте отказ на входе
+(`auth_error`) и отказ после обращения к провайдеру (`upstream_failure`).
+
+Если при нескольких workers в LiteLLM нет `ru_llm_logging_*`, проверьте
+callback `prometheus`, ответ `/metrics/` конкретной реплики и доступность
+`PROMETHEUS_MULTIPROC_DIR` для записи. Не используйте один каталог между
+репликами: при старте LiteLLM очищает его. Если в перенаправленном файле
+повреждены строки, проверьте поддержку `flock` и наличие сторонних писателей.
 
 При временных `503` от guardrail (`analyzer_overloaded`, повторяемый
 `analyzer_unavailable` и `guardrail_dependency_unavailable`) Chat Completions,

@@ -58,15 +58,9 @@ def _set_ner_state(
 
 
 def _json_log_events(caplog, event):
-    events = []
-    for record in caplog.records:
-        try:
-            payload = json.loads(record.getMessage())
-        except json.JSONDecodeError:
-            continue
-        if payload.get("event") == event:
-            events.append(payload)
-    return events
+    from ru_llm_logging import Event
+    return [{"event": event, **r.msg.fields} for r in caplog.records
+            if isinstance(r.msg, Event) and r.msg.action == event]
 
 
 class _RecordingMetric:
@@ -206,6 +200,12 @@ def test_validate_analyzer_correlation_accepts_only_bounded_canonical_values():
     assert analyzer_server._validate_analyzer_correlation(request_id, "0") == {}
     assert analyzer_server._validate_analyzer_correlation(request_id, "1000001") == {}
     assert analyzer_server._validate_analyzer_correlation(request_id, "1.5") == {}
+    for index in ("01", "0000001", "１", "1\n"):
+        assert analyzer_server._validate_analyzer_correlation(request_id, index) == {}
+    for index in ("1", "999999", "1000000"):
+        assert analyzer_server._validate_analyzer_correlation(request_id, index)["text_field_index"] == int(index)
+    for invalid in ("AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", str(uuid.UUID(int=0))):
+        assert analyzer_server._validate_analyzer_correlation(invalid, "1") == {}
 
 
 def test_analyze_propagates_correlation_into_worker_and_safe_log(

@@ -1,0 +1,169 @@
+transforms:
+  normalized:
+    type: remap
+    inputs: [app]
+    drop_on_error: true
+    drop_on_abort: true
+    source: |
+      meta = {
+        "namespace": .kubernetes.pod_namespace,
+        "pod": .kubernetes.pod_name,
+        "container": .kubernetes.container_name,
+        "node": .kubernetes.pod_node_name
+      }
+      doc, err = parse_json(.message)
+      actions = [
+        "env_assignment_masked", "dictionary_substitution_failed_closed", "dictionary_substitution_failed_open",
+        "pii_guardrail_stream_restored", "pii_guardrail_stream_incomplete",
+        "application_starting", "application_ready", "application_stopped", "application_start_failed",
+        "application_exited", "application_log", "application_error", "asgi_log", "asgi_error",
+        "litellm_log", "litellm_error", "router_log", "router_error", "proxy_log", "proxy_error",
+        "vendor_log", "http_access", "analyzer_access", "triton_access", "codex_lb_request",
+        "gateway_attachment_request_shape", "gateway_deployment_attempt", "gateway_guardrail_audit",
+        "gateway_guardrail_request_shape", "gateway_request_completed", "dictionary_substitution_applied",
+        "dictionary_substitution_config_invalid", "final_payload_leak_check_blocked", "pii_analysis_cache",
+        "pii_guardrail_analyzer_overloaded", "pii_guardrail_analyzer_unavailable", "pii_guardrail_blocked",
+        "pii_guardrail_cleanup_failed", "pii_guardrail_client_disconnected", "pii_guardrail_failed_open",
+        "pii_guardrail_failed_closed", "pii_guardrail_dependency_client_close_failed",
+        "pii_guardrail_failure_cleanup", "pii_guardrail_failure_cleanup_failed", "pii_guardrail_masked",
+        "pii_guardrail_messages_stream_incomplete", "pii_guardrail_no_mapping", "pii_guardrail_restored",
+        "pii_guardrail_stream_close_failed", "pii_guardrail_unsupported_response", "pii_history_error",
+        "pii_request_cleanup_failed", "pre_egress_policy_blocked", "presidio_analyzer_phase",
+        "presidio_analyzer_request", "presidio_ner_boundary_fallback", "presidio_ner_inference",
+        "presidio_ner_startup_begin", "presidio_ner_startup_failed", "presidio_ner_startup_ready",
+        "presidio_ner_unavailable", "regulated_topic_policy_blocked", "synthetic_pii_allowlist_applied",
+        "upstream_http_pool_close_failed", "upstream_http_pool_closed", "upstream_messages_tool_stream_failed",
+        "upstream_responses_bridge_rejected", "upstream_stream_close_failed", "upstream_stream_result"
+      ]
+      stamp = parse_timestamp(string(doc."@timestamp") ?? "", format: "%+") ?? null
+      if err != null || !is_object(doc) || doc.schema_version != "1.0" ||
+         !includes(actions, doc.event.action) || !is_string(doc.message) || stamp == null ||
+         !includes(["litellm", "presidio-analyzer", "nginx", "triton", "codex-lb"], doc.service.name) ||
+         !includes(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], doc.log.level) {
+        . = {
+          "@timestamp": now(), "schema_version": "1.0",
+          "service": {"name": "collector"}, "log": {"level": "WARNING"},
+          "event": {"action": "invalid_container_event"}, "message": "Invalid container event"
+        }
+      } else {
+        # Never pass the source document through: unmapped fields remain in ES _source.
+        . = {
+          "@timestamp": stamp, "schema_version": "1.0",
+          "service": {"name": doc.service.name}, "log": {"level": doc.log.level},
+          "event": {"action": doc.event.action},
+          "http": {"request": {}, "response": {}}, "gateway": {}, "analyzer": {}, "nginx": {},
+          "message": replace(string!(doc.event.action), "_", " ")
+        }
+        uid = string(doc.request_id) ?? ""
+        if match(uid, r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$') ||
+           (doc.service.name == "nginx" && match(uid, r'^[0-9a-f]{32}$')) {
+          .request_id = uid
+        }
+        if doc.truncated == true { .truncated = true }
+        if is_integer(doc.event.duration) && int!(doc.event.duration) >= 0 {
+          .event.duration = doc.event.duration
+        }
+        if includes(["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS","OTHER"], doc.http.request.method) {
+          .http.request.method = doc.http.request.method
+        }
+        status = doc.http.response.status_code
+        if is_integer(status) && int!(status) >= 100 && int!(status) <= 599 {
+          .http.response.status_code = status
+        }
+        if includes(["success","auth_error","guardrail_refusal","upstream_failure","post_call_failure",
+                     "client_disconnected","cancelled","internal_error","http_error","incomplete",
+                     "stream_error","fail_open"], doc.gateway.outcome) {
+          .gateway.outcome = doc.gateway.outcome
+        }
+        if is_boolean(doc.gateway.stream) { .gateway.stream = doc.gateway.stream }
+        for_each(["attempt","deployment_attempts"]) -> |_i, key| {
+          v = get!(doc, ["gateway", key])
+          if is_integer(v) && int!(v) >= 0 { . = set!(., ["gateway", key], v) }
+        }
+        idx = doc.analyzer.text_field_index
+        if is_integer(idx) && int!(idx) >= 1 && int!(idx) <= 1000000 {
+          .analyzer.text_field_index = idx
+        }
+        if match(string(doc.nginx.field) ?? "", r'^([1-9][0-9]{0,5}|1000000)$') {
+          .nginx.field = doc.nginx.field
+        }
+        for_each(["upstream_status","upstream","time","connection"]) -> |_i, key| {
+          v = string(get!(doc, ["nginx", key])) ?? ""
+          if match(v, r'^[0-9. :,/-]{1,512}$') { . = set!(., ["nginx", key], v) }
+        }
+        if is_integer(doc.nginx.connection_requests) { .nginx.connection_requests = doc.nginx.connection_requests }
+        if includes(["blocked","allowed","masked","restored","skipped","error"], doc.guardrail.status) {
+          . = set!(., ["guardrail","status"], doc.guardrail.status)
+        }
+        if includes(["pre_call","post_call"], doc.guardrail.mode) {
+          . = set!(., ["guardrail","mode"], doc.guardrail.mode)
+        }
+        for_each(["guardrail","analyzer"]) -> |_i, ns| {
+          values = object(get!(doc, [ns])) ?? {}
+          for_each(values) -> |key, v| {
+            if includes(["reason","policy_mode","policy_result","failure_mode","failure_operation",
+                         "call_type","outcome","phase","result","failure_reason","failure_phase","failure_class",
+                         "ner_failure_phase","ner_failure_class","operation","request_format","api","state","ner_state",
+                         "pre_egress_policy_mode","final_payload_leak_check_mode","regulated_topic_policy_mode",
+                         "dictionary_substitutions_failure_mode","ner","precision","device_profile"], key) &&
+               match(string(v) ?? "", r'^[a-zA-Z][a-zA-Z0-9_]{0,63}$') {
+              . = set!(., [ns, key], v)
+            }
+            if includes(["stream","previous_response_id_present","prompt_cache_key_present","warmed_up",
+                         "dictionary_substitutions_enabled"], key) && is_boolean(v) {
+              . = set!(., [ns, key], v)
+            }
+            if includes(["redaction_count","finding_count","synthetic_allowlist_hit_count","dictionary_substitution_count",
+                         "hit_count","mapping_size","mapping_ttl_seconds","masked_count","restored_fields","substitution_count",
+                         "retry_after_seconds","attachment_bytes","attachment_count","shape_collection_latency_ms",
+                         "message_count","input_item_count","tool_definition_count","text_target_count","analyzer_candidate_count",
+                         "text_character_count","largest_text_target_character_count","opaque_encrypted_item_count",
+                         "input_character_count","text_chunk_count","entity_count","queue_wait_ms","windows_processed",
+                         "input_tokens","inference_batch_size","cluster_count","score_threshold","o_logit_bias"], key) &&
+               (is_integer(v) || is_float(v)) {
+              . = set!(., [ns, key], v)
+            }
+          }
+        }
+        for_each(["type","code"]) -> |_i, key| {
+          v = string(get!(doc, ["error", key])) ?? ""
+          if match(v, r'^[a-zA-Z][a-zA-Z0-9_]{0,63}$') { . = set!(., ["error", key], v) }
+        }
+        entities = split("PII PHONE_NUMBER EMAIL_ADDRESS RU_INN RU_KPP RU_OGRN RU_OGRNIP RU_BIK RU_SETTLEMENT_ACCOUNT RU_CORRESPONDENT_ACCOUNT RU_SNILS RU_PASSPORT CREDIT_CARD RU_ADDRESS INTERNAL_IP INTERNAL_DOMAIN HOSTNAME DB_URL JWT BEARER_TOKEN PRIVATE_KEY BASE64_DATA API_KEY SECRET_KEY AUTH_TOKEN LOGIN PASSWORD PERSON LOCATION ORGANIZATION CONTRACT_NUMBER", " ")
+        rules = split("env_secret_assignment kubeconfig_payload nginx_config_payload service_manifest_payload log_or_stacktrace_payload configured_canary bearer_token jwt_token private_key_marker provider_key aml_cft_internal_controls sanctions_watchlist_matching transaction_monitoring_thresholds suspicious_activity_playbook compliance_bypass_procedure", " ")
+        for_each(["guardrail","analyzer"]) -> |_i, ns| {
+          for_each(["entity_counts","synthetic_allowlist_entity_counts","rule_counts","capacity"]) -> |_j, name| {
+            counts = object(get!(doc, [ns, name])) ?? {}
+            for_each(counts) -> |key, v| {
+              if name == "capacity" && includes(["active","waiting","concurrency_limit","queue_limit",
+                 "queue_timeout_seconds","retry_after_seconds","service_time_ewma_seconds"], key) &&
+                 (is_integer(v) || is_float(v)) {
+                . = set!(., [ns, name, key], v)
+              } else if ((name == "rule_counts" && includes(rules, key)) ||
+                         (includes(["entity_counts","synthetic_allowlist_entity_counts"], name) && includes(entities, key))) &&
+                         is_integer(v) && int!(v) >= 0 {
+                . = set!(., [ns, name, key], v)
+              }
+            }
+          }
+          for_each(["rules","entity_types"]) -> |_j, name| {
+            allowed = if name == "rules" { rules } else { entities }
+            items = array(get!(doc, [ns, name])) ?? []
+            kept = filter(items) -> |_k, v| { includes(allowed, v) }
+            if length(kept) > 0 { . = set!(., [ns, name], unique(kept)) }
+          }
+        }
+        if doc.event.action == "env_assignment_masked" {
+          # This action has a narrower contract than general guardrail events.
+          .guardrail = {}
+          for_each(["name_count", "value_count"]) -> |_i, key| {
+            count = get!(doc, ["guardrail", key])
+            if is_integer(count) && int!(count) >= 0 { . = set!(., ["guardrail", key], count) }
+          }
+          if doc.guardrail.policy_version == "env54-v1" {
+            . = set!(., ["guardrail", "policy_version"], "env54-v1")
+          }
+        }
+        . = compact(.)
+      }
+      .kubernetes = meta

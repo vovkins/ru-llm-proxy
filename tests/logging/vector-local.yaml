@@ -1,0 +1,11 @@
+sources:
+  app:
+    type: stdin
+    decoding:
+      codec: json
+sinks:
+  output:
+    type: console
+    inputs: [normalized]
+    encoding:
+      codec: json

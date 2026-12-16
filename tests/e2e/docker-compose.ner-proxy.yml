@@ -106,6 +106,7 @@ services:
     volumes:
       - ./litellm-config.ner-proxy.yaml:/app/config.yaml:ro
       - ../../litellm_guardrails:/app/litellm_guardrails:ro
+      - ../../ru_llm_logging:/app/ru_llm_logging:ro
     depends_on:
       redis:
         condition: service_healthy
@@ -144,6 +145,7 @@ services:
     volumes:
       - ./litellm-config.ner-proxy.yaml:/app/config.yaml:ro
       - ../../litellm_guardrails:/app/litellm_guardrails:ro
+      - ../../ru_llm_logging:/app/ru_llm_logging:ro
     depends_on:
       redis:
         condition: service_healthy

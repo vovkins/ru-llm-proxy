@@ -214,6 +214,7 @@ def validate_nginx(root, directory, image):
     # No application networks, published ports, secrets, or host sysctls.
     try:
         subprocess.run(["docker", "run", "--rm", "--pull=never", "--network", "none",
+            "--mount", f"type=bind,src={root / 'nginx/nginx.conf'},dst=/etc/nginx/nginx.conf,readonly",
             "--mount", f"type=bind,src={directory},dst=/etc/nginx/node-config,readonly",
             "--mount", f"type=bind,src={root / 'nginx/conf.d/node-runtime.conf'},dst=/etc/nginx/conf.d/default.conf,readonly",
             "--mount", f"type=bind,src={root / 'nginx/conf.d/triton.conf'},dst=/etc/nginx/conf.d/triton.conf,readonly",

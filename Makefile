@@ -242,6 +242,20 @@ test-guardrail:
 	@echo "🧪 LiteLLM guardrail unit tests"
 	$(call run-unit,guardrail-tests,litellm_guardrails/tests)
 
+.PHONY: test-logging test-logging-vector test-logging-elk test-logging-e2e
+test-logging:
+	$(PYTHON_LOCAL) -m pytest -q tests/logging
+	PYTHONPATH=. $(PYTHON_LOCAL) tests/logging/benchmark.py
+
+test-logging-vector:
+	PYTHONPATH=. $(PYTHON_LOCAL) tests/logging/vector.py
+
+test-logging-elk:
+	PYTHONPATH=. $(PYTHON_LOCAL) tests/logging/vector.py --elk
+
+test-logging-e2e:
+	bash tests/e2e/test_guardrail_request_id.sh
+
 .PHONY: test-guardrail-ui
 test-guardrail-ui:
 	bash tests/e2e/test_guardrail_ui.sh

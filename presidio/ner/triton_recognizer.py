@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from ru_llm_logging import emit
 import json
 import os
 import re
@@ -724,7 +725,7 @@ class TritonNERRecognizer:
             self._failure_class = failure_class
             self._generation += 1
             self._next_probe_at = time.monotonic() + 5.0
-        logger.error("NER unavailable phase=%s failure_class=%s", phase, failure_class)
+        emit(logger, logging.ERROR, "presidio_ner_unavailable", phase=phase, failure_class=failure_class)
 
     def close(self) -> None:
         # ASGI lifespan shutdown runs after active request workers have drained.
@@ -1581,7 +1582,7 @@ class TritonNERRecognizer:
                             additive=True,
                         ))
                 if remaining:
-                    logger.info("presidio_ner_boundary_fallback cluster_count=%d", len(remaining))
+                    emit(logger, logging.INFO, "presidio_ner_boundary_fallback", cluster_count=len(remaining))
             except NERInferenceCancelled:
                 raise
             except NERBackendError as error:
