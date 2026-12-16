@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import logging
+from ru_llm_logging import emit
 import os
 import ssl
 import time
@@ -31,10 +32,6 @@ IDLE_POOL_SECONDS = 60
 _MANAGERS = WeakKeyDictionary()
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
-if not logger.handlers:
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    logger.addHandler(handler)
 
 
 def transport_request_id(data):
@@ -44,7 +41,7 @@ def transport_request_id(data):
 
 
 def _log(event, *, level=logging.INFO, **fields):
-    logger.log(level, json.dumps({"event": event, **fields}, sort_keys=True))
+    emit(logger, level, event, **fields)
 
 
 class _NoCookies(DefaultCookiePolicy):

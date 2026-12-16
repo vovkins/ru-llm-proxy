@@ -2,6 +2,9 @@
 
 if __name__ in {"__main__", "__mp_main__"}:
     from litellm.proxy.proxy_server import app
+    from ru_llm_logging.runtime import install
+
+    install("litellm")
 
     from litellm_guardrails.attachment_policy import RejectFileUploadsMiddleware
     from litellm_guardrails.request_cancellation import RequestCancellationMiddleware

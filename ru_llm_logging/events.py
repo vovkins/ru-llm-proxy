@@ -48,14 +48,17 @@ class Event:
     fields: dict[str, Any]
 
     def __str__(self) -> str:
-        return self.action
+        details = _safe_fields(self.fields)
+        if _label(self.fields.get("error_type")):
+            details["error_type"] = self.fields["error_type"]
+        return f"{self.action} {json.dumps(details)}"
 
 
 def emit(logger: logging.Logger, level: int, action: str, **fields: Any) -> None:
     """Keep logging failures off the inference path, including custom handlers."""
     try:
         logger.log(level, Event(action, fields))
-    except Exception:
+    except Exception:  # noqa: BLE001
         # Reporting a handler failure through logging would recurse.
         return
 
@@ -77,7 +80,7 @@ _LABELS = frozenset("""
     pre_egress_policy_mode final_payload_leak_check_mode regulated_topic_policy_mode
     dictionary_substitutions_failure_mode block_reason operation phase outcome result
     failure_reason failure_phase failure_class ner_failure_phase ner_failure_class
-    request_format api reason ner ner_state state precision device_profile stream_failure
+    request_format api reason ner ner_state state precision device_profile
 """.split())
 _ENTITY_TYPES = frozenset("""
     PHONE_NUMBER EMAIL_ADDRESS RU_INN RU_KPP RU_OGRN RU_OGRNIP RU_BIK RU_SETTLEMENT_ACCOUNT
@@ -86,6 +89,12 @@ _ENTITY_TYPES = frozenset("""
     SECRET_KEY AUTH_TOKEN LOGIN PASSWORD PERSON LOCATION ORGANIZATION CONTRACT_NUMBER
 """.split())
 _LABEL = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+_RULES = frozenset("""
+    env_secret_assignment kubeconfig_payload nginx_config_payload service_manifest_payload
+    log_or_stacktrace_payload configured_canary bearer_token jwt_token private_key_marker
+    provider_key aml_cft_internal_controls sanctions_watchlist_matching
+    transaction_monitoring_thresholds suspicious_activity_playbook compliance_bypass_procedure
+""".split())
 
 
 def _label(value: Any) -> bool:
@@ -104,6 +113,11 @@ def _safe_fields(fields: dict[str, Any]) -> dict[str, Any]:
         elif key in _LABELS and _label(value):
             name = {"guardrail_mode": "mode", "block_reason": "reason"}.get(key, key)
             result[name] = value
+        elif key in ("rules", "entity_types") and isinstance(value, (tuple, list)):
+            allowed = _RULES if key == "rules" else _ENTITY_TYPES
+            result[key] = sorted({item for item in value if isinstance(item, str) and item in allowed})
+        elif key == "rule_counts" and isinstance(value, dict):
+            result[key] = {k: v for k, v in value.items() if k in _RULES and type(v) is int}
         elif key in (
             "entity_counts",
             "synthetic_allowlist_entity_counts",
