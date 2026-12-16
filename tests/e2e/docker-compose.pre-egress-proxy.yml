@@ -50,6 +50,7 @@ services:
     volumes:
       - ./litellm-config.pre-egress-proxy.yaml:/app/config.yaml:ro
       - ../../litellm_guardrails:/app/litellm_guardrails:ro
+      - ../../ru_llm_logging:/app/ru_llm_logging:ro
       - ./check_responses_history.py:/workspace/tests/e2e/check_responses_history.py:ro
       - ./check_responses_state_redis.py:/workspace/tests/e2e/check_responses_state_redis.py:ro
       - ./check_responses_chat_bridge.py:/workspace/tests/e2e/check_responses_chat_bridge.py:ro

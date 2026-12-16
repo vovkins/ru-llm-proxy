@@ -19,7 +19,6 @@ _T = TypeVar("_T")
 _REQUEST_MAPPING_CLEANUPS: ContextVar[dict | None] = ContextVar(
     "ru_pii_request_mapping_cleanups", default=None,
 )
-_AUDIT_ID_HEADER = b"x-ru-llm-proxy-request-id"
 _RETRY_AFTER_HEADER = b"retry-after"
 
 
@@ -171,24 +170,15 @@ class RequestCancellationMiddleware:
         async def send_with_guardrail_headers(message):
             if message["type"] == "http.response.start":
                 headers = message.get("headers", ())
-                request_id = audit_response.request_id
-                # Reserve the header for locally audited refusals, not the provider.
-                publish = (message["status"] in (422, 503)
-                           and message["status"] == audit_response.refusal_status
-                           and request_id is not None)
-                if publish or any(name.lower() == _AUDIT_ID_HEADER for name, _ in headers):
-                    headers = [(name, value) for name, value in headers
-                               if name.lower() != _AUDIT_ID_HEADER]
-                    if publish:
-                        headers.append((_AUDIT_ID_HEADER, request_id.encode("ascii")))
-                        retry_after = audit_response.retry_after_seconds
-                        # LiteLLM's Messages endpoint can discard the exception headers.
-                        if (
-                            is_messages and message["status"] == 503 and retry_after is not None
-                            and not any(name.lower() == _RETRY_AFTER_HEADER for name, _ in headers)
-                        ):
-                            headers.append((_RETRY_AFTER_HEADER, str(retry_after).encode("ascii")))
-                    message = {**message, "headers": headers}
+                retry_after = audit_response.retry_after_seconds
+                if (
+                    is_messages and message["status"] == audit_response.refusal_status == 503
+                    and retry_after is not None
+                    and not any(name.lower() == _RETRY_AFTER_HEADER for name, _ in headers)
+                ):
+                    message = {**message, "headers": [
+                        *headers, (_RETRY_AFTER_HEADER, str(retry_after).encode("ascii")),
+                    ]}
             await send(message)
 
         try:

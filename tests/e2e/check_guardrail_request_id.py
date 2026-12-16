@@ -90,11 +90,12 @@ def matrix(text, status, audit_code, retry_after=None, *, routes=ROUTES, streams
 def negative_controls():
     for base, route in product(TARGETS, ROUTES):
         status, headers, _ = send(base, route, "Summarize the deployment plan.", False)
-        assert status == 200 and HEADER not in headers, (base, route, status)
+        assert status == 200 and UUID(headers[HEADER]).version == 4, (base, route, status)
+        assert headers[HEADER] == headers["x-litellm-call-id"]
         assert "Retry-After" not in headers, (base, route, status)
         for expected in (422, 503):
             status, headers, _ = send(base, route, f"REQUEST_ID_PROVIDER_ERROR_{expected}", False)
-            assert status == expected and HEADER not in headers, (base, route, status)
+            assert status == expected and UUID(headers[HEADER]).version == 4, (base, route, status)
             if route == "messages":
                 assert "Retry-After" not in headers, (base, route, status)
 
@@ -177,7 +178,7 @@ def main(mode):
                routes=("chat/completions", "messages"), operation="mapping_save")
         for base, stream in product(TARGETS, (False, True)):
             status, headers, body = send(base, "responses", f"Synthetic contact {PII}.", stream)
-            assert status == 503 and HEADER not in headers, (base, stream, status)
+            assert status == 503 and UUID(headers[HEADER]).version == 4, (base, stream, status)
             assert b"pii_history_storage_unavailable" in body
     elif mode == "mapping-load":
         matrix(f"Synthetic contact {PII}.", 503, "guardrail_dependency_unavailable", "1",

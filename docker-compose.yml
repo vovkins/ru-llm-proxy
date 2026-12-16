@@ -32,6 +32,7 @@ services:
     volumes:
       - ./litellm-config.yaml:/app/config.yaml:ro
       - ./litellm_guardrails:/app/litellm_guardrails:ro
+      - ./ru_llm_logging:/app/ru_llm_logging:ro
     environment:
       - HTTP_PROXY=${HTTP_PROXY:-}
       - HTTPS_PROXY=${HTTPS_PROXY:-}
