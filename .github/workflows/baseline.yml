@@ -26,6 +26,7 @@ jobs:
 
       - name: Validate shell syntax
         run: |
+          sh -n nginx/start.sh
           bash -n scripts/setup_env.sh
           bash -n scripts/create_virtual_key.sh
           bash -n scripts/setup_codex_lb.sh
@@ -142,6 +143,17 @@ jobs:
 
       - name: Run static regression tests
         run: make test-static
+
+  logging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest pytest-asyncio
+      - run: make test-logging test-logging-e2e
 
   guardrail-unit:
     runs-on: ubuntu-latest

@@ -9,6 +9,24 @@ from ru_llm_logging import StructuredFormatter, request_id
 
 
 @pytest.mark.asyncio
+async def test_unhandled_failure_returns_one_correlated_500(caplog):
+    sent = []
+
+    async def app(scope, receive, send):
+        raise RuntimeError("PRIVATE")
+
+    async def send(message):
+        sent.append(message)
+
+    with caplog.at_level(logging.INFO), pytest.raises(RuntimeError):
+        await RequestIdMiddleware(app)({"type": "http", "method": "GET"}, None, send)
+    assert sent[0]["status"] == 500
+    assert dict(sent[0]["headers"])[b"x-ru-llm-proxy-request-id"]
+    assert request_id.get() is None
+    assert "PRIVATE" not in str(sent) + caplog.text
+
+
+@pytest.mark.asyncio
 async def test_parallel_sse_correlation_and_status(caplog):
     observed = {}
     formatter = StructuredFormatter("litellm")

@@ -50,6 +50,7 @@ def invoke(base, api, stream, guardrails, content, *, metadata=None):
             assert response.headers["x-ru-llm-proxy-request-id"] == response.headers["x-litellm-call-id"]
             return response.status, response.headers["x-litellm-call-id"], response.read().decode()
     except urllib.error.HTTPError as error:
+        assert error.headers["x-ru-llm-proxy-request-id"] == error.headers["x-litellm-call-id"]
         return error.code, error.headers["x-litellm-call-id"], error.read().decode()
 
 

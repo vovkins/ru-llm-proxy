@@ -90,10 +90,11 @@ def matrix(text, status, audit_code, retry_after=None, *, routes=ROUTES, streams
 
 def negative_controls():
     for base, route in product(TARGETS, ROUTES):
-        status, headers, _ = send(base, route, "Summarize the deployment plan.", False)
-        assert status == 200 and UUID(headers[HEADER]).version == 4, (base, route, status)
-        assert headers[HEADER] == headers["x-litellm-call-id"]
-        assert "Retry-After" not in headers, (base, route, status)
+        for stream in (False, True):
+            status, headers, _ = send(base, route, "Summarize the deployment plan.", stream)
+            assert status == 200 and UUID(headers[HEADER]).version == 4, (base, route, status)
+            assert headers[HEADER] == headers["x-litellm-call-id"]
+            assert "Retry-After" not in headers, (base, route, status)
         for expected in (422, 503):
             status, headers, _ = send(base, route, f"REQUEST_ID_PROVIDER_ERROR_{expected}", False)
             assert status == expected and UUID(headers[HEADER]).version == 4, (base, route, status)

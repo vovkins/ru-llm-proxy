@@ -22,6 +22,7 @@ class Lifecycle:
     complete: bool = False
     stream: bool = False
     failure: str | None = None
+    attempts: int = 0
 
     def outcome(self) -> str:
         if self.failure:
@@ -30,6 +31,8 @@ class Lifecycle:
             return "incomplete"
         if self.status in (401, 403):
             return "auth_error"
+        if self.status is not None and self.status >= 400 and self.attempts:
+            return "upstream_failure"
         if self.status is None or self.status >= 400:
             return "http_error"
         return "success"
@@ -43,6 +46,13 @@ def mark_failure(reason: str) -> None:
     state = _lifecycle.get()
     if state is not None and not state.failure:
         state.failure = reason
+
+
+def deployment_attempt() -> None:
+    state = _lifecycle.get()
+    if state is not None:
+        state.attempts += 1
+        emit(logger, logging.DEBUG, "gateway_deployment_attempt", attempt=state.attempts)
 
 
 class RequestIdMiddleware:
@@ -88,10 +98,17 @@ class RequestIdMiddleware:
             raise
         except Exception:
             mark_failure("internal_error")
+            if state.status is None:
+                # Starlette's outer ServerErrorMiddleware would otherwise send
+                # an uncorrelated 500 after our context had been reset.
+                await respond({"type": "http.response.start", "status": 500,
+                               "headers": [(b"content-type", b"text/plain; charset=utf-8")]})
+                await respond({"type": "http.response.body", "body": b"Internal Server Error"})
             raise
         finally:
             emit(logger, logging.INFO, "gateway_request_completed",
                  method=scope.get("method"), status_code=state.status, stream=state.stream,
+                 deployment_attempts=state.attempts,
                  duration_ms=(time.monotonic_ns() - started) / 1_000_000, outcome=state.outcome())
             _lifecycle.reset(lifecycle_token)
             request_id.reset(token)
