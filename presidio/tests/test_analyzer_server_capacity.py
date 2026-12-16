@@ -58,15 +58,9 @@ def _set_ner_state(
 
 
 def _json_log_events(caplog, event):
-    events = []
-    for record in caplog.records:
-        try:
-            payload = json.loads(record.getMessage())
-        except json.JSONDecodeError:
-            continue
-        if payload.get("event") == event:
-            events.append(payload)
-    return events
+    from ru_llm_logging import Event
+    return [{"event": event, **r.msg.fields} for r in caplog.records
+            if isinstance(r.msg, Event) and r.msg.action == event]
 
 
 class _RecordingMetric:
