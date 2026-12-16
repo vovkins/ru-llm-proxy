@@ -152,9 +152,10 @@ Admin API закрываются SSO, VPN, mTLS, частной сетью ил�
 ## Подтверждения наблюдаемости
 
 `gateway_guardrail_audit` записывает одно решение до вызова
-модели: `request_id`, `model`, `status`, `latency_ms`, `guardrail_mode`,
-`call_type`, `policy_mode`, `policy_result`, `redaction_count`, `entity_counts`,
-а для блокировок — `block_reason`, `error_code` и ограниченные правила.
+модели: `request_id`, `event.duration`, `guardrail.status`, `guardrail.mode`,
+`guardrail.policy_mode`, `guardrail.policy_result`, `guardrail.redaction_count`,
+`guardrail.entity_counts`, а для блокировок — `guardrail.reason`, `error.code`
+(прежнее `error_code`) и разрешённые правила.
 
 При ошибке восстановления тот же `request_id` может фигурировать и в более
 позднем отказе. Наличие события аудита не доказывает, что в PostgreSQL
