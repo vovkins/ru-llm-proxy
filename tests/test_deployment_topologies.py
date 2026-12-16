@@ -28,6 +28,63 @@ def clean_context(monkeypatch):
     monkeypatch.setenv("ENV_FILE", "/nonexistent/issue96-test-env")
 
 
+@pytest.mark.parametrize("url,proxy,bypass", [
+    ("http://pool.example.org/v1", "http://proxy", ""),
+    ("https://pool.example.org/v1?query", "http://proxy", ""),
+    ("https://key@pool.example.org/v1", "http://proxy", ""),
+    ("https://pool.example.org/../v1", "http://proxy", ""),
+    ("https://pool.example.org/v1", "", ""),
+    ("https://pool.example.org/v1", "http://proxy", ".example.org"),
+    ("https://pool.example.org/v1", "http://proxy", "db,pool.example.org:443"),
+    ("https://pool.example.org/v1", "http://proxy", "*"),
+])
+def test_remote_requires_inspected_origin(url, proxy, bypass):
+    with pytest.raises(deployment.DeploymentError):
+        deployment.check_remote_url(url, proxy, bypass)
+
+
+@pytest.mark.parametrize("role", [None, "primary"])
+def test_production_remote_uses_only_the_existing_api_key(tmp_path, monkeypatch, role):
+    path = tmp_path / ".env"
+    url = "https://pool.example.org/v1"
+    path.write_text(f"CODEX_LB_MODE=remote\nCODEX_LB_BASE_URL={url}\n"
+                    "HTTPS_PROXY=http://squid:3128\nCODEX_LB_API_KEY=fake-key\n"
+                    "POSTGRES_PASSWORD=test\nUI_PASSWORD=test\nLITELLM_SALT_KEY=test\nLITELLM_MASTER_KEY=test\n")
+    monkeypatch.setenv("CODEX_LB_BASE_URL", "http://wrong")
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("TOPOLOGY", "production")
+    if role:
+        monkeypatch.setenv("NODE_ROLE", role)
+        monkeypatch.setenv("NODE_CONFIG", str(ROOT / "deploy/nodes.example.json"))
+    ctx = deployment.Context(env_file=str(path), stack="litellm-presidio-codex-lb")
+    ctx.guard("preflight")
+    services = ctx.model["services"]
+    assert set(services) == set(ctx.counts)
+    assert not {"codex-lb", "codex-lb-db"} & set(services)
+    assert all(port["target"] != 2455 for port in services["nginx"]["ports"])
+    llm = services["litellm"]
+    assert llm["scale"] == 2
+    assert llm["environment"]["CODEX_LB_BASE_URL"] == url
+    assert llm["environment"]["CODEX_LB_API_KEY"] == "fake-key"
+    assert llm["environment"]["https_proxy"] == "http://squid:3128"
+    assert "codex-lb" not in llm.get("depends_on", {})
+
+
+@pytest.mark.parametrize("stack,topology,role", [
+    ("litellm-presidio", "production", None),
+    ("litellm-presidio-codex-lb", "functional", None),
+    ("litellm-presidio-codex-lb", "production", "compute"),
+])
+def test_remote_not_in_other_modes(tmp_path, monkeypatch, stack, topology, role):
+    path = tmp_path / ".env"
+    path.write_text("CODEX_LB_MODE=remote\n")
+    monkeypatch.setenv("TOPOLOGY", topology)
+    if role:
+        monkeypatch.setenv("NODE_ROLE", role)
+    with pytest.raises(deployment.DeploymentError, match="remote требует"):
+        deployment.Context(env_file=str(path), stack=stack)
+
+
 @pytest.mark.parametrize("mode", ["MASK", "mask", "BLOCK", "block"])
 def test_mode_is_normalized_and_explicit_choice_persists(tmp_path, monkeypatch, mode):
     path = tmp_path / ".env"
@@ -225,6 +282,8 @@ def test_effective_profile_keeps_functional_and_explicit_queue_settings(tmp_path
         stack="litellm-presidio-codex-lb" if extended else "litellm-presidio")
     services = context.model["services"]
     analyzer = services["presidio-analyzer"]
+    if extended:
+        assert services["litellm"]["environment"]["CODEX_LB_BASE_URL"] == "http://codex-lb:2455/v1"
     env = analyzer["environment"]
     expected = "23" if override == "environment" else "17" if override == "file" else "45" if topology == "production" else "30"
     assert env["PRESIDIO_ANALYZER_QUEUE_TIMEOUT_SECONDS"] == expected

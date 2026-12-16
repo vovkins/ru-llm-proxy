@@ -1,0 +1,9 @@
+services:
+  litellm:
+    volumes:
+      - ./litellm-config.codex-lb.yaml:/app/config.yaml:ro
+    environment:
+      CODEX_LB_API_KEY: ${CODEX_LB_API_KEY:?Set CODEX_LB_API_KEY}
+      CODEX_LB_BASE_URL: ${CODEX_LB_BASE_URL:?Set CODEX_LB_BASE_URL}
+    labels:
+      ru-llm-proxy.codex-lb-mode: remote
