@@ -1,6 +1,7 @@
 """Tests for source-aware Analyzer result merging."""
 
 import itertools
+import json
 import sys
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from result_merging import (  # noqa: E402
     contract_context_evidence,
     detection_source,
     merge_results,
+    span_coverage_preserved,
 )
 
 
@@ -806,6 +808,66 @@ def test_word_piece_name_is_kept_on_its_own_or_next_to_a_secret():
     for result in merge_results(text, [login, piece]).results:
         covered.update(range(result.start, result.end))
     assert set(range(text.index("ci"), len(text))) <= covered
+
+
+@pytest.mark.parametrize("as_argument", [False, True])
+@pytest.mark.parametrize(
+    ("text", "piece"),
+    [
+        ("Статус завершения: Done.", "Don"),
+        ("Completion status: Pending.", "Pend"),
+        ("this.Smirnov = true;", "irnov"),
+        ("this.Petrov = false;", "etrov"),
+    ],
+)
+def test_partial_person_is_suppressed_in_a_confirmed_nondata_value(text, piece, as_argument):
+    view = None
+    if as_argument:
+        from recognizers.json_strings import JsonArgumentView
+
+        view = JsonArgumentView.parse(json.dumps({"note": text}, ensure_ascii=False), lambda: None)
+        assert view is not None
+        text = view.text
+    start = text.index(piece)
+    finding = _result("PERSON", start, start + len(piece), 0.8, SOURCE_NER)
+
+    assert not merge_results(text, [finding], argument_view=view).results
+
+
+@pytest.mark.parametrize(
+    ("text", "piece"),
+    [
+        ("Имя клиента: Done.", "Don"),
+        ("Статус завершения: Done Smith.", "Don"),
+        ("Статус завершения: Done.", "Done"),
+        ("this.Smirnov = true;", "Smirnov"),
+        ('const value = "this.Smirnov = true;";', "irnov"),
+        ('this.Smirnov = "true";', "irnov"),
+    ],
+)
+def test_person_span_is_kept_without_confirmed_nondata_evidence(text, piece):
+    start = text.index(piece)
+    finding = _result("PERSON", start, start + len(piece), 0.8, SOURCE_NER)
+
+    assert merge_results(text, [finding]).results
+
+
+def test_nondata_value_does_not_remove_other_sources_or_argument_data():
+    from recognizers.json_strings import JsonArgumentView
+
+    text = "this.Smirnov = true;"
+    start = text.index("irnov")
+    person = _result("PERSON", start, start + 5, 0.8, SOURCE_NER)
+    credential = _result("LOGIN", start, start + 1, 0.95, SOURCE_NATIVE_CREDENTIAL)
+    outcome = merge_results(text, [person, credential])
+    assert span_coverage_preserved([person, credential], outcome.results)
+    assert credential in outcome.results
+
+    view = JsonArgumentView.parse(json.dumps({"username": text}), lambda: None)
+    assert view is not None
+    start = view.text.index("irnov")
+    person = _result("PERSON", start, start + 5, 0.8, SOURCE_NER)
+    assert merge_results(view.text, [person], argument_view=view).results == (person,)
 
 
 @pytest.mark.parametrize(

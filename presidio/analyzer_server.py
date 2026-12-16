@@ -431,7 +431,7 @@ async def lifespan(_app: FastAPI):
             o_logit_bias=runtime.get("o_logit_bias", 0.0),
             span_postprocessing=runtime.get("span_postprocessing", "none"),
         )
-    except Exception:
+    except Exception as exc:
         phase = ner_recognizer.failure_phase() or "startup"
         failure_class = ner_recognizer.failure_class() or "startup_failed"
         ANALYZER_FAILURES.labels(reason="ner_startup_failed").inc()
@@ -446,6 +446,7 @@ async def lifespan(_app: FastAPI):
             failure_class=failure_class,
             model=MODEL_ID,
             revision=MODEL_REVISION,
+            **ner_recognizer.startup_failure_details(exc),
         )
         raise RuntimeError(
             "CPU Triton NER is required but failed to load. "
@@ -1199,6 +1200,8 @@ def _analyze_sync(request: AnalyzeRequest) -> AnalyzeResponse:
         merge_started_at = time.perf_counter()
         merge_kwargs = dict(requested_entities=request.entities,
                             score_threshold=request.score_threshold, sentence_starts=sentence_starts)
+        if argument_view is not None:
+            merge_kwargs["argument_view"] = argument_view
         try:
             merge_outcome = merge_results(request.text, results, **merge_kwargs)
             if person_window is not None and person_window.used:

@@ -6,10 +6,13 @@ import re
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
 from presidio_analyzer import RecognizerResult
 from string_spans import StringSpans
+
+if TYPE_CHECKING:
+    from recognizers.json_strings import JsonArgumentView
 
 
 DETECTION_SOURCE_METADATA_KEY = "ru_llm_detection_source"
@@ -90,6 +93,7 @@ _INERT_NER_CREDENTIAL_VALUES = frozenset(
         "your_api_key",
     }
 )
+_SSH_HOST_TAIL_RE = re.compile(r"^@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _ENTITY_SPECIFICITY = {
     "PRIVATE_KEY": 0,
     "DB_URL": 1,
@@ -163,6 +167,17 @@ _TRAILING_INITIALS_RE = re.compile(r"[ \t\u00a0]+[А-ЯЁ]\.(?:[ \t\u00a0]?[А-�
 _IDENTIFIER_CHARACTERS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 )
+_COMPLETION_STATUS_RE = re.compile(
+    r"[ \t]*(?:статус[ \t]+завершения|completion[ \t]+status)[ \t]*:[ \t]*"
+    r"(?P<value>done|completed|finished|failed|pending|running|skipped|cancell?ed)"
+    r"[.!]?[ \t]*(?:\r?\n)?",
+    re.IGNORECASE,
+)
+_BOOLEAN_PROPERTY_ASSIGNMENT_RE = re.compile(
+    r"[ \t]*this\.(?P<value>[A-Za-z_$][A-Za-z0-9_$]{0,63})[ \t]*=[ \t]*"
+    r"(?:true|false)[ \t]*;[ \t]*(?:\r?\n)?"
+)
+_FREE_TEXT_ARGUMENT_KEYS = frozenset({"note", "text", "content", "code"})
 # camelCase, ACRONYMWord, snake_case or letters mixed with digits.
 # Generic model predictions that never correct another detection's boundaries.
 _STATISTICAL_RECOGNIZERS = frozenset({"SpacyRecognizer"})
@@ -281,6 +296,7 @@ class NameContext:
     start: int
     end: int
     legal_form_end: int | None = None
+    explicit_organization_field: bool = False
 
 
 def name_context_evidence(text: str) -> tuple[NameContext, ...]:
@@ -292,6 +308,7 @@ def name_context_evidence(text: str) -> tuple[NameContext, ...]:
             tail = text[end : end + 18]
             if re.match(r"[ \t\u00a0]{1,16}[А-ЯЁ]", tail):
                 continue
+            explicit_org_field = False
             if pattern is _COMPANY_NAME_RE:
                 prefix = text[max(0, match.start() - 64) : match.start()].rstrip(" \t\u00a0")
                 if not prefix and match.start() > 64:
@@ -302,6 +319,7 @@ def name_context_evidence(text: str) -> tuple[NameContext, ...]:
                 legal_end = None
             else:
                 entity_type = "PERSON" if match.group("person") else "ORGANIZATION"
+                explicit_org_field = bool(match.group("organization"))
                 legal_end = match.end("legal") if match.group("legal") else None
                 if entity_type == "PERSON" and any(
                     _LEGAL_FORM_RE.fullmatch(word) for word in text[start:end].split()
@@ -310,7 +328,9 @@ def name_context_evidence(text: str) -> tuple[NameContext, ...]:
                 if legal_end is not None:
                     start = match.start("legal")
             if end - start <= 128:
-                contexts.append(NameContext(entity_type, start, end, legal_end))
+                contexts.append(
+                    NameContext(entity_type, start, end, legal_end, explicit_org_field)
+                )
     return tuple(dict.fromkeys(contexts))
 
 
@@ -481,6 +501,40 @@ def _is_sentence_boundary(text: str, index: int) -> bool:
     return True
 
 
+def _is_person_fragment_in_nondata_value(
+    text: str,
+    start: int,
+    end: int,
+    strings: StringSpans,
+    argument_view: JsonArgumentView | None,
+) -> bool:
+    """Require a complete status field or a single boolean assignment as evidence."""
+    if argument_view is not None:
+        index = bisect_right(argument_view.starts, start) - 1
+        if index < 0:
+            return False
+        scalar = argument_view.scalars[index]
+        offsets = scalar.compact_offsets
+        if (
+            scalar.is_key or scalar.key not in _FREE_TEXT_ARGUMENT_KEYS
+            or scalar.decoded is None or end > offsets[-1]
+        ):
+            return False
+        left, right = bisect_left(offsets, start), bisect_left(offsets, end)
+        if (offsets[left], offsets[right]) != (start, end):
+            return False
+        start, end = left, right
+        text = scalar.decoded
+    elif strings.at(start) is not None:
+        return False
+
+    match = _COMPLETION_STATUS_RE.fullmatch(text) or _BOOLEAN_PROPERTY_ASSIGNMENT_RE.fullmatch(text)
+    if match is None:
+        return False
+    left, right = match.span("value")
+    return left <= start < end <= right and (start, end) != (left, right)
+
+
 def merge_results(
     text: str,
     results: Iterable[RecognizerResult],
@@ -488,6 +542,7 @@ def merge_results(
     requested_entities: Iterable[str] | None = None,
     score_threshold: float = 0.0,
     sentence_starts: Iterable[int] = (),
+    argument_view: JsonArgumentView | None = None,
 ) -> MergeOutcome:
     """Merge overlapping results using source and entity specificity."""
     if requested_entities is not None:
@@ -567,6 +622,21 @@ def merge_results(
                 decisions.append(MergeDecision("name_escape_letter_dropped", SOURCE_NONE, source))
                 continue
             result = trimmed
+        if (
+            source == SOURCE_NER
+            and result.entity_type == "PERSON"
+            and not (result.recognition_metadata or {}).get(NER_PERSON_CONTROL_KEY)
+            and _is_person_fragment_in_nondata_value(
+                text, result.start, result.end, strings, argument_view,
+            )
+            and not any(
+                other is not result
+                and _spans_overlap(other.start, other.end, result.start, result.end)
+                for other in results
+            )
+        ):
+            decisions.append(MergeDecision("ner_person_nondata_fragment_suppressed", SOURCE_NONE, source))
+            continue
         if result.entity_type == "ORGANIZATION" and source == SOURCE_NER:
             trimmed = _trim_model_organization(text, result)
             if trimmed is None:
@@ -724,9 +794,11 @@ def merge_results(
                 )
             )
 
+    organization_allowed = not requested_entities or "ORGANIZATION" in requested_entities
     valid_results, name_decisions = _refine_names(
         text, valid_results, frozenset(sentence_starts), score_threshold, _strings=strings,
-        allow_legal_completion=not requested_entities or "ORGANIZATION" in requested_entities,
+        allow_legal_completion=organization_allowed,
+        allow_organization_retype=organization_allowed,
     )
     decisions.extend(name_decisions)
     # Declared containers keep their span from the cascade even when the request
@@ -789,6 +861,17 @@ def merge_results(
                 detection_source(candidate),
             )
         )
+        if (
+            detection_source(candidate) == SOURCE_NER
+            and candidate.entity_type == "LOGIN"
+            and detection_source(conflict) == SOURCE_NATIVE_CREDENTIAL
+            and (conflict.recognition_metadata or {}).get("deterministic_rule_id")
+            == "credential.context.ssh-user"
+            and candidate.start >= conflict.start
+            and candidate.end > conflict.end
+            and _SSH_HOST_TAIL_RE.fullmatch(text[conflict.end : candidate.end]) is not None
+        ):
+            continue
         overlapped.append(candidate)
 
     for fragment in _uncovered_fragments(text, kept, overlapped):
@@ -1260,7 +1343,10 @@ def _refine_names(
     results: list[RecognizerResult],
     sentence_starts: frozenset[int],
     score_threshold: float,
-    *, _strings: StringSpans | None = None, allow_legal_completion: bool = True,
+    *,
+    _strings: StringSpans | None = None,
+    allow_legal_completion: bool = True,
+    allow_organization_retype: bool = True,
 ) -> tuple[list[RecognizerResult], list[MergeDecision]]:
     decisions = []
     boundaries = sorted(sentence_starts)
@@ -1285,6 +1371,7 @@ def _refine_names(
     results, context_decisions = _refine_explicit_name_values(
         text, results, score_threshold, _strings=_strings,
         allow_legal_completion=allow_legal_completion,
+        allow_organization_retype=allow_organization_retype,
     )
     decisions.extend(context_decisions)
     refined = []
@@ -1404,11 +1491,15 @@ def _refine_names(
 
 def _refine_explicit_name_values(
     text: str, results: list[RecognizerResult], score_threshold: float,
-    *, _strings: StringSpans | None = None, allow_legal_completion: bool = True,
+    *,
+    _strings: StringSpans | None = None,
+    allow_legal_completion: bool = True,
+    allow_organization_retype: bool = True,
 ) -> tuple[list[RecognizerResult], list[MergeDecision]]:
     decisions = []
     if not any(
-        detection_source(r) == SOURCE_NER and r.entity_type in _NAME_FRAGMENT_TYPES
+        detection_source(r) == SOURCE_NER
+        and (r.entity_type in _NAME_FRAGMENT_TYPES or r.entity_type == "LOCATION")
         for r in results
     ):
         return results, decisions
@@ -1445,16 +1536,28 @@ def _refine_explicit_name_values(
             ]
             if _spans_overlap(context.start, context.end, r.start, r.end)
         ]
+        allow_org_location = (
+            context.explicit_organization_field and allow_organization_retype
+        )
+        allowed_fragment_types = (
+            _NAME_FRAGMENT_TYPES | {"LOCATION"}
+            if allow_org_location
+            else _NAME_FRAGMENT_TYPES
+        )
         fragments = [
             r for r in overlapping
             if detection_source(r) == SOURCE_NER
-            and r.entity_type in _NAME_FRAGMENT_TYPES
+            and r.entity_type in allowed_fragment_types
             and r.score >= score_threshold
             and context.start <= r.start < r.end <= context.end
         ]
         if not fragments or not (
             context.entity_type == "PERSON"
             or any(r.entity_type in _NAME_TYPES for r in fragments)
+            or (
+                allow_org_location
+                and any(r.entity_type == "LOCATION" for r in fragments)
+            )
         ):
             continue
         legal_prefix = [

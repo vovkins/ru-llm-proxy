@@ -17,12 +17,15 @@ import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(Path(__file__).parent))
 from deployment import Context, memory_bytes, resources  # noqa: E402
+import topology_diagnostics as diagnostics
 from ner_test_support import (
     IMAGE_TAGS, check_internal_network, container_states, identities,
     image_id, interruption, write_report,
@@ -94,8 +97,14 @@ def assert_request(url, mode, api, stream, token, phone=PHONE):
     text = f"Телефон клиента {phone}."
     payload = {"model": "mock-chat" if api == "chat/completions" else "mock-responses", "stream": stream}
     payload.update({"messages": [{"role": "user", "content": text}]} if api == "chat/completions" else {"input": text})
-    status, body = request(url, "/v1/" + api, payload, token)
-    require_http_status(status, body, 422 if mode == "block" else 200, "/v1/" + api, stream)
+    status, body, headers = request(url, "/v1/" + api, payload, token, headers=True)
+    try:
+        require_http_status(status, body, 422 if mode == "block" else 200, "/v1/" + api, stream)
+    except HTTPStatusFailure as failure:
+        request_id = headers.get("X-Topology-Request-Id", "")
+        if diagnostics.REQUEST_ID.fullmatch(request_id):
+            failure.details["request_id"] = request_id
+        raise
     if mode == "block":
         assert phone not in body, "Blocked error disclosed PII"
     else:
@@ -144,6 +153,7 @@ class Gate:
         self.peak_memory = {}
         self.result = {"cases": [], "checks": [], "peak_container_memory_bytes": self.peak_memory, "peak_total_memory_bytes": 0}
         self.last_context = None
+        self.previous_peers = {}
         self.ipv4_subnet = None
         self.images = dict(images or IMAGE_TAGS)
         self.result["images"] = dict(self.images)
@@ -183,7 +193,8 @@ class Gate:
             services[service]["restart"] = "no"
         services["nginx"]["ports"] = ["127.0.0.1:0:80"]
         if topology == "production":
-            self.production_config.write_bytes((ROOT / "nginx/conf.d/production.conf").read_bytes())
+            self.production_config.write_bytes(diagnostics.ROUTE_CONFIG.encode() +
+                                               (ROOT / "nginx/conf.d/production.conf").read_bytes())
             services["nginx"]["volumes"] = [f"{self.production_config}:/etc/nginx/conf.d/default.conf:ro"]
             services["nginx"]["ports"] += ["127.0.0.1:0:4000", "127.0.0.1:0:5001"]
         if stack.endswith("codex-lb"):
@@ -378,6 +389,17 @@ class Gate:
             "mode": ctx.mode, "status": "passed", "failed_requests": 8,
             "failed_provider_requests": 0, "recovered_requests": 4})
 
+    @contextmanager
+    def step(self, name):
+        event = {"step": name, "started_utc": datetime.now(timezone.utc).isoformat(), "status": "failed"}
+        self.result.setdefault("steps", []).append(event)
+        started = time.monotonic()
+        try:
+            yield
+            event["status"] = "passed"
+        finally:
+            event["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+
     def exercise(self, ctx, token, other_token):
         self.result["operation"] = "exercise"
         url = self.url(ctx, "nginx", 80)
@@ -385,7 +407,8 @@ class Gate:
         request(mock, "/capture/reset", {})
         for api in ("chat/completions", "responses"):
             for stream in (False, True):
-                assert_request(url, ctx.mode, api, stream, token)
+                with self.step(api + ("-stream" if stream else "-plain")):
+                    assert_request(url, ctx.mode, api, stream, token)
         capture = json.loads(request(mock, "/capture")[1])
         assert capture["provider_requests"] == (0 if ctx.mode == "block" else 4), capture
         assert capture["provider_saw_raw_phone"] is False
@@ -415,40 +438,55 @@ class Gate:
                 metrics = self.metrics(item, port)
                 prefix = {"litellm": "ru_pii_guardrail_", "presidio-analyzer": "ru_presidio_analyzer_", "ner-triton": "nv_inference_"}[service]
                 assert prefix in metrics
-        self.result["cases"].append({"stack": ctx.stack, "topology": ctx.topology, "mode": ctx.mode, "replicas": ctx.counts, "status": "passed", "resources_scope": "functional test limits, not production recommendation"})
+        self.result["cases"].append({"stack": ctx.stack, "topology": ctx.topology, "mode": ctx.mode,
+            "replicas": ctx.counts, "status": "passed", "steps": list(self.result["steps"]),
+            "resources_scope": "functional test limits, not production recommendation"})
         print("CASE PASSED", ctx.stack, ctx.topology, ctx.mode, flush=True)
 
     def resilience(self, ctx, token):
         self.result["operation"] = "resilience"
         url = self.url(ctx, "nginx", 80)
         lite = [item for item in ctx.containers() if item["Config"]["Labels"].get("com.docker.compose.service") == "litellm"]
-        docker("stop", lite[0]["Id"])
-        time.sleep(2)
-        assert_request(url, "mask", "responses", True, token)
-        ctx.start()
+        with self.step("stop-litellm"):
+            docker("stop", lite[0]["Id"])
+        with self.step("surviving-litellm"):
+            time.sleep(2)
+            assert_request(url, "mask", "responses", True, token)
+        with self.step("restore-litellm"):
+            ctx.start()
         url = self.url(ctx, "nginx", 80)
         analyzers = [item for item in ctx.containers() if item["Config"]["Labels"].get("com.docker.compose.service") == "presidio-analyzer"]
-        docker("stop", *(item["Id"] for item in analyzers))
+        with self.step("stop-analyzers"):
+            docker("stop", *(item["Id"] for item in analyzers))
         mock = self.url(ctx, "mock-upstream", 8080)
         request(mock, "/capture/reset", {})
-        status, body = request(url, "/v1/chat/completions", {"model": "mock-chat", "messages": [{"role": "user", "content": "Телефон другого клиента +79031234569."}]}, token)
-        require_http_status(status, body, 503, "/v1/chat/completions")
-        assert "+79031234569" not in body
-        assert json.loads(request(mock, "/capture")[1])["provider_requests"] == 0
-        before_restart = {item["Id"] for item in ctx.containers() if item["Config"]["Labels"].get("com.docker.compose.service") in ctx.counts}
-        ctx.start(force=True)
-        assert not before_restart & {item["Id"] for item in ctx.containers()}, "Forced restart did not recreate all managed containers"
-        self.verify_state(ctx)
+        with self.step("require-503"):
+            status, body = request(url, "/v1/chat/completions", {"model": "mock-chat", "messages": [{"role": "user", "content": "Телефон другого клиента +79031234569."}]}, token)
+            require_http_status(status, body, 503, "/v1/chat/completions")
+            assert "+79031234569" not in body
+            assert json.loads(request(mock, "/capture")[1])["provider_requests"] == 0
+        snapshot = ctx.containers()
+        self.previous_peers = diagnostics.peers(snapshot)
+        before_restart = {item["Id"] for item in snapshot if item["Config"]["Labels"].get("com.docker.compose.service") in ctx.counts}
+        with self.step("force-recreate"):
+            ctx.start(force=True)
+        with self.step("verify-restart"):
+            assert not before_restart & {item["Id"] for item in ctx.containers()}, "Forced restart did not recreate all managed containers"
+            self.verify_state(ctx)
         self.result["checks"].append("New SSE request succeeds with one LiteLLM replica stopped; all Analyzer unavailable: 503 without provider call; full sequential restart preserves shared state")
         custom = self.directory / "resources.env"
         custom.write_text("LITELLM_REPLICAS=3\nANALYZER_REPLICAS=2\n")
         scaled = self.context(ctx.stack, "production", "mask", custom, ctx.counts["ner-triton"])
-        scaled.start()
-        self.verify_state(scaled)
-        assert_request(self.url(scaled, "nginx", 80), "mask", "responses", True, token)
+        with self.step("scale-up"):
+            scaled.start()
+            self.verify_state(scaled)
+            assert_request(self.url(scaled, "nginx", 80), "mask", "responses", True, token)
+        self.previous_peers = diagnostics.peers(scaled.containers())
         ctx = self.context(ctx.stack, "production", "mask", triton_replicas=ctx.counts["ner-triton"])
-        ctx.start()
-        self.verify_state(ctx)
+        with self.step("scale-down"):
+            ctx.start()
+        with self.step("verify-scale-down"):
+            self.verify_state(ctx)
         self.result["checks"].append("Scale test LiteLLM/Analyzer 2/2 -> 3/2 -> 2/2: state and virtual key preserved, changed Docker DNS pools serve requests")
         return ctx
 
@@ -485,13 +523,16 @@ class Gate:
                                               ("production", "mask", 2), ("production", "block", 2),
                                               ("functional", "block", 1)):
                     self.result["phase"] = f"{stack}/{topology}/{mode}/triton={count}"
+                    self.previous_peers = {}
+                    self.result["steps"] = []
                     ctx = self.context(stack, topology, mode, triton_replicas=count)
                     assert ctx.counts["ner-triton"] == count
                     assert not ctx.model["services"]["ner-triton"].get("container_name")
                     assert not ctx.model["services"]["ner-triton"].get("ports")
                     ctx.compose("up", "-d", "--no-build", "--no-deps", "mock-upstream")
                     self.result["operation"] = "start"
-                    ctx.start()
+                    with self.step("start"):
+                        ctx.start()
                     check_internal_network(ctx.model["networks"]["ru-llm-proxy"]["name"])
                     self.verify_state(ctx, first=token is None)
                     url = self.url(ctx, "nginx", 80)
@@ -555,6 +596,7 @@ class Gate:
                 rows = self.last_context.containers()
             except Exception as error:
                 report["errors"].append({"operation": "inspect", "error_type": type(error).__name__})
+        current_peers = diagnostics.peers(rows)
         for row in rows:
             item = {"id": row["Id"], "name": row["Name"].lstrip("/"), "image_id": row["Image"],
                     "service": row["Config"]["Labels"].get("com.docker.compose.service"),
@@ -563,12 +605,21 @@ class Gate:
                     "addresses": {name: {key: value.get(key) for key in ("IPAddress", "GlobalIPv6Address")}
                                   for name, value in row["NetworkSettings"]["Networks"].items()}}
             report["containers"].append(item)
+            state = row["State"]
+            item.update(started_at=diagnostics.timestamp(state.get("StartedAt")),
+                        finished_at=diagnostics.timestamp(state.get("FinishedAt")),
+                        exit_code=state.get("ExitCode") if not state.get("Running") else None)
             try:
                 log = subprocess.run(["docker", "logs", "--timestamps", "--tail", "200", row["Id"]],
                                      capture_output=True, timeout=15)
                 data = log.stdout + log.stderr
                 item.update(log_exit_code=log.returncode, log_truncated=len(data) > DIAGNOSTIC_LOG_BYTES)
                 private_diagnostic_file(directory / (row["Id"][:12] + ".log"), data[-DIAGNOSTIC_LOG_BYTES:])
+                lines = data[-DIAGNOSTIC_LOG_BYTES:].decode(errors="replace").splitlines()
+                if item["service"] == "presidio-analyzer":
+                    item["startup"] = diagnostics.startup_events(lines, item["started_at"])
+                elif item["service"] == "nginx":
+                    report["routes"] = diagnostics.route_events(lines, self.previous_peers, current_peers)
             except (OSError, subprocess.SubprocessError) as error:
                 report["errors"].append({"operation": "logs", "container_id": row["Id"],
                                          "error_type": type(error).__name__})

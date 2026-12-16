@@ -45,7 +45,7 @@ def _json(data):
 
 class TritonModel:
     def __init__(self, settings, manifest, config, client=None, *, export_manifest=None,
-                 dynamic_padding=None):
+                 dynamic_padding=None, startup_step=None):
         from .triton_recognizer import EXPECTED_ID2LABEL, NERConfigurationError
         self.settings = settings
         self.config = SimpleNamespace(**config)
@@ -78,7 +78,7 @@ class TritonModel:
         self.graph_digest = trusted['onnx_sha256']
         self.max_batch_size = 0
         try:
-            self.check_contract()
+            self.check_contract(startup_step=startup_step)
         except Exception:
             self.close()
             raise
@@ -179,14 +179,20 @@ class TritonModel:
         except (ValueError, TypeError, KeyError, OverflowError):
             raise NERUnavailableError(phase=phase, failure_class="triton_contract_invalid") from None
 
-    def check_contract(self):
+    def check_contract(self, *, startup_step=None):
         with work_scope(seconds=CONTROL_SECONDS):
-            self._check_contract()
+            self._check_contract(startup_step)
 
-    def _check_contract(self):
+    def _check_contract(self, startup_step=None):
         from .triton_recognizer import NERConfigurationError
+        if startup_step:
+            startup_step("triton_ready")
         self._request('GET', '/ready', limit=4_096)
+        if startup_step:
+            startup_step("triton_config")
         headers, body = self._request('GET', '/config', limit=CONFIG_LIMIT)
+        if startup_step:
+            startup_step("triton_contract")
         try:
             if headers.get('content-type', 'application/json').split(';')[0] != 'application/json':
                 raise ValueError('Unexpected configuration format')

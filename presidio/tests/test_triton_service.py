@@ -6,7 +6,7 @@ import json
 import pytest
 
 from presidio import verify_triton_service as probe
-from presidio.model_contract import INPUT_NAMES, validate_triton_config
+from presidio.model_contract import INPUT_NAMES, SEQUENCE_LENGTH, validate_triton_config
 from presidio.tests.test_onnx_artifact import fixture_metadata
 
 
@@ -17,8 +17,8 @@ def service_config(artifact):
     return {
         "parameters": {key: {"string_value": value} for key, value in expected.items()},
         "backend": "onnxruntime", "max_batch_size": 32,
-        "input": [{"name": name, "data_type": "TYPE_INT64", "dims": [386]} for name in INPUT_NAMES],
-        "output": [{"name": "logits", "data_type": "TYPE_FP32", "dims": [386, 17]}],
+        "input": [{"name": name, "data_type": "TYPE_INT64", "dims": [SEQUENCE_LENGTH]} for name in INPUT_NAMES],
+        "output": [{"name": "logits", "data_type": "TYPE_FP32", "dims": [SEQUENCE_LENGTH, 17]}],
         "instance_group": [{"kind": "KIND_CPU"}],
     }, expected
 

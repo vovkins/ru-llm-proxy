@@ -5,10 +5,12 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 import urllib.error
 
 from dkb_corpus_checks import capture, reset, payload_for
 from ner_instruction_checks import _request, _restored_text
+from ner_test_support import offline_probe
 
 PHONE = "+79031234567"
 BRANCH_PHONES = ("+79039876543", "+79030000001")
@@ -20,42 +22,99 @@ BOUNDARY_TEXT = "Абонент Максим Лебедев, Новосибир�
 CONTEXT_TEXT = "Адрес: москва, проспект вернадского 30"
 EMAIL_TEXT = "марина.кузнецова@inbox.ru"
 PASSPORT_FRAGMENT_TEXT = "Номер паспорта: 847291"
-# The missing ')' leaves the candidate open. Keep the token count at 385
-# so the unclosed case still reaches a cut Tiny2 boundary.
-WINDOW_NUMBERED_INSERT = ("сведения " * 279 + "Сводка [12] о задании. "
+# The missing ')' leaves the candidate open. Keep the token count at 513
+# so the unclosed case still reaches a cut Tiny2 (W=512) boundary.
+WINDOW_NUMBERED_INSERT = ("сведения " * 407 + "Сводка [12] о задании. "
                           + ("пример " * 54).rstrip() + ".\n"
                           "1: Начало.\n2:\n"
                           "3: Уточнение через `demo/tool`: (раздел Я. Полевой\n"
                           "4: Примеры: `demo.md`, `report.txt`)")
 WINDOW_NUMBERED_UNCLOSED = "сведения " + WINDOW_NUMBERED_INSERT.removesuffix(")")
-# Generated examples have 385–387 Tiny2 content tokens and require source
+# Generated examples have 513–515 Tiny2 content tokens and require source
 # bounds after ordinary and shifted prediction merging.
 WINDOW_PROSE_CASES = (
-    ("window_parenthetical", "сведения " * 309
+    ("window_parenthetical", "сведения " * 437
      + "Сводка [12] по делу (К. Кратко, запись 407); "
      + ("пример " * 54).rstrip() + ". Проверка завершена."),
-    ("window_wrapped", "сведения " * 285 + "Сводка [12] о задании. "
+    ("window_wrapped", "сведения " * 413 + "Сводка [12] о задании. "
      + ("пример " * 54).rstrip() + ".\n"
      "8: Уточнение через `demo/tool` (раздел Я. Полевой\n"
      "9: Примеры: `demo.md`, `report.txt`)."),
-    ("window_list", "сведения " * 289 + "Сводка по задаче.\n"
+    ("window_list", "сведения " * 417 + "Сводка по задаче.\n"
      "8: - **Начало.** Проверить инструкцию.\n"
      "9: - **Итог.** К. Кратко: " + ("пример " * 58).rstrip() + ". Проверка завершена."),
     ("window_numbered_paragraph", WINDOW_NUMBERED_INSERT + "\n5:\n"),
     ("window_numbered_parenthetical", WINDOW_NUMBERED_INSERT),
 )
 
-# Both independently authored texts reproduce an unresolved PERSON on v0.7.1.
+# Both independently authored texts place the candidate across the W=512 window edge.
 WINDOW_PERSON_CONTROL_CASES = (
-    ("window_person_inventory", "Морозов", "сведения " * 361
+    ("window_person_inventory", "Морозов", "сведения " * 489
      + "[вложение]\n- Лист проверки (помета Морозов\n- см. `demo.txt` [черновик]\n"
      + "данные " * 150),
-    ("window_person_agent", "Mira Meadow", "[agent]\n" + "сведения " * 375
+    ("window_person_agent", "Mira Meadow", "[agent]\n" + "сведения " * 503
      + "\nЗапись Mira Meadow\n[source]\n`artifact.md` " + "данные " * 150),
 )
 # Here the control window supplies no positive confirmation.
-WINDOW_PERSON_CONTROL_UNCONFIRMED = ("[agent]\n" + "пример " * 376
+WINDOW_PERSON_CONTROL_UNCONFIRMED = ("[agent]\n" + "пример " * 505
                                      + "\nЗапись Коммит\n[source]\n`artifact.md` " + "данные " * 150)
+
+
+def _window_fixture_texts() -> dict[str, str]:
+    texts = {
+        "window_numbered_insert": WINDOW_NUMBERED_INSERT,
+        "window_numbered_unclosed": WINDOW_NUMBERED_UNCLOSED,
+        "window_person_control_unconfirmed": WINDOW_PERSON_CONTROL_UNCONFIRMED,
+    }
+    for name, text in WINDOW_PROSE_CASES:
+        texts[name] = text
+    for name, _candidate, text in WINDOW_PERSON_CONTROL_CASES:
+        texts[name] = text
+    return texts
+
+
+def measure_window_fixture_tokens(tokenizer, *, max_content_tokens: int = 512) -> dict[str, int]:
+    """Return actual tokenized lengths of window-edge protocol fixtures and verify they cross the window."""
+    def _len(text: str) -> int:
+        encoded = tokenizer(text)
+        ids = encoded["input_ids"] if isinstance(encoded, dict) else encoded.ids
+        return len(ids)
+
+    counts = {name: _len(text) for name, text in _window_fixture_texts().items()}
+    too_short = {k: v for k, v in counts.items() if v <= max_content_tokens}
+    if too_short:
+        raise ValueError(
+            f"Window protocol fixtures must exceed {max_content_tokens} tokens, got {too_short}"
+        )
+    return counts
+
+
+def verify_window_fixture_tokens_in_image(analyzer_image: str) -> dict[str, int]:
+    """Measure window protocol fixture token lengths with the pinned tokenizer inside analyzer_image."""
+    probe_code = "\n".join([
+        "import json, sys",
+        "from ner.tokenization import ContentTokenizer",
+        "from ner.text_processing import normalize_for_ner",
+        "from ner.triton_recognizer import MAX_CONTENT_TOKENS, TritonNERRecognizer",
+        "fixtures = json.loads(sys.argv[1])",
+        "tok = ContentTokenizer(TritonNERRecognizer().model_directory)",
+        "counts = {k: len(tok(normalize_for_ner(v).text)['input_ids']) for k, v in fixtures.items()}",
+        "too_short = {k: v for k, v in counts.items() if v <= MAX_CONTENT_TOKENS}",
+        "if too_short:",
+        "    raise RuntimeError(f'Window protocol fixtures must exceed {MAX_CONTENT_TOKENS} tokens: {too_short}')",
+        "print(json.dumps({'max_content_tokens': MAX_CONTENT_TOKENS, 'counts': counts}, sort_keys=True))",
+    ])
+    payload = json.dumps(_window_fixture_texts(), ensure_ascii=False)
+    result = offline_probe(analyzer_image, "python", "-c", probe_code, payload)
+    parsed = json.loads(result.stdout.strip().splitlines()[-1])
+    counts = parsed.get("counts")
+    max_tokens = parsed.get("max_content_tokens")
+    if not isinstance(counts, dict) or not isinstance(max_tokens, int):
+        raise RuntimeError(f"Invalid window fixture token probe result: {parsed!r}")
+    expected_keys = set(_window_fixture_texts())
+    if set(counts) != expected_keys or any(not isinstance(v, int) or v <= max_tokens for v in counts.values()):
+        raise RuntimeError(f"Window protocol fixture token counts invalid: {counts!r} (max={max_tokens})")
+    return counts
 
 
 def response_snapshot(body, stream):
@@ -324,8 +383,13 @@ def check_native_json_numbers(proxy, blocked, provider):
     return counts
 
 
-def check(proxy, blocked, provider):
+def check(proxy, blocked, provider, analyzer_image=None):
     counts = {"matrix": 0, "blocked": 0, "history": 0, "encrypted": 0}
+    fixture_tokens = (
+        verify_window_fixture_tokens_in_image(analyzer_image)
+        if analyzer_image
+        else None
+    )
     text_cases = (("overlap", OVERLAP_TEXT), ("entrance", ENTRANCE_TEXT),
                   ("postfix", POSTFIX_TEXT), ("boundary", BOUNDARY_TEXT),
                   ("context", CONTEXT_TEXT), ("email", EMAIL_TEXT),
@@ -427,7 +491,10 @@ def check(proxy, blocked, provider):
     counts.update(check_native_json_numbers(proxy, blocked, provider))
     counts.update(check_native_json_strings(proxy, blocked, provider))
     counts.update(check_punctuation_passwords(proxy, blocked, provider))
-    print(json.dumps({"status": "passed", "real_ner_protocol_checks": counts}))
+    summary = {"status": "passed", "real_ner_protocol_checks": counts}
+    if fixture_tokens is not None:
+        summary["window_fixture_tokens"] = fixture_tokens
+    print(json.dumps(summary))
     return counts
 
 
@@ -436,5 +503,11 @@ if __name__ == "__main__":
     parser.add_argument("--proxy-url", required=True)
     parser.add_argument("--block-proxy-url", required=True)
     parser.add_argument("--capture-url", required=True)
+    parser.add_argument("--analyzer-image", default=os.environ.get("ANALYZER_IMAGE"))
     args = parser.parse_args()
-    check(args.proxy_url, args.block_proxy_url, args.capture_url)
+    check(
+        args.proxy_url,
+        args.block_proxy_url,
+        args.capture_url,
+        analyzer_image=args.analyzer_image,
+    )

@@ -78,7 +78,11 @@ def check_login_filter(case, results, filtered):
     check_case_result(case, results, "instruction_regressions")
     gold_login = {s for s in expected_signature(case) if s[0] == "LOGIN"}
     actual = span_signature(filtered)
-    allowed = {(e.start, e.end) for e in case.expected}
+    allowed = {
+        (e.start, e.end)
+        for e in case.expected
+        if e.entity_type in {"LOGIN", "EMAIL_ADDRESS"}
+    }
     entry = accepted_entry(case, "instruction_regressions")
     if entry:
         allowed.update((start, end) for kind, start, end in entry["accepted"] if kind == "LOGIN")

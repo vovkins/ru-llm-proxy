@@ -622,7 +622,7 @@ def test_ci_paths_include_every_shared_runtime_test_helper():
         patterns = triggers[event]["paths"]
         for name in ("model_smoke.py", "ner_integration.py", "ner_test_support.py",
                      "dynamic_padding_checks.py",
-                     "triton_routing_checks.py", "deployment_topology_gate.py",
+                     "triton_routing_checks.py", "deployment_topology_gate.py", "topology_diagnostics.py",
                      "node_routing_checks.py", "node_timeout_budget_checks.py", "node_role_checks.py",
                      "mock_node_analyzer.py", "mock_syn_blackhole.py", "syn_capability_check.py",
                      "topology-resources.env", "nginx.ner-proxy.conf", "check_responses_history.py"):
@@ -1287,6 +1287,20 @@ def test_model_only_success_cannot_overwrite_a_failed_full_run(monkeypatch, tmp_
     assert json.loads((tmp_path / "integration-model.json").read_text())["status"] == "passed"
 
 
+def test_fixed_padding_fallback_model_run_does_not_overwrite_default_report(monkeypatch, tmp_path):
+    default_report = tmp_path / "model.json"
+    default_report.write_text('{"status":"passed","dynamic_padding_env":"1"}')
+    written = []
+    monkeypatch.setenv("PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING", "0")
+    monkeypatch.setattr(ner_integration, "image_id", lambda value: value)
+    monkeypatch.setattr(ner_integration, "identities", lambda images: {"revision": "test"})
+    monkeypatch.setattr(model_smoke, "run", lambda _a, _t, path: written.append(path))
+    ner_integration.run("model", report_dir=tmp_path)
+    assert written == [tmp_path / "model-fixed.json"]
+    assert json.loads(default_report.read_text())["dynamic_padding_env"] == "1"
+    assert json.loads((tmp_path / "integration-model-fixed.json").read_text())["status"] == "passed"
+
+
 def test_instruction_failure_does_not_skip_other_groups(monkeypatch, tmp_path):
     from tests.e2e import ner_instruction_checks as module
     calls = []
@@ -1340,7 +1354,7 @@ def test_ner_ci_suites_are_independent_without_relaxing_either_gate():
     for name in ("Build pinned Analyzer image", "Build matching Triton image"):
         assert not steps[name].get("if")
     for name, variant, command in (
-        ("Run fixed model on isolated internal network", "standard", "make test-hf-model-run"),
+        ("Run pinned model on isolated internal network", "standard", "make test-hf-model-run"),
         ("Run real Analyzer proxy flow", "standard", "make test-ner-proxy"),
         ("Run real Analyzer proxy flow with logistic Base64", "logistic", "bash tests/e2e/test_ner_proxy_flow.sh"),
         (
@@ -1390,6 +1404,20 @@ def dynamic_padding_mode_reports():
             "onnx_sha256": sha,
             "triton_input_dims": [[dims]] * 3,
             "analysis_signature": sig,
+            "window_edge_geometry": {
+                "window_edge_text": {
+                    "total_tokens": 603,
+                    "window_0_end": 512,
+                    "window_1_start": 448,
+                    "entity_token_range": [511, 512],
+                },
+                "window_edge_json_args_note": {
+                    "total_tokens": 603,
+                    "window_0_end": 512,
+                    "window_1_start": 448,
+                    "entity_token_range": [511, 512],
+                },
+            },
             "smoke": {"sequence_lengths": seqs, "findings": smoke_findings},
             "analyze_findings": findings,
         }
@@ -1500,6 +1528,19 @@ def test_dynamic_padding_mask_chat_requires_exact_text_restoration(monkeypatch):
             "provider_requests": 1,
             "provider_saw_canary": False,
             "provider_saw_pii_placeholder": True,
+            "provider_captured_texts": [
+                json.dumps(
+                    {
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": "Клиент <PERSON_1>, договор <CONTRACT_NUMBER_1>.",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+            ],
         },
     )
 
@@ -1655,12 +1696,21 @@ def test_dynamic_padding_x86_benchmark_helpers_and_manual_workflow():
             triton_input_dims=[[-1]] * 3,
             health_info={**good_health, "ner_dynamic_padding": False},
         )
+    from presidio.model_contract import SEQUENCE_LENGTH
     with pytest.raises(RuntimeError, match="Triton input dims"):
         bench.verify_variant_runtime(
             dyn_spec,
             identity=good_identity,
-            triton_input_dims=[[386]] * 3,
+            triton_input_dims=[[SEQUENCE_LENGTH]] * 3,
             health_info=good_health,
+        )
+    fixed_spec = bench.VariantSpec("main_fixed", "a", "t", False, SEQUENCE_LENGTH)
+    with pytest.raises(RuntimeError, match="ner_dynamic_padding"):
+        bench.verify_variant_runtime(
+            fixed_spec,
+            identity=good_identity,
+            triton_input_dims=[[SEQUENCE_LENGTH]] * 3,
+            health_info={**good_health, "ner_dynamic_padding": True},
         )
 
     # Simultaneous peak RAM must take max(a_t + t_t), NOT max(a) + max(t) across timestamps
@@ -1760,11 +1810,402 @@ def test_dynamic_padding_x86_benchmark_helpers_and_manual_workflow():
     )
     assert "main_fixed" in md and "pr_dynamic" in md and "pr_fixed_fallback" in md
 
+    # Cross-model mode: verifies per-variant expected revision, CPU peak parsing, xlarge, and group parity
+    assert bench._parse_docker_cpu_pct("184.50%") == 184.5
+    assert bench._parse_docker_cpu_pct("bad") is None
+    assert bench.compute_profile_peak_cpu([(40.0, 120.0), (25.0, 160.0)]) == {
+        "analyzer": 40.0, "triton": 160.0, "total": 185.0
+    }
+    rev_spec = bench.VariantSpec("main_fixed", "a", "t", False, 386, expected_revision="rev_old")
+    with pytest.raises(RuntimeError, match="expected model revision"):
+        bench.verify_variant_runtime(
+            rev_spec,
+            identity={"onnx_sha256": "c" * 64, "revision": "rev_new"},
+            triton_input_dims=[[386]] * 3,
+            health_info={**good_health, "ner_dynamic_padding": False},
+        )
+    s_cross = {
+        "main_fixed": _vrun("main_fixed", 25.0, 50.0, [[("PERSON", 0, 4)]]),
+        "main_dynamic": _vrun("main_dynamic", 60.0, 20.0, [[("PERSON", 0, 4)]]),
+        "pr_dynamic": _vrun("pr_dynamic", 110.0, 15.0, [[("PERSON", 0, 5)]]),
+        "pr_fixed_fallback": _vrun("pr_fixed_fallback", 28.0, 48.0, [[("PERSON", 0, 5)]]),
+    }
+    agg_cross = bench.aggregate_series([s_cross], ["short_c1"], mode="cross-model")
+    assert agg_cross["parity_ok"] is True
+    assert agg_cross["parity_groups"] == {"pr": True, "main": True}
+    assert len(bench.build_profile_texts("xlarge", 1)[0]) > 20000
+
+    # Fixture tokenization length helpers
+    from tests.e2e import dynamic_padding_checks as dpc_mod
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    import ner_protocol_checks as npc_mod
+    fake_tok = lambda text: {"input_ids": text.split()}
+    corpus_toks = dpc_mod.measure_corpus_token_counts(fake_tok)
+    assert "bucket_386" in corpus_toks and "window_edge_text" in corpus_toks
+    assert "window_edge_json_args" in corpus_toks
+    assert corpus_toks["window_edge_text"] > 400
+    profile_toks = bench.measure_profile_token_counts(fake_tok)
+    assert profile_toks["xlarge"]["max_tokens"] > profile_toks["long"]["max_tokens"] > profile_toks["short"]["max_tokens"]
+    proto_toks = npc_mod.measure_window_fixture_tokens(fake_tok, max_content_tokens=400)
+    assert "window_numbered_insert" in proto_toks
+
     # Workflow manual gate check (must never trigger on pull_request/push)
     workflow = yaml.safe_load((ROOT / ".github/workflows/ner-model-integration.yml").read_text())
     x86_job = workflow["jobs"]["x86-benchmark"]
     assert "workflow_dispatch" in x86_job["if"] and "run_x86_benchmark" in x86_job["if"]
     assert "x86-benchmark" not in workflow["jobs"]["real-model-integration"]["needs"]
+    dispatch_inputs = workflow[True]["workflow_dispatch"]["inputs"]
+    assert dispatch_inputs["base_ref"]["default"] == ""
+    assert dispatch_inputs["benchmark_mode"]["default"] == "padding"
+    assert set(dispatch_inputs["benchmark_mode"]["options"]) == {"padding", "cross-model"}
+    bench_steps = {step["name"]: step for step in x86_job["steps"]}
+    assert bench_steps["Check out base ref for paired comparison"]["if"] == "inputs.base_ref != ''"
+    for step_name in ("Build main fixed Analyzer image", "Build main fixed Triton image"):
+        step_with = bench_steps[step_name]["with"]
+        assert "NER_DYNAMIC_SEQUENCE=0" in step_with["build-args"]
+        assert "'.'" in step_with["context"] and "'./presidio/Dockerfile'" in step_with["file"]
+    run_bench_script = bench_steps["Run paired 3-mode x86 benchmark"]["run"]
+    assert "--main-contract-root ./base-main" in run_bench_script
+
+
+def test_cross_model_identities_validates_against_base_contract_root(monkeypatch, tmp_path):
+    """Cross-model benchmark must validate main images against base checkout's own contract."""
+    import shutil
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    sys.path.insert(0, str(ROOT / "tests/load"))
+    import ner_test_support as support
+    import dynamic_padding_ab_bench as bench
+
+    # Build an isolated synthetic base checkout with W=384 / seq_len=386 and a distinct revision.
+    base_root = tmp_path / "base-main"
+    base_presidio = base_root / "presidio"
+    base_presidio.mkdir(parents=True)
+    for fname in ("model_artifact.py", "onnx_artifact.py"):
+        shutil.copy2(ROOT / "presidio" / fname, base_presidio / fname)
+    base_rev = "1" * 40
+    contract_src = (ROOT / "presidio/model_contract.py").read_text(encoding="utf-8")
+    manifest = json.loads((ROOT / "presidio/model_manifest.json").read_text(encoding="utf-8"))
+    contract_src = contract_src.replace(manifest["revision"], base_rev)
+    contract_src = contract_src.replace("SEQUENCE_LENGTH = 514", "SEQUENCE_LENGTH = 386")
+    (base_presidio / "model_contract.py").write_text(contract_src, encoding="utf-8")
+    manifest["revision"] = base_rev
+    (base_presidio / "model_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    hashes = {f["path"]: f["sha256"] for f in manifest["files"]}
+    from presidio.model_contract import MODEL_VARIANT
+    from presidio.onnx_artifact import label_digest
+    export_payload = {
+        "schema_version": 2,
+        "model_profile": "tiny2",
+        "precision": "fp32",
+        "source_model_id": manifest["model_id"],
+        "source_revision": base_rev,
+        "source_variant": MODEL_VARIANT,
+        "opset": 17,
+        "sequence_length": 386,
+        "max_batch_size": 32,
+        "input_names": ["input_ids", "attention_mask", "token_type_ids"],
+        "label_contract_sha256": label_digest(),
+        "onnx_sha256": "a" * 64,
+        "source_model_sha256": hashes["model.safetensors"],
+        "tokenizer_sha256": hashes["tokenizer.json"],
+        "source_files": manifest["files"],
+        "versions": {
+            "python": "3.12", "torch": "2.6", "transformers": "4.49",
+            "onnx": "1.17", "onnxruntime": "1.20", "tokenizers": "0.21",
+        },
+    }
+    triton_identity = {
+        "model_id": manifest["model_id"],
+        "revision": base_rev,
+        "onnx_sha256": "a" * 64,
+    }
+
+    def fake_probe(image, *cmd, entrypoint=None):
+        payload = triton_identity if entrypoint == "python3" else export_payload
+        return SimpleNamespace(stdout=json.dumps(payload))
+
+    monkeypatch.setattr(support, "offline_probe", fake_probe)
+
+    # Against PR checkout ROOT, base export must be rejected (wrong revision & sequence_length=386 != 514)
+    with pytest.raises(Exception):
+        support.identities({"presidio-analyzer": "img-a", "ner-triton": "img-t"}, contract_root=ROOT)
+
+    # Against base_root's own contract, validation must succeed and return base_rev identity
+    got = support.identities({"presidio-analyzer": "img-a", "ner-triton": "img-t"}, contract_root=base_root)
+    assert got == triton_identity
+
+    # Verify _run_variant_series forwards spec.contract_root to identities()
+    seen_roots = []
+    monkeypatch.setattr(bench, "image_id", lambda tag: f"sha256:{'b' * 64}")
+    def fake_identities(images, *, contract_root=bench.ROOT):
+        seen_roots.append(contract_root)
+        return triton_identity
+    monkeypatch.setattr(bench, "identities", fake_identities)
+    monkeypatch.setattr(
+        bench, "_run_profile_isolated",
+        lambda *a, **kw: ({"rps": 1.0}, {"analysis_signature": "c" * 64, "ner_dynamic_padding": False}, [[386]] * 3, []),
+    )
+    spec = bench.VariantSpec("main_fixed", "a", "t", False, 386, expected_revision=base_rev, contract_root=base_root)
+    bench._run_variant_series(
+        spec,
+        (bench.ProfileSpec("short_c1", 1, 1, "short"),),
+        nginx_image="nginx", analyzer_port=15101, triton_instances=1, analyzer_workers=1,
+        concurrency_limit=1, queue_limit=4, triton_cpus=None, analyzer_cpus=None, parity_texts=[],
+    )
+    assert seen_roots == [base_root]
+
+
+def test_window_edge_note_straddles_window_0_boundary():
+    """WINDOW_EDGE_NOTE must place Марина Орлова right across Window 0's end_token=512 cut."""
+    import re
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    import dynamic_padding_checks as dpc
+
+    def word_tok(text: str) -> dict:
+        spans = [(m.start(), m.end()) for m in re.finditer(r"[^\s,./-]+|[,./-]", text)]
+        return {"input_ids": list(range(len(spans))), "offset_mapping": spans}
+
+    geom = dpc.verify_window_edge_geometry(word_tok)
+    assert geom["window_0_end"] == 512
+    assert geom["entity_token_range"][0] < 512 <= geom["entity_token_range"][1]
+
+
+def test_dynamic_padding_matrix_and_image_probe_enforce_window_edge_geometry(
+    monkeypatch, dynamic_padding_mode_reports
+):
+    """CI mode matrix and image probe must reject missing or non-straddling window-edge geometry."""
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    import dynamic_padding_checks as dpc
+
+    bad_geom = {k: dict(v) for k, v in dynamic_padding_mode_reports.items()}
+    bad_geom["dynamic_dynamic"] = dict(
+        bad_geom["dynamic_dynamic"],
+        window_edge_geometry={
+            "window_edge_text": {
+                "total_tokens": 603,
+                "window_0_end": 510,
+                "window_1_start": 446,
+                "entity_token_range": [513, 514],
+            },
+            "window_edge_json_args_note": {
+                "total_tokens": 603,
+                "window_0_end": 510,
+                "window_1_start": 446,
+                "entity_token_range": [513, 514],
+            },
+        },
+    )
+    with pytest.raises(AssertionError, match="window_edge_geometry invalid"):
+        dpc.verify_mode_matrix(bad_geom)
+
+    captured = {}
+
+    def fake_probe(image, *cmd):
+        captured["image"] = image
+        captured["cmd"] = cmd
+        return SimpleNamespace(
+            stdout=json.dumps(
+                {
+                    "window_edge_text": {
+                        "total_tokens": 603,
+                        "window_0_end": 512,
+                        "window_1_start": 448,
+                        "entity_token_range": [511, 512],
+                    },
+                    "window_edge_json_args_note": {
+                        "total_tokens": 603,
+                        "window_0_end": 512,
+                        "window_1_start": 448,
+                        "entity_token_range": [511, 512],
+                    },
+                }
+            )
+        )
+
+    monkeypatch.setattr(dpc, "offline_probe", fake_probe)
+    out = dpc.verify_window_edge_in_image("img-analyzer")
+    assert captured["image"] == "img-analyzer"
+    payload = json.loads(captured["cmd"][-1])
+    assert payload["texts"]["window_edge_text"] == dpc.WINDOW_EDGE_NOTE
+    assert payload["texts"]["window_edge_json_args_note"] == dpc.WINDOW_EDGE_TOOL_ARGS["note"]
+    assert out["window_edge_text"]["entity_token_range"] == [511, 512]
+
+
+@pytest.mark.parametrize(
+    "bench_mode,include_main_dynamic,base_ref,expected_rc",
+    [
+        ("padding", "false", "", 0),
+        ("padding", "true", "", 1),
+        ("padding", "true", "main", 0),
+        ("cross-model", "false", "", 1),
+        ("cross-model", "true", "", 1),
+        ("cross-model", "false", "main", 0),
+        ("cross-model", "true", "main", 0),
+    ],
+)
+def test_x86_benchmark_workflow_validates_base_ref_and_main_dynamic_combinations(
+    bench_mode, include_main_dynamic, base_ref, expected_rc
+):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ner-model-integration.yml").read_text())
+    x86_steps = {step["name"]: step for step in workflow["jobs"]["x86-benchmark"]["steps"]}
+    validate_step = x86_steps["Validate benchmark inputs"]
+    result = subprocess.run(
+        ["bash", "-e", "-c", validate_step["run"]],
+        env={
+            **os.environ,
+            "BENCH_MODE": bench_mode,
+            "INCLUDE_MAIN_DYNAMIC": include_main_dynamic,
+            "BASE_REF": base_ref,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == expected_rc, result.stderr
+    run_script = x86_steps["Run paired 3-mode x86 benchmark"]["run"]
+    assert '[ "$INCLUDE_MAIN_DYNAMIC" = "true" ] && [ -n "$BASE_REF" ]' in run_script
+
+
+def test_upgrade_rollback_rehearsal_helpers_and_manual_workflow():
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    import upgrade_rollback_rehearsal as reh
+
+    text = reh.SHORT_PROBE
+    ents = [
+        {"entity_type": "PERSON", "start": text.index("Олег Волков"), "end": text.index("Олег Волков") + len("Олег Волков")},
+        {"entity_type": "ORGANIZATION", "start": text.index("ООО Север"), "end": text.index("ООО Север") + len("ООО Север")},
+        {"entity_type": "CONTRACT_NUMBER", "start": text.index("OV-2026/81"), "end": text.index("OV-2026/81") + len("OV-2026/81")},
+    ]
+    assert reh.spans_cover_values(text, ents, reh.SHORT_VALUES) is True
+    assert reh.spans_cover_values(text, ents[:2], reh.SHORT_VALUES) is False
+
+    sha = "a" * 64
+    sig = "b" * 64
+    assert reh._verify_health_contract(
+        {"ner_onnx_sha256": sha, "ner_dynamic_padding": True, "analysis_signature": sig},
+        expected_sha=sha, expected_dynamic=True, label="ok",
+    ) == sig
+    with pytest.raises(RuntimeError, match="ner_onnx_sha256"):
+        reh._verify_health_contract(
+            {"ner_onnx_sha256": "c" * 64, "ner_dynamic_padding": True, "analysis_signature": sig},
+            expected_sha=sha, expected_dynamic=True, label="bad_sha",
+        )
+    md = reh.render_markdown({
+        "status": "passed",
+        "main_identity": {"revision": "1" * 40, "onnx_sha256": "a" * 64},
+        "pr_identity": {"revision": "2" * 40, "onnx_sha256": "b" * 64},
+        "single_node": {"topology": "single_node", "phases": {"old_release": {"status": "passed", "redis_marker": "preserved"}}},
+        "ab_two_node": {"topology": "ab_two_node", "phases": {"ab_full_rollback": {"status": "passed", "redis_marker": "preserved"}}},
+    })
+    assert "single_node" in md and "ab_two_node" in md and "preserved" in md
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ner-model-integration.yml").read_text())
+    job = workflow["jobs"]["upgrade-rollback-rehearsal"]
+    assert "workflow_dispatch" in job["if"] and "run_upgrade_rehearsal" in job["if"]
+    assert "upgrade-rollback-rehearsal" not in workflow["jobs"]["real-model-integration"]["needs"]
+
+    # Fail-closed contract verification must require specific Analyzer<->Triton contract mismatch,
+    # rejecting OOM, arbitrary crashes, and unrelated NERConfigurationError causes (e.g. tokenizer vocab).
+    ok_abort = reh.verify_fail_closed_contract_error(
+        "startup_abort",
+        exit_code=3,
+        logs="Traceback...\nNERConfigurationError: Triton identity does not match the trusted artifact",
+    )
+    assert ok_abort["contract_error_verified"] is True
+    assert ok_abort["matched_error"] == "NERConfigurationError: Triton identity does not match the trusted artifact"
+    ok_tensor = reh.verify_fail_closed_contract_error(
+        "startup_abort",
+        exit_code=3,
+        logs="NERConfigurationError: Triton tensor contract is invalid",
+    )
+    assert ok_tensor["contract_error_verified"] is True
+    ok_http = reh.verify_fail_closed_contract_error(
+        "http_503",
+        health_body={"ner_failure_class": "triton_contract_invalid"},
+    )
+    assert ok_http["contract_error_verified"] is True
+    with pytest.raises(RuntimeError, match="OOM/SIGKILL"):
+        reh.verify_fail_closed_contract_error("startup_abort", exit_code=137, logs="Killed")
+    # Real Analyzer container logs suppress inner traceback (`raise RuntimeError(...) from None`),
+    # so rehearsal verifies BOTH the main process failure phase AND the live TritonModel contract probe.
+    ok_probed = reh.verify_fail_closed_contract_error(
+        "startup_abort",
+        exit_code=3,
+        logs='CRITICAL: {"event": "presidio_ner_startup_failed", "failure_class": "triton_load_failed", "phase": "triton_loading"}\nRuntimeError: Refusing to start Presidio Analyzer.',
+        contract_probe={
+            "error_type": "NERConfigurationError",
+            "message": "Triton identity does not match the trusted artifact",
+        },
+    )
+    assert ok_probed["contract_error_verified"] is True
+    assert ok_probed["main_failure_phase"] == "triton_loading"
+    assert ok_probed["matched_error"] == "NERConfigurationError: Triton identity does not match the trusted artifact"
+    # Reject when main Analyzer actually died on local artifact/manifest check even if probe reports Triton mismatch.
+    with pytest.raises(RuntimeError, match="instead of a Triton loading/contract stage"):
+        reh.verify_fail_closed_contract_error(
+            "startup_abort",
+            exit_code=3,
+            logs='CRITICAL: {"event": "presidio_ner_startup_failed", "failure_class": "artifact_invalid", "phase": "artifact_verification"}',
+            contract_probe={
+                "error_type": "NERConfigurationError",
+                "message": "Triton identity does not match the trusted artifact",
+            },
+        )
+    with pytest.raises(RuntimeError, match="instead of a Triton loading/contract stage"):
+        reh.verify_fail_closed_contract_error(
+            "startup_abort",
+            exit_code=3,
+            logs='CRITICAL: {"event": "presidio_ner_startup_failed", "failure_class": "manifest_contract_invalid", "phase": "model_validation"}',
+            contract_probe={
+                "error_type": "NERConfigurationError",
+                "message": "Triton identity does not match the trusted artifact",
+            },
+        )
+    with pytest.raises(RuntimeError, match="unrelated reason"):
+        reh.verify_fail_closed_contract_error(
+            "startup_abort",
+            exit_code=3,
+            logs='CRITICAL: {"event": "presidio_ner_startup_failed", "failure_class": "triton_load_failed", "phase": "triton_loading"}',
+            contract_probe={
+                "error_type": "NERConfigurationError",
+                "message": "Dynamic padding requires an ONNX export with dynamic sequence axis",
+            },
+        )
+    with pytest.raises(RuntimeError, match="without NER startup refusal"):
+        reh.verify_fail_closed_contract_error("startup_abort", exit_code=1, logs="MemoryError")
+    with pytest.raises(RuntimeError, match="unrelated reason"):
+        reh.verify_fail_closed_contract_error(
+            "startup_abort",
+            exit_code=3,
+            logs="NERConfigurationError: Tokenizer vocabulary does not match model config",
+        )
+    with pytest.raises(RuntimeError, match="unrelated reason"):
+        reh.verify_fail_closed_contract_error(
+            "startup_abort",
+            exit_code=3,
+            logs="NERConfigurationError: local NER model identity does not match code",
+        )
+    with pytest.raises(RuntimeError, match="unrelated reason"):
+        reh.verify_fail_closed_contract_error(
+            "startup_abort",
+            exit_code=3,
+            logs="NERConfigurationError: Dynamic padding requires an ONNX export with dynamic sequence axis",
+        )
+    with pytest.raises(RuntimeError, match="Triton contract mismatch failure class"):
+        reh.verify_fail_closed_contract_error(
+            "http_503", health_body={"ner_failure_class": "triton_unavailable"}
+        )
+    with pytest.raises(RuntimeError, match="Triton contract mismatch failure class"):
+        reh.verify_fail_closed_contract_error(
+            "http_503", health_body={"ner_failure_class": "ner_configuration_error"}
+        )
+
+    # Rehearsal must test both incompatible pairs and never claim cache_isolated on mixed A+B pool.
+    rehearsal_src = (ROOT / "tests/e2e/upgrade_rollback_rehearsal.py").read_text()
+    assert "mixed_old_triton_new_analyzer" in rehearsal_src
+    assert "mixed_new_triton_old_analyzer" in rehearsal_src
+    assert "cache_isolated" not in rehearsal_src
+    assert "signatures_match_before_traffic" in rehearsal_src
 
 
 @pytest.mark.parametrize("status,expected", [
@@ -1795,3 +2236,278 @@ def test_existing_make_commands_dispatch_without_docker(target, suite, build):
     assert f"ner_integration.py {suite} " in command
     assert ("--build-model" in command) == build
     assert "docker compose" not in result.stdout
+
+
+def test_mask_and_analyze_completeness_checks_reject_partial_and_repeated_leaks():
+    """Negative and positive tests proving completeness checks catch single-char, repeat, and JSON leaks."""
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    import dynamic_padding_checks as dpc
+
+    text = "Учётная запись: иван.петров."
+    val = "иван.петров"
+    start = text.index(val)
+    end = start + len(val)
+    expected = dpc.expected_spans_for_values(text, (val,), entity_type="LOGIN")
+
+    # Positive: exact single span and 4 adjacent masks covering every significant char.
+    dpc.verify_analyze_spans(
+        text,
+        [["LOGIN", start, end]],
+        expected,
+        allowed_entity_types={"LOGIN"},
+        require_typed=True,
+        exact_matches=(("LOGIN", start, end),),
+    )
+    dpc.verify_analyze_spans(
+        text,
+        [
+            ["PERSON", start, start + 4],
+            ["LOGIN", start + 4, start + 5],
+            ["PERSON", start + 5, end],
+        ],
+        expected,
+    )
+
+    # Negative analyze: missing first char, missing last char, missing middle dot, overlap, wrong class.
+    with pytest.raises(RuntimeError, match="incomplete coverage"):
+        dpc.verify_analyze_spans(text, [["LOGIN", start + 1, end]], expected)
+    with pytest.raises(RuntimeError, match="incomplete coverage"):
+        dpc.verify_analyze_spans(text, [["LOGIN", start, end - 1]], expected)
+    with pytest.raises(RuntimeError, match="incomplete coverage"):
+        dpc.verify_analyze_spans(
+            text,
+            [["PERSON", start, start + 4], ["PERSON", start + 5, end]],
+            expected,
+        )
+    with pytest.raises(RuntimeError, match="overlapping spans"):
+        dpc.verify_analyze_spans(
+            text,
+            [["LOGIN", start, start + 6], ["PERSON", start + 4, end]],
+            expected,
+        )
+    with pytest.raises(RuntimeError, match="unexpected entity_type"):
+        dpc.verify_analyze_spans(
+            text,
+            [["PERSON", start, end]],
+            expected,
+            allowed_entity_types={"LOGIN"},
+        )
+    with pytest.raises(RuntimeError, match="incomplete typed coverage"):
+        dpc.verify_analyze_spans(
+            text,
+            [["PERSON", start, end]],
+            expected,
+            require_typed=True,
+        )
+
+    # Positive provider text: single placeholder, adjacent placeholders, whitespace-split multiword name.
+    dpc.verify_masked_provider_text(text, "Учётная запись: <LOGIN_1>.", (val,))
+    dpc.verify_masked_provider_text(
+        text,
+        "Учётная запись: <PERSON_1><PERSON_2><PERSON_3><PERSON_4>",
+        (val,),
+    )
+    dpc.verify_masked_provider_text(
+        "Клиент Олег Волков подписал договор.",
+        "Клиент <PERSON_1> <PERSON_2> подписал договор.",
+        ("Олег Волков",),
+    )
+
+    # Negative provider text: open first char, open last char, open middle char, 511-repeat tail leak.
+    for leaked in (
+        "Учётная запись: и<LOGIN_1>.",
+        "Учётная запись: <LOGIN_1>в.",
+        "Учётная запись: <PERSON_1>.<PERSON_2>.",
+        "Учётная запись: <PERSON_1>ван.петров.",
+        "Учётная запись: иван.петров.",
+    ):
+        with pytest.raises(RuntimeError):
+            dpc.verify_masked_provider_text(text, leaked, (val,))
+
+    # Negative: missed one of multiple distinct values.
+    multi = "Клиент Олег Волков, логин=oleg.volkov."
+    with pytest.raises(RuntimeError):
+        dpc.verify_masked_provider_text(
+            multi,
+            "Клиент <PERSON_1>, логин=oleg.volkov.",
+            ("Олег Волков", "oleg.volkov"),
+        )
+
+    # Negative vs positive: repeated occurrences of the same value.
+    rep = "Учётная запись: иван.петров; повтор: иван.петров."
+    dpc.verify_masked_provider_text(
+        rep,
+        "Учётная запись: <LOGIN_1>; повтор: <LOGIN_1>.",
+        (val,),
+    )
+    with pytest.raises(RuntimeError):
+        dpc.verify_masked_provider_text(
+            rep,
+            "Учётная запись: <LOGIN_1>; повтор: иван.петров.",
+            (val,),
+        )
+
+    # Negative: exposed character repeated later in text must NOT be bound to the later occurrence
+    # (both in plain text and in JSON, with and without replacement_spans).
+    tricky = "Учётная запись: иван.петров, тест: в и Олег Волков."
+    tricky_vals = ("иван.петров", "Олег Волков")
+    tricky_leaked = "Учётная запись: <PERSON_1>в<PERSON_2>."
+    with pytest.raises(RuntimeError, match="ambiguous|exposed"):
+        dpc.verify_masked_provider_text(tricky, tricky_leaked, tricky_vals)
+    tricky_spans = [
+        ["LOGIN", tricky.index("иван.петров"), tricky.index("иван.петров") + len("иван.петров")],
+        ["PERSON", tricky.index("Олег Волков"), tricky.index("Олег Волков") + len("Олег Волков")],
+    ]
+    dpc.verify_masked_provider_text(
+        tricky,
+        "Учётная запись: <LOGIN_1>, тест: в и <PERSON_1>.",
+        tricky_vals,
+        replacement_spans=tricky_spans,
+    )
+    with pytest.raises(RuntimeError, match="anchored replacement spans"):
+        dpc.verify_masked_provider_text(
+            tricky,
+            tricky_leaked,
+            tricky_vals,
+            replacement_spans=tricky_spans,
+        )
+    tricky_json_orig = {"note": tricky, "count": 42}
+    tricky_json_leaked = json.dumps({"note": tricky_leaked, "count": 42}, ensure_ascii=False)
+    tricky_json_raw = json.dumps(tricky_json_orig, ensure_ascii=False)
+    tricky_json_spans = [
+        ["LOGIN", tricky_json_raw.index("иван.петров"), tricky_json_raw.index("иван.петров") + len("иван.петров")],
+        ["PERSON", tricky_json_raw.index("Олег Волков"), tricky_json_raw.index("Олег Волков") + len("Олег Волков")],
+    ]
+    with pytest.raises(RuntimeError, match="ambiguous|exposed"):
+        dpc.verify_masked_json_tool_args(tricky_json_orig, tricky_json_leaked, {"note": tricky_vals})
+    with pytest.raises(RuntimeError, match="anchored replacement spans"):
+        dpc.verify_masked_json_tool_args(
+            tricky_json_orig,
+            tricky_json_leaked,
+            {"note": tricky_vals},
+            replacement_spans=tricky_json_spans,
+        )
+    dpc.verify_masked_json_tool_args(
+        tricky_json_orig,
+        json.dumps({"note": "Учётная запись: <LOGIN_1>, тест: в и <PERSON_1>.", "count": 42}, ensure_ascii=False),
+        {"note": tricky_vals},
+        replacement_spans=tricky_json_spans,
+    )
+
+    # JSON tool args: must fail if provider saw partial value even when restored JSON matches exact original.
+    orig_args = {"note": text, "count": 42}
+    protected_fields = {"note": (val,)}
+    dpc.verify_masked_json_tool_args(
+        orig_args,
+        json.dumps({"note": "Учётная запись: <LOGIN_1>.", "count": 42}, ensure_ascii=False),
+        protected_fields,
+    )
+    with pytest.raises(RuntimeError):
+        dpc.verify_masked_json_tool_args(
+            orig_args,
+            json.dumps({"note": "Учётная запись: <PERSON_1>ван.петров.", "count": 42}, ensure_ascii=False),
+            protected_fields,
+        )
+    with pytest.raises(RuntimeError, match="changed type"):
+        dpc.verify_masked_json_tool_args(
+            orig_args,
+            json.dumps({"note": "Учётная запись: <LOGIN_1>.", "count": "42"}, ensure_ascii=False),
+            protected_fields,
+        )
+
+    # BLOCK checks: must require 422 pii_blocked, zero leaks, zero provider requests.
+    ok_body = {"error": {"code": "pii_blocked", "message": "Request blocked by PII policy"}}
+    ok_cap = {"provider_requests": 0, "provider_saw_canary": False, "provider_captured_texts": []}
+    dpc.verify_block_response(422, ok_body, ok_cap, (val,))
+    with pytest.raises(RuntimeError, match="expected 422"):
+        dpc.verify_block_response(200, ok_body, ok_cap, (val,))
+    with pytest.raises(RuntimeError, match="reached provider"):
+        dpc.verify_block_response(422, ok_body, {**ok_cap, "provider_requests": 1}, (val,))
+    with pytest.raises(RuntimeError, match="leaked"):
+        dpc.verify_block_response(
+            422,
+            {"error": {"code": "pii_blocked", "message": "blocked иван.петров"}},
+            ok_cap,
+            (val,),
+        )
+
+
+def test_pinned_tokenizer_probes_record_protocol_and_benchmark_token_counts(monkeypatch):
+    """Protocol checks and benchmark reports must measure prompt token lengths via pinned image tokenizer."""
+    import importlib
+
+    sys.path.insert(0, str(ROOT / "tests/e2e"))
+    sys.path.insert(0, str(ROOT / "tests/load"))
+    import ner_protocol_checks as npc
+    bench = importlib.import_module("dynamic_padding_ab_bench")
+
+    # Protocol fixture image probe: passes when all fixtures exceed MAX_CONTENT_TOKENS.
+    expected_keys = sorted(npc._window_fixture_texts())
+    monkeypatch.setattr(
+        npc,
+        "offline_probe",
+        lambda _img, *_cmd: SimpleNamespace(
+            stdout=json.dumps({
+                "max_content_tokens": 512,
+                "counts": {k: 513 for k in expected_keys},
+            })
+        ),
+    )
+    proto_counts = npc.verify_window_fixture_tokens_in_image("img-analyzer")
+    assert sorted(proto_counts) == expected_keys
+    assert all(v > 512 for v in proto_counts.values())
+
+    # Rejects when a fixture falls at or below MAX_CONTENT_TOKENS.
+    monkeypatch.setattr(
+        npc,
+        "offline_probe",
+        lambda _img, *_cmd: SimpleNamespace(
+            stdout=json.dumps({
+                "max_content_tokens": 512,
+                "counts": {k: (512 if k == expected_keys[0] else 513) for k in expected_keys},
+            })
+        ),
+    )
+    with pytest.raises(RuntimeError, match="token counts invalid"):
+        npc.verify_window_fixture_tokens_in_image("img-analyzer")
+
+    # Verify test_ner_proxy_flow.sh passes --analyzer-image to ner_protocol_checks.py.
+    flow_script = (ROOT / "tests/e2e/test_ner_proxy_flow.sh").read_text()
+    assert '--analyzer-image "${ANALYZER_IMAGE}"' in flow_script
+
+    # Benchmark profile image probe + markdown summary rendering.
+    monkeypatch.setattr(
+        bench,
+        "offline_probe",
+        lambda _img, *_cmd: SimpleNamespace(
+            stdout=json.dumps({
+                "short": {"min_tokens": 22, "max_tokens": 23},
+                "mixed": {"min_tokens": 22, "max_tokens": 927},
+                "long": {"min_tokens": 925, "max_tokens": 925},
+            })
+        ),
+    )
+    prof_counts = bench.measure_profile_token_counts_in_image(
+        "img-analyzer", profile_kinds=("short", "mixed", "long")
+    )
+    assert prof_counts["mixed"] == {"min_tokens": 22, "max_tokens": 927}
+
+    md = bench.render_markdown_summary({
+        "mode": "padding",
+        "environment": {
+            "machine": "x86_64",
+            "processor": "x86_64",
+            "cpu_count": 4,
+            "triton_instances": 2,
+            "analyzer_workers": 1,
+            "concurrency_limit": 2,
+            "queue_limit": 32,
+            "series": 2,
+        },
+        "profile_names": [],
+        "profile_token_counts": prof_counts,
+        "aggregated": {"parity_ok": True, "variants": {}},
+        "series": [],
+    })
+    assert "Pinned tokenizer profile token lengths" in md
+    assert "`mixed`=22–927" in md

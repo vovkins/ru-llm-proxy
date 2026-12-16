@@ -1109,6 +1109,16 @@ async def _lifespan_refuses_to_start_when_required_ner_fails(monkeypatch, caplog
     logs = "\n".join(record.getMessage() for record in caplog.records)
     assert "checkpoint mismatch" not in logs
 
+    monkeypatch.setattr(analyzer_server.ner_recognizer, "_startup_step", "manifest")
+    caplog.clear()
+    with pytest.raises(RuntimeError, match="CPU Triton NER is required"):
+        async with analyzer_server.lifespan(None):
+            pass
+    event, = _json_log_events(caplog, "presidio_ner_startup_failed")
+    assert event["startup_step"] == "manifest"
+    assert event["startup_cause"] == "unknown"
+    assert "checkpoint mismatch" not in caplog.text
+
 
 def test_lifespan_emits_safe_ner_startup_events(monkeypatch, caplog):
     asyncio.run(_lifespan_emits_safe_ner_startup_events(monkeypatch, caplog))

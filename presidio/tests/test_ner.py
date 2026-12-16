@@ -57,6 +57,22 @@ def test_name_support_filter_retains_only_complete_login_within_explicit_value()
     ) == predictions[:1]
 
 
+def test_org_field_support_filter_retains_complete_location_only_when_org_requested():
+    predictions = [
+        WindowEntityPrediction(EntityPrediction("LOCATION", 24, 37, 0.9), 0, False, False),
+        WindowEntityPrediction(EntityPrediction("LOCATION", 24, 37, 0.9), 0, False, True),
+        WindowEntityPrediction(EntityPrediction("LOCATION", 40, 48, 0.9), 0, False, False),
+    ]
+    assert _filter_window_predictions(
+        predictions, score_threshold=0.35, requested_entities={"ORGANIZATION", "PERSON"},
+        supporting_org_location_spans=((22, 37),),
+    ) == predictions[:1]
+    assert _filter_window_predictions(
+        predictions, score_threshold=0.35, requested_entities={"PERSON"},
+        supporting_org_location_spans=(),
+    ) == []
+
+
 def test_name_support_does_not_change_requested_boundary_or_empty_filter_semantics():
     prediction = WindowEntityPrediction(EntityPrediction("LOGIN", 5, 9, 0.8), 0, False, True)
     for requested in (None, {"LOGIN"}):
@@ -693,7 +709,7 @@ def test_entity_crossing_window_boundary_is_emitted_once():
 def test_value_repair_after_window_merge_preserves_unicode_source_offsets():
     prefix = "Сергеи\u0306 🙂 "
     normalized_prefix = unicodedata.normalize("NFC", prefix)
-    padding = "x " * ((370 - len(normalized_prefix)) // 2)
+    padding = "x " * ((MAX_CONTENT_TOKENS - 14 - len(normalized_prefix)) // 2)
     text = prefix + padding + " PASSWORD=abc/def+ghi!? next=visible"
     normalized = unicodedata.normalize("NFC", text)
     start = normalized.index("def")
@@ -714,8 +730,10 @@ def test_value_repair_after_window_merge_preserves_unicode_source_offsets():
 
 
 def test_shifted_window_recovers_entity_longer_than_overlap():
-    token_count = 500
-    labels = {300: 1, **{index: 2 for index in range(301, 451)}}
+    token_count = MAX_CONTENT_TOKENS + 116
+    entity_start = MAX_CONTENT_TOKENS - 84
+    entity_end = MAX_CONTENT_TOKENS + 67
+    labels = {entity_start: 1, **{index: 2 for index in range(entity_start + 1, entity_end)}}
     tokenizer = FakeTokenizer(_character_offsets(token_count))
     model = GlobalLabelModel(labels)
     recognizer = make_recognizer(tokenizer=tokenizer, model=model)
@@ -727,11 +745,11 @@ def test_shifted_window_recovers_entity_longer_than_overlap():
     )
 
     assert [(result.entity_type, result.start, result.end) for result in results] == [
-        ("PERSON", 300, 451)
+        ("PERSON", entity_start, entity_end)
     ]
     assert model.call_count == 2
-    assert model.input_lengths == [386, 386]
-    assert [len(ids) for ids in tokenizer.prepared_input_ids] == [384, 180, 384]
+    assert model.input_lengths == [MAX_CONTENT_TOKENS + 2, MAX_CONTENT_TOKENS + 2]
+    assert [len(ids) for ids in tokenizer.prepared_input_ids] == [MAX_CONTENT_TOKENS, 180, MAX_CONTENT_TOKENS]
     assert len(events) == 1
     assert events[0].outcome == "success"
     assert events[0].windows_processed == 3
@@ -740,7 +758,7 @@ def test_shifted_window_recovers_entity_longer_than_overlap():
 
 
 def test_unresolved_boundary_keeps_original_coverage_and_next_request_succeeds():
-    token_count = 500
+    token_count = MAX_CONTENT_TOKENS + 116
     labels = {0: 1, **{index: 2 for index in range(1, token_count)}}
     tokenizer = FakeTokenizer(_character_offsets(token_count))
     model = GlobalLabelModel(labels)
@@ -767,8 +785,10 @@ def test_unresolved_boundary_keeps_original_coverage_and_next_request_succeeds()
 
 
 def test_recovery_forward_failure_marks_backend_failed():
-    token_count = 500
-    labels = {300: 1, **{index: 2 for index in range(301, 451)}}
+    token_count = MAX_CONTENT_TOKENS + 116
+    entity_start = MAX_CONTENT_TOKENS - 84
+    entity_end = MAX_CONTENT_TOKENS + 67
+    labels = {entity_start: 1, **{index: 2 for index in range(entity_start + 1, entity_end)}}
     tokenizer = FakeTokenizer(_character_offsets(token_count))
     model = FailOnCallModel(fail_on_call=3, labels_by_token=labels)
     recognizer = make_recognizer(
@@ -1122,7 +1142,7 @@ def test_artifact_verification_failure_marks_backend_failed(monkeypatch, tmp_pat
 def test_component_load_failure_marks_backend_failed(monkeypatch, tmp_path, component):
     _mock_runtime(monkeypatch, tmp_path)
     path = "presidio.ner." + ("tokenization." if component == "ContentTokenizer" else "triton_model.") + component
-    def fail(*_a):
+    def fail(*_a, **_kw):
         raise RuntimeError("private component detail")
     monkeypatch.setattr(path, fail)
     r = make_recognizer(model_directory=tmp_path)
@@ -1130,6 +1150,10 @@ def test_component_load_failure_marks_backend_failed(monkeypatch, tmp_path, comp
         r.load_model()
     assert "private" not in str(exc.value)
     assert r.failure_class() == "triton_load_failed" and not r.is_loaded()
+    assert r.startup_failure_details(exc.value) == {
+        "startup_step": "tokenizer" if component == "ContentTokenizer" else "triton_client",
+        "startup_cause": "unknown",
+    }
 
 
 def test_runtime_contract_failure_marks_backend_failed(monkeypatch, tmp_path):
@@ -1137,16 +1161,20 @@ def test_runtime_contract_failure_marks_backend_failed(monkeypatch, tmp_path):
     model.config.id2label[1] = "B-UNKNOWN"
     _mock_runtime(monkeypatch, tmp_path, model=model)
     r = make_recognizer(model_directory=tmp_path)
-    with pytest.raises(NERUnavailableError):
+    with pytest.raises(NERUnavailableError) as exc:
         r.load_model()
+    assert r.startup_failure_details(exc.value) == {
+        "startup_step": "runtime_contract", "startup_cause": "configuration",
+    }
     assert r.state() == "failed" and not r.is_loaded()
 
 
 def test_warmup_failure_clears_loaded_components(monkeypatch, tmp_path):
     model = _mock_runtime(monkeypatch, tmp_path, model=FakeModel(error=RuntimeError("warmup failed")))
     r = make_recognizer(model_directory=tmp_path)
-    with pytest.raises(NERUnavailableError):
+    with pytest.raises(NERUnavailableError) as exc:
         r.load_model()
+    assert r.startup_failure_details(exc.value)["startup_step"] == "warmup"
     assert not r.is_loaded() and not r.is_warmed_up() and not r.is_ready()
     assert r.state() == "failed" and r.failure_class() == "triton_load_failed"
     with pytest.raises(NERUnavailableError):
@@ -1288,3 +1316,122 @@ def test_tiny2_profile_validates_its_own_manifest_identity():
     assert recognizer.model_directory == tiny2.directory
     assert recognizer.runtime_info()["model_profile"] == "tiny2"
     assert recognizer.runtime_info()["o_logit_bias"] == 1.0
+
+
+def test_org_field_location_window_boundary_is_not_promoted_under_organization_filter():
+    from presidio.ner.triton_recognizer import (
+        EntityPrediction,
+        WindowEntityPrediction,
+        _filter_window_predictions,
+    )
+
+    text = "Название организации: СЕВЕРНЫЙ КОНТУР."
+    start = text.index("СЕВЕРНЫЙ КОНТУР")
+    end = start + len("СЕВЕРНЫЙ КОНТУР")
+    entity = EntityPrediction("LOCATION", start, end, 0.9)
+    span = ((start, end),)
+
+    # Complete interior finding passes for ORGANIZATION retyping; window-cut finding does not.
+    interior = WindowEntityPrediction(
+        entity=entity, window_index=0, touches_left_boundary=False, touches_right_boundary=False
+    )
+    cut = WindowEntityPrediction(
+        entity=entity, window_index=0, touches_left_boundary=False, touches_right_boundary=True
+    )
+
+    kept_org = _filter_window_predictions(
+        [interior, cut],
+        score_threshold=0.35,
+        requested_entities={"ORGANIZATION"},
+        supporting_org_location_spans=span,
+    )
+    assert [p.touches_internal_boundary for p in kept_org] == [False]
+
+    # Under LOCATION filter, both LOCATION findings are preserved natively.
+    kept_loc = _filter_window_predictions(
+        [interior, cut],
+        score_threshold=0.35,
+        requested_entities={"LOCATION"},
+        supporting_org_location_spans=(),
+    )
+    assert len(kept_loc) == 2
+
+
+def test_ssh_login_filter_and_env_placeholder_suppression_in_result_merging():
+    from presidio_analyzer import RecognizerResult
+    from recognizers.credential_rules import LoginRecognizer
+    from result_merging import (
+        DETECTION_SOURCE_METADATA_KEY,
+        SOURCE_NER,
+        SOURCE_STRUCTURAL,
+        merge_results,
+    )
+
+    ssh_text = "ssh Reply@go-i-ml-01"
+    native_login = LoginRecognizer().analyze(ssh_text, ["LOGIN"])
+    native_host = [
+        RecognizerResult(
+            entity_type="HOSTNAME",
+            start=10,
+            end=20,
+            score=0.85,
+            recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_STRUCTURAL},
+        )
+    ]
+    ner_ssh = [
+        RecognizerResult(
+            entity_type="LOGIN",
+            start=4,
+            end=20,
+            score=0.9,
+            recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_NER},
+        )
+    ]
+
+    # LOGIN-only filter must emit ONLY Reply, never @go-i-ml-01.
+    only_login = merge_results(
+        ssh_text,
+        [*native_login, *ner_ssh],
+        requested_entities=["LOGIN"],
+        score_threshold=0.35,
+    ).results
+    assert [(r.entity_type, ssh_text[r.start:r.end]) for r in only_login] == [("LOGIN", "Reply")]
+
+    # Full merge preserves both LOGIN and HOSTNAME cleanly without stray '@'.
+    full_ssh = merge_results(
+        ssh_text,
+        [*native_login, *native_host, *ner_ssh],
+        requested_entities=None,
+        score_threshold=0.35,
+    ).results
+    assert [(r.entity_type, ssh_text[r.start:r.end]) for r in full_ssh] == [
+        ("LOGIN", "Reply"),
+        ("HOSTNAME", "go-i-ml-01"),
+    ]
+
+    # Email-style login stays intact under LOGIN filter.
+    email_text = "Пользователь входит как tester@example.test."
+    email_native = LoginRecognizer().analyze(email_text, ["LOGIN"])
+    email_merged = merge_results(
+        email_text,
+        email_native,
+        requested_entities=["LOGIN"],
+        score_threshold=0.35,
+    ).results
+    assert [(r.entity_type, email_text[r.start:r.end]) for r in email_merged] == [
+        ("LOGIN", "tester@example.test")
+    ]
+
+    # Unquoted env placeholder password=${DB_PASSWORD} suppresses NER '$' fragment.
+    env_text = "password=${DB_PASSWORD}"
+    ner_dollar = [
+        RecognizerResult(
+            entity_type="PASSWORD",
+            start=9,
+            end=10,
+            score=0.95,
+            recognition_metadata={DETECTION_SOURCE_METADATA_KEY: SOURCE_NER},
+        )
+    ]
+    env_merged = merge_results(env_text, ner_dollar, score_threshold=0.35).results
+    assert env_merged == ()

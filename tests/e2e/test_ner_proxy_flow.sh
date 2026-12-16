@@ -362,7 +362,8 @@ fi
 if ! python3 "$ROOT_DIR/tests/e2e/ner_protocol_checks.py" \
     --proxy-url "http://127.0.0.1:${MASK_PORT}" \
     --block-proxy-url "http://127.0.0.1:${BLOCK_PORT}" \
-    --capture-url "http://127.0.0.1:${CAPTURE_PORT}"; then
+    --capture-url "http://127.0.0.1:${CAPTURE_PORT}" \
+    --analyzer-image "${ANALYZER_IMAGE}"; then
     checks_status=1
 fi
 
