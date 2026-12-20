@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 
 from dmz_inspection import HOST, inspector, serving
@@ -19,6 +20,7 @@ PROJECT = "operator-lab"
 POOL = "dmz-codex-lb:1.24.0"
 IMAGES = {"DMZ_POOL_ID": POOL, "DMZ_NGINX_ID": "nginx:1.27-alpine", "DMZ_POSTGRES_ID": "dmz-postgres:16"}
 EXTENDED = "litellm-presidio-codex-lb"
+BASELINE = "98daaac22b35f623515ad9caac89bac7e338c154"  # v0.8.0
 
 
 def pool_observation():
@@ -226,6 +228,55 @@ def handoff(source, target, name, report):
     return digest
 
 
+def replicas():
+    return set(docker("ps", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}",
+                      "--filter", "label=com.docker.compose.service=litellm").split())
+
+
+def gateway(path, key, payload=None):
+    request = urllib.request.Request("http://127.0.0.1:4000" + path,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=30) as reply:
+        return json.load(reply)
+
+
+def check_state(key):
+    assert len(replicas()) == 2
+    models = {item["id"] for item in gateway("/v1/models", key)["data"]}
+    assert {"gpt-6.3-astra", "gpt-6-luna", "glm-5.3"} <= models
+    assert docker("exec", "ru-llm-proxy-redis", "redis-cli", "GET", "operator:sentinel") == "initial"
+    print("OK: two replicas, original virtual key, GPT + GLM catalog and Redis")
+
+
+def upgrade_local(primary, master, api_key):
+    # Same runtime images for this transition; switch the actual deployment files in place.
+    assert os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
+    candidate = run("git", "rev-parse", "HEAD")
+    assert run("git", "rev-parse", "v0.8.0^{commit}") == BASELINE and candidate != BASELINE
+    run("git", "merge-base", "--is-ancestor", BASELINE, candidate)
+    run("git", "switch", "--detach", BASELINE)
+    run("make", "up", env=primary)
+    fixture(PROJECT, "seed", api_key)
+    key = gateway("/key/generate", master, {"key_alias": "operator-synthetic"})["key"]
+    assert docker("exec", "ru-llm-proxy-redis", "redis-cli", "SET", "operator:sentinel", "initial") == "OK"
+    check_state(key)
+    for revision in (candidate, BASELINE, candidate):
+        print("Local switch:", revision[:12])
+        run("python3", "scripts/deployment.py", "compose", "stop", "-t", "-1", "litellm", env=primary)
+        assert not replicas()
+        run("git", "switch", "--detach", revision)
+        run("make", "up", env=primary)
+        run("make", "health", env=primary)
+        check_state(key)
+        fixture(PROJECT, "initial")
+        for replica in replicas():
+            route = docker("exec", replica, "python", "-c", "import os; print(os.getenv('CODEX_LB_BASE_URL', ''))")
+            assert route == ("" if revision == BASELINE else "http://codex-lb:2455/v1")
+    print("OK: v0.8.0 -> local -> v0.8.0 -> local before export")
+    return key
+
+
 def rehearse(tmp, bridge, gate, *, fresh):
     c = tmp / "server-c"
     c.mkdir()
@@ -250,9 +301,10 @@ def rehearse(tmp, bridge, gate, *, fresh):
                    STACK="litellm-presidio" if fresh else EXTENDED)
     server = {k: os.environ[k] for k in ("HOME", "PATH")}
     print("A: production, two LiteLLM replicas", primary["STACK"])
-    run("make", "up", env=primary)
-    if not fresh:
-        fixture(PROJECT, "seed", api_key)
+    if fresh:
+        run("make", "up", env=primary)
+    else:
+        key = upgrade_local(primary, settings["LITELLM_MASTER_KEY"], api_key)
     cfg = dict(images, DMZ_API_HOST=HOST, DMZ_ADMIN_HOST="admin.example.test",
                DMZ_API_BIND_IP="127.0.0.1", DMZ_ADMIN_BIND_IP="127.0.0.2",
                DMZ_ALLOWED_PROXY_IPS="172.16.0.0/12,127.0.0.1/32", DMZ_ALLOWED_ADMIN_IPS="192.0.2.1/32",
@@ -265,10 +317,6 @@ def rehearse(tmp, bridge, gate, *, fresh):
         return run("make", "dmz", "ACTION=" + name, *(["CHECK_ONLY=1"] if check else []),
                    cwd=c if node == "C" else ROOT, env=server if node == "C" else primary,
                    stdin=answers, stop=stop)
-
-    def replicas():
-        return set(docker("ps", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}",
-                          "--filter", "label=com.docker.compose.service=litellm").split())
 
     def quiesce():
         assert len(replicas()) == 2
@@ -292,11 +340,11 @@ def rehearse(tmp, bridge, gate, *, fresh):
         action("C", "initialize", "yes\n")
         action("A", "activate", stop="Нужен ключ нового пула")
         private(ROOT / ".env", dict(settings, CODEX_LB_API_KEY=api_key))
-        action("A", "activate", "yes\n")
+        assert "OK: Nginx -> LiteLLM: 2" in action("A", "activate", "yes\n")
         action("A", "health")
         quiesce()
         action("C", "stop", "yes\n")
-        action("A", "rollback", "yes\n")
+        assert "OK: Nginx -> LiteLLM: 2" in action("A", "rollback", "yes\n")
         run("make", "health", env=primary)
         assert "phase: stopped" in action("C", "status")
         assert not list(a_files.iterdir()) and not list(c_files.iterdir())
@@ -341,6 +389,8 @@ def rehearse(tmp, bridge, gate, *, fresh):
     action("C", "import", stop="Недопустимая операция")
     fixture("ru-codex-dmz", "change")
     report = action("A", "activate", "yes\n")
+    assert "OK: Nginx -> LiteLLM: 2" in report
+    check_state(key)
     for i in (1, 2):
         assert report.count(f"OK: LiteLLM {i}: catalog") == 2
     action("A", "health")
@@ -353,7 +403,8 @@ def rehearse(tmp, bridge, gate, *, fresh):
     assert "OK: no established inbound" in report
     action("C", "start", stop="Недопустимая операция")
     digest = handoff(c_files, a_files, "to-a.dmz.tar", report)
-    action("A", "rollback", f"yes\n{digest}\n")
+    assert "OK: Nginx -> LiteLLM: 2" in action("A", "rollback", f"yes\n{digest}\n")
+    check_state(key)
     fixture(PROJECT, "verify")
     assert "phase: local" in action("A", "status") and len(replicas()) == 2
     assert "phase: returned" in action("C", "status")

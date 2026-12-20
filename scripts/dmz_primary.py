@@ -10,8 +10,9 @@ import sys
 import urllib.request
 from pathlib import Path
 
+import litellm_pool
 from deployment import Context, check_remote_url, setting
-from dmz_common import (DB, POOL, ROOT, STATE, Journal, Stack, confirm, parameters,
+from dmz_common import (DB, POOL, ROOT, STATE, Journal, Stack, Stop, confirm, parameters,
                         private_dir, require, run)
 from dmz_transfer import export_pool, restore_pool
 from setup_codex_lb import update_env_value
@@ -103,6 +104,16 @@ class Primary(Stack):
         run("docker", "start", *self.replicas(stopped=True))
         self.ctx.health(self.ctx.start_timeout, {"litellm": self.ctx.counts["litellm"]})
 
+    def check_gateway(self):
+        # The replica count stays constant, but the addresses may all have changed.
+        count = self.ctx.counts["litellm"]
+        try:
+            remaining = litellm_pool.wait_for_pool(self.ctx.containers, count, count, self.ctx.start_timeout)
+        except TimeoutError as error:
+            raise Stop(f"Nginx: не подтверждены маршруты LiteLLM ({error})") from error
+        self.ctx.health(remaining)
+        print("OK: Nginx -> LiteLLM:", count, flush=True)
+
     def fresh_destination(self):
         confirm("Предыдущая попытка не завершена. Оставить её тома и восстановить в новую пару?")
         self.compose("rm", "--stop", "--force", DB)
@@ -189,7 +200,7 @@ class Primary(Stack):
         self.ctx.guard_role(self.ctx.containers())
         self.up("litellm", recreate=True)
         self.up("nginx", recreate=True)
-        self.ctx.health(self.ctx.start_timeout)
+        self.check_gateway()
 
     def activate(self):
         self.journal.expect("exported", "activating", "admitted")
@@ -256,7 +267,7 @@ class Primary(Stack):
             self.one(POOL)
             self.one(DB)
             self.resume_replicas()
-            self.ctx.health(self.ctx.start_timeout)
+            self.check_gateway()
             self.journal.save("local")
             return
         if self.journal.phase == "exported":

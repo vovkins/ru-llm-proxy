@@ -226,6 +226,7 @@ def fake_primary(tmp_path, monkeypatch):
     host.test_route = Mock()
     host.pause_replicas = Mock()
     host.resume_replicas = Mock()
+    host.check_gateway = Mock()
     host.drain = Mock()
     host.stop_pool = Mock()
     host.switch = Mock()
@@ -301,6 +302,7 @@ def test_interrupted_pause_can_return_without_touching_the_pool(tmp_path, monkey
     monkeypatch.setattr(primary, "run", docker)
     host.rollback()
     docker.assert_called_once_with("docker", "start", "first", "second")
+    host.check_gateway.assert_called_once_with()
     host.stop_pool.assert_not_called()
     host.switch.assert_not_called()
     assert host.journal.phase == "local"
@@ -363,6 +365,39 @@ def test_export_resumes_only_after_source_is_removed(tmp_path, monkeypatch):
     assert steps.mock_calls == [call.pause_replicas(), call.drain(), call.stop_pool(),
                                 call.export_pool(host, "to-c"), remove, remove, call.resume_replicas()]
     assert host.journal.phase == "exported"
+
+
+@pytest.mark.parametrize("mode", ["local", "remote"])
+def test_switch_checks_all_nginx_routes_before_final_health(tmp_path, monkeypatch, mode):
+    host = fake_primary(tmp_path, monkeypatch)
+    del host.switch, host.check_gateway
+    host.path = tmp_path / "env"
+    host.path.write_text("")
+    host.ctx.remote = mode == "remote"
+    host.ctx.start_timeout = 90
+    host.up, host.reload = Mock(), Mock()
+    wait = Mock(return_value=73)
+    monkeypatch.setattr(primary.litellm_pool, "wait_for_pool", wait)
+    host.switch(host.ctx.remote)
+    wait.assert_called_once_with(host.ctx.containers, 2, 2, 90)
+    host.ctx.health.assert_called_once_with(73)
+
+
+def test_missing_gateway_peer_keeps_activation_incomplete(tmp_path, monkeypatch):
+    host = fake_primary(tmp_path, monkeypatch)
+    host.journal.save("exported")
+    del host.switch, host.check_gateway
+    host.path = tmp_path / "env"
+    host.path.write_text("")
+    host.ctx.remote = True
+    host.up, host.reload = Mock(), Mock()
+    monkeypatch.setattr("builtins.input", lambda _: "yes")
+    monkeypatch.setattr(primary.litellm_pool, "wait_for_pool", Mock(side_effect=TimeoutError("coverage")))
+    with pytest.raises(common.Stop, match="coverage"):
+        host.activate()
+    assert host.journal.phase == "activating"
+    host.ctx.health.assert_not_called()
+    host.test_route.assert_called_once_with("catalog")
 
 
 def test_activation_requires_both_replicas_and_denies_changed_catalog(tmp_path, monkeypatch):

@@ -6,6 +6,9 @@ on:
       - '.github/workflows/dmz.yml'
       - 'scripts/dmz*.py'
       - 'scripts/deployment.py'
+      - 'scripts/litellm_pool.py'
+      - 'docker-compose.production*.yml'
+      - 'nginx/conf.d/litellm-readiness.conf'
       - 'deploy/dmz*.example'
       - 'docker-compose.dmz.yml'
       - 'docker-compose.remote.yml'
@@ -19,6 +22,7 @@ on:
       - 'tests/e2e/mock_openai_upstream.py'
       - 'tests/test_dmz.py'
       - 'docs/dmz.md'
+      - 'docs/upgrades/dmz.md'
   workflow_dispatch:
 
 permissions:
@@ -86,6 +90,8 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          # The transfer drill switches to the pinned release and back on this disposable runner.
+          fetch-depth: 0
       - name: Prepare disposable runner and synthetic inspection CA
         run: |
           if [ "$(df --output=avail -k / | tail -1)" -lt 41943040 ]; then

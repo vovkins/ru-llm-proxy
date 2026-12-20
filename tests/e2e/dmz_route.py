@@ -162,14 +162,27 @@ def check_client(case):
             assert not seen.get("raw")
             return data["provider_requests"], seen
 
-        def request(text, *, chat=False, **params):
+        def request(text, *, chat=False, model="gpt-6-luna", **params):
             url = "http://nginx:4000/v1/" + ("chat/completions" if chat else "responses")
             payload = {"messages": [{"role": "user", "content": text}]} if chat else {"input": text}
-            return client.post(url, headers=auth, json=dict(payload, model="gpt-6-luna", **params))
+            return client.post(url, headers=auth, json=dict(payload, model=model, **params))
 
         def events(result):
             return [json.loads(line[5:]) for line in result.iter_lines()
                     if line.startswith("data:") and line[5:].strip() != "[DONE]"]
+
+        if case in ("local", "mask"):
+            catalog = client.get("http://nginx:4000/v1/models", headers=auth).raise_for_status().json()
+            models = {item["id"] for item in catalog["data"] if item["id"].startswith("gpt-")}
+            assert len(models) >= 7 and "gpt-6.3-astra" in models
+            for model in sorted(models):
+                for path in ("/v1/responses", "/v1/chat/completions"):
+                    before, seen = capture()
+                    result = request("ready", chat=path.endswith("completions"), model=model)
+                    after, report = capture()
+                    assert result.status_code == 200 and after == before + 1, (model, path, result.status_code)
+                    assert report.get(path, 0) - seen.get(path, 0) == int(case == "mask"), (model, path)
+            print("OK: GPT routes, Chat + Responses:", len(models), flush=True)
 
         start, counts = capture()
         if case == "block":
