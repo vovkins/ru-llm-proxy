@@ -57,7 +57,7 @@ def test_codex_lb_profile_adds_explicit_openai_compatible_public_models():
     for deployment, model_name in zip(deployments, PUBLIC_OPENAI_MODELS):
         assert deployment["litellm_params"] == {
             "model": f"openai/{model_name}",
-            "api_base": "http://codex-lb:2455/v1",
+            "api_base": "os.environ/CODEX_LB_BASE_URL",
             "api_key": "os.environ/CODEX_LB_API_KEY",
         }
         assert "use_chat_completions_api" not in deployment["litellm_params"]

@@ -49,7 +49,7 @@ model_list:
   - model_name: gpt-6-luna
     litellm_params:
       model: openai/gpt-6-luna
-      api_base: http://codex-lb:2455/v1
+      api_base: os.environ/CODEX_LB_BASE_URL
       api_key: os.environ/CODEX_LB_API_KEY
     model_info:
       id: openai-gpt-6-luna-codex-lb
@@ -58,7 +58,7 @@ model_list:
   - model_name: gpt-6-sol
     litellm_params:
       model: openai/gpt-6-sol
-      api_base: http://codex-lb:2455/v1
+      api_base: os.environ/CODEX_LB_BASE_URL
       api_key: os.environ/CODEX_LB_API_KEY
     model_info:
       id: openai-gpt-6-sol-codex-lb
@@ -67,7 +67,7 @@ model_list:
   - model_name: gpt-6-astra
     litellm_params:
       model: openai/gpt-6-astra
-      api_base: http://codex-lb:2455/v1
+      api_base: os.environ/CODEX_LB_BASE_URL
       api_key: os.environ/CODEX_LB_API_KEY
     model_info:
       id: openai-gpt-6-astra-codex-lb
@@ -76,7 +76,7 @@ model_list:
   - model_name: gpt-6.1-sol
     litellm_params:
       model: openai/gpt-6.1-sol
-      api_base: http://codex-lb:2455/v1
+      api_base: os.environ/CODEX_LB_BASE_URL
       api_key: os.environ/CODEX_LB_API_KEY
     model_info:
       id: openai-gpt-6-1-sol-codex-lb
@@ -85,7 +85,7 @@ model_list:
   - model_name: gpt-6.2-sol
     litellm_params:
       model: openai/gpt-6.2-sol
-      api_base: http://codex-lb:2455/v1
+      api_base: os.environ/CODEX_LB_BASE_URL
       api_key: os.environ/CODEX_LB_API_KEY
     model_info:
       id: openai-gpt-6-2-sol-codex-lb
@@ -94,7 +94,7 @@ model_list:
   - model_name: gpt-6.2-astra
     litellm_params:
       model: openai/gpt-6.2-astra
-      api_base: http://codex-lb:2455/v1
+      api_base: os.environ/CODEX_LB_BASE_URL
       api_key: os.environ/CODEX_LB_API_KEY
     model_info:
       id: openai-gpt-6-2-astra-codex-lb
@@ -103,7 +103,7 @@ model_list:
   - model_name: gpt-6.3-astra
     litellm_params:
       model: openai/gpt-6.3-astra
-      api_base: http://codex-lb:2455/v1
+      api_base: os.environ/CODEX_LB_BASE_URL
       api_key: os.environ/CODEX_LB_API_KEY
     model_info:
       id: openai-gpt-6-3-astra-codex-lb

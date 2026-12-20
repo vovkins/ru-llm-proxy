@@ -45,7 +45,8 @@ def test_codex_lb_overlay_connects_litellm_only_with_explicit_credentials():
         "./litellm-config.codex-lb.yaml:/app/config.yaml:ro"
     ]
     assert litellm["environment"] == [
-        "CODEX_LB_API_KEY=${CODEX_LB_API_KEY:?Set CODEX_LB_API_KEY}"
+        "CODEX_LB_API_KEY=${CODEX_LB_API_KEY:?Set CODEX_LB_API_KEY}",
+        "CODEX_LB_BASE_URL=http://codex-lb:2455/v1",
     ]
     assert litellm["depends_on"] == {
         "codex-lb": {"condition": "service_healthy"}

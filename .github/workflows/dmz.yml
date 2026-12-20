@@ -1,0 +1,107 @@
+name: DMZ rehearsal
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/dmz.yml'
+      - 'scripts/dmz*.py'
+      - 'scripts/deployment.py'
+      - 'scripts/litellm_pool.py'
+      - 'docker-compose.production*.yml'
+      - 'nginx/conf.d/litellm-readiness.conf'
+      - 'deploy/dmz*.example'
+      - 'docker-compose.dmz.yml'
+      - 'docker-compose.remote.yml'
+      - 'docker-compose.returned.yml'
+      - 'docker-compose.codex-lb.yml'
+      - 'codex-lb/Dockerfile'
+      - 'litellm/Dockerfile'
+      - 'litellm-config.codex-lb.yaml'
+      - 'nginx/templates/dmz.conf.template'
+      - 'tests/e2e/dmz_*.py'
+      - 'tests/e2e/mock_openai_upstream.py'
+      - 'tests/test_dmz.py'
+      - 'docs/dmz.md'
+      - 'docs/upgrades/dmz.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dmz-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Prepare the three existing images on the build host
+        run: |
+          docker build -f codex-lb/Dockerfile -t dmz-codex-lb:1.24.0 .
+          docker pull nginx:1.27-alpine
+          pg=postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+          docker pull "$pg"
+          docker image tag "$pg" dmz-postgres:16
+      - name: Rehearse manual save and load, preserving image identities
+        run: |
+          images=(dmz-codex-lb:1.24.0 nginx:1.27-alpine dmz-postgres:16)
+          docker image inspect --format '{{.Id}}' "${images[@]}" > "$RUNNER_TEMP/ids"
+          docker image save -o "$RUNNER_TEMP/images.tar" "${images[@]}"
+          docker image rm "${images[@]}"
+          docker image load -i "$RUNNER_TEMP/images.tar"
+          docker image inspect --format '{{.Id}}' "${images[@]}" | diff "$RUNNER_TEMP/ids" -
+      - name: Check the documented C files and transfer both ways on internal networks
+        env:
+          LAB_POOL_IMAGE: dmz-codex-lb:1.24.0
+          LAB_DB_IMAGE: dmz-postgres:16
+          LAB_CHECK_BUNDLE: '1'
+        run: python3 tests/e2e/dmz_lab.py
+
+  dmz-route:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned runtime and test backends
+        run: |
+          docker pull "$(awk '/^FROM / { print $2; exit }' litellm/Dockerfile)"
+          docker build -f codex-lb/Dockerfile -t dmz-route-pool .
+          docker pull nginx:1.27-alpine
+          docker pull redis:7-alpine
+          docker pull postgres:16-alpine
+      - name: Compare direct and inspected synthetic responses on isolated networks
+        env:
+          LAB_POOL_IMAGE: dmz-route-pool
+        run: python3 -u tests/e2e/dmz_route.py
+
+  dmz-operator:
+    # This job needs its own clean Docker engine, fixed ports and disposable state.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        install: [transfer, fresh]
+    env:
+      COMPOSE_PROJECT_NAME: operator-lab
+      LAB_INSTALL: ${{ matrix.install }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          # The transfer drill switches to the pinned release and back on this disposable runner.
+          fetch-depth: 0
+      - name: Prepare disposable runner and synthetic inspection CA
+        run: |
+          if [ "$(df --output=avail -k / | tail -1)" -lt 41943040 ]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          fi
+          df -h /
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=pool.example.test \
+            -addext 'subjectAltName=DNS:pool.example.test,DNS:admin.example.test,IP:127.0.0.1' \
+            -keyout "$RUNNER_TEMP/lab.key" -out certs/lab.crt
+      - name: Standard build with non-default project name
+        run: make build
+      - name: Follow the administrator runbook on A and in a separate C directory
+        run: python3 -u tests/e2e/dmz_operator.py

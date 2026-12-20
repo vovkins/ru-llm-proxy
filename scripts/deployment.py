@@ -11,6 +11,8 @@ import shlex
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
+from urllib.request import proxy_bypass_environment
 from decimal import Decimal
 from pathlib import Path
 
@@ -102,6 +104,26 @@ def resources(path: Path) -> dict[str, str]:
     return values
 
 
+def check_remote_url(url, proxy, bypass):
+    # One origin, no userinfo, query, alternate port or path normalization.
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    match = re.fullmatch(rf"https://((?:{label}\.)+[a-z][a-z0-9-]{{0,61}}[a-z0-9])(?::443)?/v1", url)
+    if not match or len(match[1]) > 253:
+        raise DeploymentError("CODEX_LB_BASE_URL: ожидается https://fqdn/v1")
+    try:
+        endpoint = urlsplit(proxy)
+        valid = (endpoint.scheme in {"http", "https"} and endpoint.hostname
+                 and endpoint.port != 0 and endpoint.path in {"", "/"}
+                 and not endpoint.query and not endpoint.fragment)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise DeploymentError("Для remote требуется HTTPS_PROXY")
+    if any("*" in rule or proxy_bypass_environment(match[1] + ":443", {"no": rule.strip()})
+           for rule in bypass.split(",")):
+        raise DeploymentError("NO_PROXY не должен исключать адрес codex-lb")
+
+
 class Context:
     def __init__(self, *, stack: str | None = None, env_file: str | None = None):
         self.stack = stack or os.getenv("STACK", "litellm-presidio")
@@ -137,15 +159,30 @@ class Context:
         if self.mode not in {"mask", "block"}:
             raise DeploymentError("PII_GUARDRAIL_MODE должен быть MASK или BLOCK; пустое значение запрещено")
         self.values = {}
+        placement = setting(self.env_file, "CODEX_LB_MODE", "local")
+        if placement not in {"local", "remote"}:
+            raise DeploymentError("CODEX_LB_MODE должен быть local или remote")
+        self.remote = placement == "remote"
+        if self.remote and (not self.extended or self.topology != "production" or self.node_role == "compute"):
+            raise DeploymentError("remote требует production с codex-lb на primary или одном узле")
         self.files = ["docker-compose.yml"]
-        if self.extended:
+        if self.remote:
+            url = setting(self.env_file, "CODEX_LB_BASE_URL")
+            check_remote_url(url, setting(self.env_file, "HTTPS_PROXY"), setting(self.env_file, "NO_PROXY"))
+            self.files.append("docker-compose.remote.yml")
+        elif self.extended:
             self.files.append("docker-compose.codex-lb.yml")
+            restore = setting(self.env_file, "CODEX_LB_RESTORE_ID")
+            if restore:
+                if not re.fullmatch("[a-f0-9]{32}", restore):
+                    raise DeploymentError("Некорректный CODEX_LB_RESTORE_ID")
+                self.files.append("docker-compose.returned.yml")
         if self.topology == "production":
             self.values = resources(ROOT / "deploy/topologies/production.env")
             if os.getenv("TOPOLOGY_ENV"):
                 self.values.update(resources(Path(os.environ["TOPOLOGY_ENV"])))
             self.files.append("docker-compose.production.yml")
-            if self.extended:
+            if self.extended and not self.remote:
                 self.files.append("docker-compose.production.codex-lb.yml")
         elif os.getenv("TOPOLOGY_ENV"):
             raise DeploymentError("TOPOLOGY_ENV применяется только к production")
@@ -153,9 +190,14 @@ class Context:
             self.files = ["docker-compose.production.compute.yml"]
         elif self.node_role == "primary":
             self.files.append("docker-compose.production.primary.yml")
-            if self.extended:
+            if self.extended and not self.remote:
                 self.files.append("docker-compose.production.primary.codex-lb.yml")
         self.environment = dict(os.environ, **self.values)
+        self.environment.pop("CODEX_LB_RESTORE_ID", None)
+        if self.remote:
+            # A shell override must not silently change the inspected destination.
+            for key in ("CODEX_LB_BASE_URL", "CODEX_LB_API_KEY", "HTTPS_PROXY", "NO_PROXY"):
+                self.environment.pop(key, None)
         self.environment.update(PII_GUARDRAIL_MODE=self.mode, TOPOLOGY=self.topology)
         for key in ("TRITON_REPLICAS", "TRITON_MODEL_INSTANCES", "TRITON_CPUS", "TRITON_MEMORY"):
             expected = self.values.get(key, {"TRITON_REPLICAS": "1", "TRITON_MODEL_INSTANCES": "2"}.get(key, ""))
@@ -239,7 +281,7 @@ class Context:
         if self.topology == "production":
             counts.update(litellm=int(self.values["LITELLM_REPLICAS"]), **{"presidio-analyzer": int(self.values["ANALYZER_REPLICAS"])})
         counts["ner-triton"] = int(self.values.get("TRITON_REPLICAS", "1"))
-        if self.extended:
+        if self.extended and not self.remote:
             counts.update({"codex-lb": 1, "codex-lb-db": 1})
         return counts
 
@@ -307,7 +349,13 @@ class Context:
     @property
     def model(self):
         if self._model is None:
-            self._model = json.loads(self.compose("config", "--format", "json", capture=True))
+            model = json.loads(self.compose("config", "--format", "json", capture=True))
+            if self.remote:
+                env = model["services"]["litellm"]["environment"]
+                check_remote_url(env["CODEX_LB_BASE_URL"], env["HTTPS_PROXY"], env["NO_PROXY"])
+                if env["CODEX_LB_BASE_URL"] != setting(self.env_file, "CODEX_LB_BASE_URL"):
+                    raise DeploymentError("Адрес C изменился при рендере Compose")
+            self._model = model
         return self._model
 
     def _container_query(self, command, stage, deadline):
@@ -335,6 +383,13 @@ class Context:
     def guard(self, operation):
         if operation not in {"preflight", "mutation", "switch"}:
             raise DeploymentError("Неизвестная операция проверки состава")
+        state = ROOT / "deploy/generated/dmz/state.json"
+        if self.node_role != "compute" and state.exists():
+            phase = json.loads(state.read_text())["phase"]
+            if phase in {"pausing", "quiescing", "quiesced"}:
+                raise DeploymentError("LiteLLM остановлен для переноса: проверьте make dmz ACTION=status")
+            if self.extended and not self.remote and phase not in {"new", "local"}:
+                raise DeploymentError("Запуск местного пула заблокирован: проверьте make dmz ACTION=status")
         if operation == "preflight":
             if self.node_role is not None:
                 self.node_config
@@ -344,7 +399,9 @@ class Context:
                 return
             required = ["LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "POSTGRES_PASSWORD", "UI_PASSWORD"]
             if self.extended:
-                required += ["CODEX_LB_POSTGRES_PASSWORD", "CODEX_LB_API_KEY"]
+                required.append("CODEX_LB_API_KEY")
+                if not self.remote:
+                    required.append("CODEX_LB_POSTGRES_PASSWORD")
             for key in required:
                 if setting(self.env_file, key) in {"", "***", "sk-replace-with-generated-key", "replace-with-generated-salt", "replace-with-generated-ui-password"}:
                     raise DeploymentError(f"В {self.env_file} не настроена {key}; выполните make setup")
@@ -353,6 +410,8 @@ class Context:
         self.guard_role(containers)
         for container in containers:
             labels = container["Config"]["Labels"]
+            if self.remote and labels.get("com.docker.compose.service") in {"codex-lb", "codex-lb-db"}:
+                raise DeploymentError("Сначала завершите перенос локального пула через make dmz")
             if not self.extended and labels.get("com.docker.compose.service") in {"codex-lb", "codex-lb-db"} and container["State"]["Running"]:
                 raise DeploymentError("Сейчас запущен расширенный состав; укажите STACK=litellm-presidio-codex-lb")
             actual = labels.get("ru-llm-proxy.topology", "functional")
@@ -383,6 +442,8 @@ class Context:
         detail = f"роль: {self.node_role}" if self.node_role == "compute" else f"режим: {self.mode.upper()}"
         if self.node_role == "primary":
             detail += "; роль: primary"
+        if self.remote:
+            detail += "; codex-lb: remote"
         print(f"Состав: {self.stack}; топология: {self.topology}; {detail}", flush=True)
         print("Экземпляры: " + ", ".join(f"{service}={count}" for service, count in self.counts.items()), flush=True)
         if self.topology == "production":
@@ -452,10 +513,11 @@ class Context:
                     raise DeploymentError("Не удалось создать ENV_FILE compute") from None
             print("ENV_FILE compute готов; секреты и политика LiteLLM на этом узле не настраиваются", flush=True)
             return
-        subprocess.run(["bash", "scripts/setup_env.sh", str(self.env_file), ".env.example", self.stack], cwd=ROOT, check=True)
+        setup_stack = "litellm-presidio" if self.remote else self.stack
+        subprocess.run(["bash", "scripts/setup_env.sh", str(self.env_file), ".env.example", setup_stack], cwd=ROOT, check=True)
         self.persist_mode()
         self.summary()
-        if self.extended:
+        if self.extended and not self.remote:
             subprocess.run(["bash", "scripts/setup_codex_lb.sh", str(self.env_file)], cwd=ROOT, env=self.environment, check=True)
 
     def health(self, wait=0, services=None):
@@ -508,6 +570,9 @@ class Context:
                     elif item["Config"]["Labels"].get("ru-llm-proxy.node-config-sha256") != self._bundle.digest:
                         reason = "bundle_mismatch"
                 if service == "litellm":
+                    actual_remote = item["Config"]["Labels"].get("ru-llm-proxy.codex-lb-mode") == "remote"
+                    if actual_remote != self.remote:
+                        reason = "pool_mode_mismatch"
                     mode = next((entry.split("=", 1)[1] for entry in item["Config"]["Env"] if entry.startswith("PII_GUARDRAIL_MODE=")), "mask")
                     if mode != self.mode:
                         reason = "policy_mismatch"
@@ -810,10 +875,11 @@ def main():
                     context.node_config
                     context.load_runtime(validate_current=True)
             else:
+                if args.args and args.args[0] in {"up", "start", "restart", "create", "run"}:
+                    context.guard("mutation")
                 if context.node_role is not None:
                     context.validate_operations(args.args)
                     if args.args and args.args[0] in {"up", "start", "restart", "create", "run"}:
-                        context.guard("mutation")
                         context.prepare_runtime()
                     else:
                         context.load_runtime()

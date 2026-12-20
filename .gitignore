@@ -17,6 +17,9 @@ env/
 .env
 .env.local
 .env.production
+.env.dmz
+.env.dmz-target
+*.dmz.tar
 deploy/nodes.local.json
 deploy/generated/
 

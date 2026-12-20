@@ -1,0 +1,83 @@
+name: ru-codex-dmz
+services:
+  nginx:
+    image: nginx:1.27-alpine
+    pull_policy: never
+    restart: unless-stopped
+    ports:
+      - "${DMZ_API_BIND_IP:?}:443:8443"
+      - "${DMZ_ADMIN_BIND_IP:?}:443:9443"
+    volumes:
+      - ./deploy/generated/dmz/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${DMZ_TLS_CERT_FILE:?}:/tls/server.crt:ro
+      - ${DMZ_TLS_KEY_FILE:?}:/tls/server.key:ro
+    networks: [api]
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # No real API key, OAuth volume or DB access during admission.
+  probe:
+    image: dmz-codex-lb:1.24.0
+    pull_policy: never
+    profiles: [admission]
+    restart: "no"
+    entrypoint: ["python", "-B", "/probe.py", "serve"]
+    volumes:
+      - ./scripts/dmz_probe.py:/probe.py:ro
+    networks: [api]
+
+  codex-lb:
+    image: dmz-codex-lb:1.24.0
+    pull_policy: never
+    restart: unless-stopped
+    cpus: 2
+    mem_limit: 4g
+    environment:
+      CODEX_LB_DATABASE_URL: postgresql+asyncpg://codex_lb:${DMZ_DB_PASSWORD:?}@codex-lb-db:5432/codex_lb
+      CODEX_LB_DATA_DIR: /var/lib/codex-lb
+      CODEX_LB_DASHBOARD_AUTH_MODE: standard
+      CODEX_LB_METRICS_ENABLED: "true"
+      CODEX_LB_TELEMETRY_ENABLED: "false"
+      CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED: "true"
+      CODEX_LB_UPSTREAM_STREAM_TRANSPORT: auto
+    networks: [api, database]
+    volumes:
+      - codex-lb-data:/var/lib/codex-lb
+    depends_on:
+      codex-lb-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:2455/health/ready', timeout=4).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  codex-lb-db:
+    image: dmz-postgres:16
+    pull_policy: never
+    restart: unless-stopped
+    cpus: 1
+    mem_limit: 2g
+    environment:
+      POSTGRES_USER: codex_lb
+      POSTGRES_DB: codex_lb
+      POSTGRES_PASSWORD: ${DMZ_DB_PASSWORD:?}
+    volumes:
+      - codex-lb-pgdata:/var/lib/postgresql/data
+    networks: [database]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "codex_lb", "-d", "codex_lb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+networks:
+  api: {}
+  database:
+    internal: true
+volumes:
+  codex-lb-data: {}
+  codex-lb-pgdata: {}
