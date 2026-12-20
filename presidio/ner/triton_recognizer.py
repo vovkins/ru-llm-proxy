@@ -89,7 +89,7 @@ MODEL_ID = ACTIVE_PROFILE.model_id
 MODEL_REVISION = ACTIVE_PROFILE.revision
 MODEL_ARCHITECTURE = "BertForTokenClassification"
 O_LABEL_ID = 0
-MAX_CONTENT_TOKENS = 384
+MAX_CONTENT_TOKENS = 512
 WINDOW_OVERLAP_TOKENS = 64
 WINDOW_BOUNDARY_SEARCH_TOKENS = 64
 PERSON_CONTROL_WINDOW_TOKENS = 320
@@ -415,6 +415,7 @@ def _filter_window_predictions(
     score_threshold: float,
     requested_entities: Optional[set[str]],
     supporting_name_spans: tuple[tuple[int, int], ...] = (),
+    supporting_org_location_spans: tuple[tuple[int, int], ...] = (),
 ) -> list[WindowEntityPrediction]:
     return [
         prediction
@@ -429,6 +430,14 @@ def _filter_window_predictions(
                 and any(
                     start <= prediction.entity.start < prediction.entity.end <= end
                     for start, end in supporting_name_spans
+                )
+            )
+            or (
+                prediction.entity.entity_type == "LOCATION"
+                and not prediction.touches_internal_boundary
+                and any(
+                    start <= prediction.entity.start < prediction.entity.end <= end
+                    for start, end in supporting_org_location_spans
                 )
             )
         )
@@ -610,6 +619,7 @@ class TritonNERRecognizer:
         self._state = NER_STATE_NOT_LOADED
         self._failure_phase: str | None = None
         self._failure_class: str | None = None
+        self._startup_step: str | None = None
         self._state_lock = threading.RLock()
         self._probe_lock = threading.Lock()
         self._next_probe_at = 0.0
@@ -752,6 +762,29 @@ class TritonNERRecognizer:
             clear_components=False,
         )
 
+    def _set_startup_step(self, step: str) -> None:
+        self._startup_step = step
+
+    def startup_failure_details(self, error: Exception) -> dict[str, str]:
+        """Preserve the broad failure latch while reporting the failing startup operation."""
+        if self._startup_step is None:
+            return {}
+        if isinstance(error, NERUnavailableError) and error.failure_class == "triton_load_failed":
+            error = error.__cause__ or error
+        if isinstance(error, NERBackendError):
+            cause = error.failure_class
+        elif isinstance(error, NERConfigurationError):
+            cause = "configuration"
+        elif isinstance(error, OSError):
+            cause = "io_error"
+        elif isinstance(error, ValueError):
+            cause = "invalid_value"
+        elif isinstance(error, ImportError):
+            cause = "dependency_import_failed"
+        else:
+            cause = "unknown"
+        return {"startup_step": self._startup_step, "startup_cause": cause}
+
     def load_model(self) -> None:
         if self.is_ready():
             return
@@ -759,12 +792,14 @@ class TritonNERRecognizer:
             self.require_ready()
         self._state = NER_STATE_LOADING
         self._clear_failure()
+        self._startup_step = "artifact"
         try:
             manifest = load_and_verify_runtime_artifact(self.model_directory)
         except Exception:
             self._mark_failed(phase="artifact_verification", failure_class="artifact_invalid",
                               clear_components=True)
             raise
+        self._startup_step = "manifest"
         try:
             self._validate_manifest(manifest)
         except Exception:
@@ -805,18 +840,24 @@ class TritonNERRecognizer:
         ]
 
     def _load_triton(self, manifest: ModelManifest) -> None:
+        self._startup_step = "imports"
         from .tokenization import ContentTokenizer
         from .triton_model import TritonModel
         model = None
         try:
+            self._startup_step = "tokenizer"
             tokenizer = ContentTokenizer(self.model_directory)
+            self._startup_step = "local_config"
             config = json.loads((self.model_directory / "config.json").read_text())
+            self._startup_step = "triton_client"
             model = TritonModel(
                 self._backend_settings,
                 manifest,
                 config,
                 dynamic_padding=self._dynamic_padding,
+                startup_step=self._set_startup_step,
             )
+            self._startup_step = "runtime_contract"
             self._validate_runtime_components(tokenizer, model)
             if len(tokenizer) != config["vocab_size"]:
                 raise NERConfigurationError("Tokenizer vocabulary does not match model config")
@@ -824,7 +865,9 @@ class TritonNERRecognizer:
                 raise NERConfigurationError("NER batch exceeds Triton maximum batch size")
             self._tokenizer, self._model, self._manifest = tokenizer, model, manifest
             self._state = NER_STATE_WARMING_UP
+            self._startup_step = "warmup"
             self._warm_up()
+            self._startup_step = None
             self._state = NER_STATE_READY
             logger.info("NER backend=triton model_profile=%s graph_sha256=%s",
                         self._profile.name, model.graph_digest)
@@ -1473,9 +1516,19 @@ class TritonNERRecognizer:
         document_edges: tuple[bool, bool],
     ) -> tuple[list[RecognizerResult], int]:
         _raise_if_cancelled(cancellation_event)
-        supporting_name_spans = (
-            tuple((ctx.start, ctx.end) for ctx in name_context_evidence(normalized.text))
+        name_contexts = (
+            name_context_evidence(normalized.text)
             if requested_entities and requested_entities & {"PERSON", "ORGANIZATION"}
+            else ()
+        )
+        supporting_name_spans = tuple((ctx.start, ctx.end) for ctx in name_contexts)
+        supporting_org_location_spans = (
+            tuple(
+                (ctx.start, ctx.end)
+                for ctx in name_contexts
+                if ctx.explicit_organization_field
+            )
+            if requested_entities and "ORGANIZATION" in requested_entities
             else ()
         )
         filtered_predictions = _filter_window_predictions(
@@ -1483,6 +1536,7 @@ class TritonNERRecognizer:
             score_threshold=score_threshold,
             requested_entities=requested_entities,
             supporting_name_spans=supporting_name_spans,
+            supporting_org_location_spans=supporting_org_location_spans,
         )
         boundary_results = []
         try:
@@ -1517,6 +1571,7 @@ class TritonNERRecognizer:
                 score_threshold=score_threshold,
                 requested_entities=requested_entities,
                 supporting_name_spans=supporting_name_spans,
+                supporting_org_location_spans=supporting_org_location_spans,
             )
             try:
                 def crosses_json_boolean(left, right):

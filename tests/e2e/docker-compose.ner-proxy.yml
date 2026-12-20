@@ -20,6 +20,7 @@ services:
     pull_policy: never
     environment:
       TRITON_MODEL_INSTANCES: "2"
+      PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING: ${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-1}
     healthcheck:
       test: ["CMD", "python3", "/opt/ru-ner/verify_triton_service.py"]
       interval: 3s
@@ -43,6 +44,7 @@ services:
       - MOCK_ECHO_CHAT_CONTENT=true
       - MOCK_ECHO_RESPONSES_CONTENT=true
       - MOCK_DKB_CORPUS=true
+      - MOCK_CAPTURE_PROVIDER_TEXTS=${MOCK_CAPTURE_PROVIDER_TEXTS:-false}
     ports:
       - "127.0.0.1:${NER_PROXY_CAPTURE_PORT:-14012}:8080"
     volumes:
@@ -70,7 +72,7 @@ services:
         condition: service_healthy
     environment:
       - PRESIDIO_ANALYZER_BASE64_POLICY=${PRESIDIO_ANALYZER_BASE64_POLICY:-content}
-      - PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-0}
+      - PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-1}
       - OMP_NUM_THREADS=1
       - MKL_NUM_THREADS=1
     healthcheck:

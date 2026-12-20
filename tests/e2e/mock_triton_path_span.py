@@ -77,20 +77,22 @@ def build_triton_config(
     tokenizer_sha256: str,
     onnx_sha256: str,
     max_batch_size: int = MAX_BATCH_SIZE,
+    dynamic_sequence: bool = False,
 ) -> dict:
+    seq_dim = -1 if dynamic_sequence else SEQUENCE_LENGTH
     return {
         "name": TRITON_MODEL_NAME,
         "backend": "onnxruntime",
         "max_batch_size": max_batch_size,
         "input": [
-            {"name": name, "data_type": "TYPE_INT64", "dims": [SEQUENCE_LENGTH]}
+            {"name": name, "data_type": "TYPE_INT64", "dims": [seq_dim]}
             for name in INPUT_NAMES
         ],
         "output": [
             {
                 "name": "logits",
                 "data_type": "TYPE_FP32",
-                "dims": [SEQUENCE_LENGTH, NUM_LABELS],
+                "dims": [seq_dim, NUM_LABELS],
             }
         ],
         "instance_group": [{"kind": "KIND_CPU", "count": 1}],
@@ -175,6 +177,7 @@ class MockTritonPathSpanBackend:
             source_model_sha256=files["model.safetensors"],
             tokenizer_sha256=files["tokenizer.json"],
             onnx_sha256=export_manifest["onnx_sha256"],
+            dynamic_sequence=bool(export_manifest.get("dynamic_sequence", False)),
         )
         tokenizer = ContentTokenizer(model_dir)
         rules = build_inference_rules(tokenizer, fixture_cases)

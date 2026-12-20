@@ -19,6 +19,7 @@ from pathlib import Path
 from setup_codex_lb import update_env_value
 from node_config import NodeConfigurationError, load_node_configuration
 import node_bundle
+import litellm_pool
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -357,18 +358,26 @@ class Context:
             self._model = model
         return self._model
 
-    def container_ids(self):
+    def _container_query(self, command, stage, deadline):
+        options = {}
+        if deadline is not None:
+            options["timeout"] = max(0, deadline - time.monotonic())
+        if self.node_role:
+            return self._docker_query(command, stage, **options)
+        return subprocess.check_output(command, text=True, **options)
+
+    def container_ids(self, deadline=None):
         command = ["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={self.model['name']}",
                    "--filter", "label=com.docker.compose.oneoff=False"]
-        output = self._docker_query(command, "ps") if self.node_role else subprocess.check_output(command, text=True)
+        output = self._container_query(command, "ps", deadline)
         return output.split()
 
-    def containers(self):
-        ids = self.container_ids()
+    def containers(self, deadline=None):
+        ids = self.container_ids(deadline)
         if not ids:
             return []
         command = ["docker", "inspect", *ids]
-        output = self._docker_query(command, "inspect") if self.node_role else subprocess.check_output(command, text=True)
+        output = self._container_query(command, "inspect", deadline)
         return json.loads(output)
 
     def guard(self, operation):
@@ -769,6 +778,14 @@ class Context:
             self.compose("up", "-d", "--no-build", "--no-deps", *flags, "--scale", f"litellm={count}", "litellm")
             self.health(timeout, {"litellm": count})
             flags = []
+        previous_lite = sum(1 for item in serving if item["State"]["Running"] and
+                            item["Config"]["Labels"].get("com.docker.compose.service") == "litellm")
+        desired_lite = self.counts.get("litellm")
+        if self.topology == "production" and desired_lite and previous_lite > desired_lite:
+            try:
+                timeout = litellm_pool.wait_for_pool(self.containers, previous_lite, desired_lite, timeout)
+            except TimeoutError as error:
+                raise DeploymentError(f"Nginx: не подтверждён состав LiteLLM после уменьшения пула ({error})") from error
         self.health(timeout)
 
     def start_counts(self, previous, service):

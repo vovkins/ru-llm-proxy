@@ -211,8 +211,8 @@ def test_default_behavior_is_fixed_386_padding(monkeypatch, env_value):
     )
     assert recognizer.runtime_info()["dynamic_padding"] is False
     assert recognizer.analyze("Привет") == []
-    assert state["all_shapes"] == [(1, 386)]
-    assert state["last_inputs"]["inputs"][0]["parameters"]["binary_data_size"] == 386 * 8
+    assert state["all_shapes"] == [(1, SEQUENCE_LENGTH)]
+    assert state["last_inputs"]["inputs"][0]["parameters"]["binary_data_size"] == SEQUENCE_LENGTH * 8
 
 
 def test_dynamic_padding_short_text_sends_short_tensor(monkeypatch):
@@ -228,7 +228,7 @@ def test_dynamic_padding_short_text_sends_short_tensor(monkeypatch):
     )
     assert recognizer.runtime_info()["dynamic_padding"] is True
     assert recognizer.analyze("Привет") == []
-    # 1 content token + [CLS] + [SEP] = 3 tokens -> quantized to smallest bucket 32 (<< 386)
+    # 1 content token + [CLS] + [SEP] = 3 tokens -> quantized to smallest bucket 32 (<< SEQUENCE_LENGTH)
     assert state["all_shapes"] == [(1, 32)]
     assert state["last_inputs"]["inputs"][0]["parameters"]["binary_data_size"] == 32 * 8
     assert state["last_arrays"]["attention_mask"].tolist() == [[1, 1, 1] + [0] * 29]
@@ -249,7 +249,7 @@ def test_dynamic_padding_pads_batch_to_bucketed_length_not_386():
     )
     assert len(model.calls) == 1
     call = model.calls[0]
-    # Batch max is 5 content tokens + 2 special tokens = 7 -> bucket 32 (<< 386)
+    # Batch max is 5 content tokens + 2 special tokens = 7 -> bucket 32 (<< SEQUENCE_LENGTH)
     assert call["input_ids"].shape == (2, 32)
     assert call["attention_mask"].tolist() == [
         [1, 1, 1, 1] + [0] * 28,
@@ -292,8 +292,8 @@ def test_verify_triton_export_invalid_tensor_cases_and_compose_wiring():
 
     fixed = invalid_tensor_cases(dynamic_sequence=False)
     dynamic = invalid_tensor_cases(dynamic_sequence=True)
-    assert (1, 385, "INT64") in fixed and (1, 387, "INT64") in fixed
-    assert (1, 385, "INT64") not in dynamic and (1, 387, "INT64") not in dynamic
+    assert (1, SEQUENCE_LENGTH - 1, "INT64") in fixed and (1, SEQUENCE_LENGTH + 1, "INT64") in fixed
+    assert (1, SEQUENCE_LENGTH - 1, "INT64") not in dynamic and (1, SEQUENCE_LENGTH + 1, "INT64") not in dynamic
     # Dynamic ONNX on Triton legitimately accepts seq=0; zero-length is enforced by the client.
     assert (1, 0, "INT64") not in dynamic
     assert (0, 32, "INT64") in dynamic and (33, 32, "INT64") in dynamic
@@ -301,9 +301,9 @@ def test_verify_triton_export_invalid_tensor_cases_and_compose_wiring():
 
     client_fixed = client_invalid_tensor_cases(dynamic_padding=False)
     client_dynamic = client_invalid_tensor_cases(dynamic_padding=True)
-    assert ((1, 0), "INT64") in client_fixed and ((1, 385), "INT64") in client_fixed
-    assert ((1, 32), "INT64") in client_fixed and ((1, 387), "INT64") in client_fixed
-    assert ((1, 0), "INT64") in client_dynamic and ((1, 387), "INT64") in client_dynamic
+    assert ((1, 0), "INT64") in client_fixed and ((1, SEQUENCE_LENGTH - 1), "INT64") in client_fixed
+    assert ((1, 32), "INT64") in client_fixed and ((1, SEQUENCE_LENGTH + 1), "INT64") in client_fixed
+    assert ((1, 0), "INT64") in client_dynamic and ((1, SEQUENCE_LENGTH + 1), "INT64") in client_dynamic
     assert ((1, 32), "INT64") not in client_dynamic
 
     root = Path(__file__).resolve().parents[2]
@@ -311,12 +311,30 @@ def test_verify_triton_export_invalid_tensor_cases_and_compose_wiring():
     analyzer_env = compose["services"]["presidio-analyzer"]["environment"]
     triton_env = compose["services"]["ner-triton"]["environment"]
     build_args = compose["services"]["presidio-analyzer"]["build"]["args"]
-    assert build_args["NER_DYNAMIC_SEQUENCE"] == "${NER_DYNAMIC_SEQUENCE:-0}"
-    assert "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-0}" in analyzer_env
-    assert triton_env["PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING"] == "${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-0}"
+    assert build_args["NER_DYNAMIC_SEQUENCE"] == "${NER_DYNAMIC_SEQUENCE:-1}"
+    assert "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-1}" in analyzer_env
+    assert triton_env["PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING"] == "${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-1}"
     dockerfile = (root / "presidio/Dockerfile").read_text()
-    assert "ARG NER_DYNAMIC_SEQUENCE=0" in dockerfile
+    assert "ARG NER_DYNAMIC_SEQUENCE=1" in dockerfile
     assert "--dynamic-sequence" in dockerfile
+    assert "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${NER_DYNAMIC_SEQUENCE}" in dockerfile
+
+    ci_compose = yaml.safe_load((root / "tests/e2e/docker-compose.ner-proxy.yml").read_text())
+    ci_analyzer_env = ci_compose["services"]["presidio-analyzer"]["environment"]
+    ci_triton_env = ci_compose["services"]["ner-triton"]["environment"]
+    assert "PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING=${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-1}" in ci_analyzer_env
+    assert ci_triton_env["PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING"] == "${PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING:-1}"
+
+    workflow = yaml.safe_load((root / ".github/workflows/ner-model-integration.yml").read_text())
+    variants = workflow["jobs"]["ner-suites"]["strategy"]["matrix"]["variant"]
+    assert "dynamic-padding" in variants
+    steps = workflow["jobs"]["ner-suites"]["steps"]
+    three_mode = [
+        s for s in steps
+        if s.get("if") == "matrix.variant == 'dynamic-padding'"
+        and "dynamic_padding_checks.py" in str(s.get("run", ""))
+    ]
+    assert len(three_mode) == 1
 
 
 def test_dynamic_padding_still_enforces_max_sequence_length():
@@ -336,11 +354,11 @@ def test_dynamic_padding_still_enforces_max_sequence_length():
     triton_model, _ = _dynamic_fixture_model(
         dynamic_padding=True, dynamic_export=True, dynamic_dims=True
     )
-    with pytest.raises(NERConfigurationError, match="1..386"):
+    with pytest.raises(NERConfigurationError, match=f"1..{SEQUENCE_LENGTH}"):
         triton_model(
-            **{name: np.zeros((1, 387), dtype=np.int64) for name in INPUT_NAMES}
+            **{name: np.zeros((1, SEQUENCE_LENGTH + 1), dtype=np.int64) for name in INPUT_NAMES}
         )
-    with pytest.raises(NERConfigurationError, match="1..386"):
+    with pytest.raises(NERConfigurationError, match=f"1..{SEQUENCE_LENGTH}"):
         triton_model(
             **{name: np.zeros((1, 0), dtype=np.int64) for name in INPUT_NAMES}
         )
@@ -652,7 +670,7 @@ def test_triton_model_keeps_strict_response_and_sha_validation_in_dynamic_mode(t
 def test_verify_triton_export_matrix_matches_real_triton_semantics(
     monkeypatch, tmp_path, capsys, artifact_dynamic, client_dynamic, should_pass
 ):
-    """Simulate real Triton: dynamic graph ACCEPTS seq=0 and seq=385; static graph rejects !=386."""
+    """Simulate real Triton: dynamic graph ACCEPTS seq=0 and seq=SEQUENCE_LENGTH-1; static rejects !=SEQUENCE_LENGTH."""
     from contextlib import nullcontext
     import sys
     import types
@@ -762,7 +780,7 @@ def test_verify_triton_export_matrix_matches_real_triton_semantics(
                 architectures=["BertForTokenClassification"],
                 id2label=dict(EXPECTED_ID2LABEL),
                 vocab_size=100,
-                max_position_embeddings=512,
+                max_position_embeddings=2048,
                 to_dict=lambda: {
                     "architectures": ["BertForTokenClassification"],
                     "id2label": dict(EXPECTED_ID2LABEL),
@@ -826,7 +844,7 @@ def test_verify_triton_export_matrix_matches_real_triton_semantics(
             return httpx.Response(400, json={"error": "invalid batch or dtype"})
         if not artifact_dynamic and seq != SEQUENCE_LENGTH:
             return httpx.Response(400, json={"error": "static shape mismatch"})
-        # Dynamic ONNX on Triton accepts seq=0 and seq=385 (reproducing real server behavior).
+        # Dynamic ONNX on Triton accepts seq=0 and seq=SEQUENCE_LENGTH-1 (reproducing real server behavior).
         logits = np.zeros((batch, seq, 17), dtype="<f4")
         logits[..., 0] = 3.0
         out = {

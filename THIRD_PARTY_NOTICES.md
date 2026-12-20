@@ -4,9 +4,9 @@
 
 Источник: https://huggingface.co/Katerina-Bir/rubert-tiny2-secret-detection
 
-Ревизия: `4137142e79d52b0b69370e0e3dceb2d6ad82591d`.
+Ревизия: `bab931a08b416c1d9bf12fcb404fb3697150aaa7`.
 Базовая модель: `cointegrated/rubert-tiny2`. Вариант весов:
-`tiny2-mix-a-s1-ft-spacy-free-20261013-a-e2-b2`.
+`tiny2-v2.5-fp32-w512-20261209`.
 
 Лицензия модели и обучающих данных: MIT; сведения об источниках и подтверждение
 автора получены владельцем проекта и зафиксированы в задаче #110. Контрольные

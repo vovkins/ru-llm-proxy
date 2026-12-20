@@ -29,7 +29,7 @@ def run(analyzer_image, triton_image=None, report_path=None, *, dynamic_padding=
     network, nginx, triton, analyzer = prefix, prefix + "-nginx", prefix + "-triton", prefix + "-analyzer"
     validator = prefix + "-export-verify"
     padding_flag = (
-        os.environ.get("PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING", "0")
+        os.environ.get("PRESIDIO_ANALYZER_NER_DYNAMIC_PADDING", "1")
         if dynamic_padding is None
         else ("1" if dynamic_padding else "0")
     )

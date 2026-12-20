@@ -32,7 +32,7 @@ def parity_cases(tokenizer, *, dynamic_sequence=False):
         inputs = tokenizer([texts[i % len(texts)] for i in range(size)],
                            padding="max_length", max_length=SEQUENCE_LENGTH,
                            truncation=True, return_tensors="pt")
-        # Exact 384-content-token boundary, independent of text tokenization.
+        # Exact max content-token boundary (SEQUENCE_LENGTH - 2), independent of text tokenization.
         if size > 1:
             ids = tokenizer.build_inputs_with_special_tokens([100] * (SEQUENCE_LENGTH - 2))
             inputs["input_ids"][-1] = inputs["input_ids"].new_tensor(ids)

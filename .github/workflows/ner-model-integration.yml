@@ -18,12 +18,14 @@ on:
       - "deploy/topologies/**"
       - "nginx/**"
       - "scripts/deployment.py"
+      - "scripts/litellm_pool.py"
       - "scripts/node_config.py"
       - "scripts/node_bundle.py"
       - "tests/test_node_bundle.py"
       - "tests/test_node_role_config.py"
       - "scripts/setup_codex_lb.py"
       - "tests/e2e/deployment_topology_gate.py"
+      - "tests/e2e/topology_diagnostics.py"
       - "tests/e2e/dynamic_padding_checks.py"
       - "tests/e2e/model_smoke.py"
       - "tests/e2e/ner_integration.py"
@@ -40,6 +42,7 @@ on:
       - "tests/e2e/topology-resources.env"
       - "tests/e2e/nginx.ner-proxy.conf"
       - "tests/e2e/litellm-config.topologies.yaml"
+      - "tests/e2e/litellm_scale_checks.py"
       - "presidio/**"
       - "litellm_guardrails/**"
       - "tests/e2e/docker-compose.ner-proxy.yml"
@@ -73,12 +76,14 @@ on:
       - "deploy/topologies/**"
       - "nginx/**"
       - "scripts/deployment.py"
+      - "scripts/litellm_pool.py"
       - "scripts/node_config.py"
       - "scripts/node_bundle.py"
       - "tests/test_node_bundle.py"
       - "tests/test_node_role_config.py"
       - "scripts/setup_codex_lb.py"
       - "tests/e2e/deployment_topology_gate.py"
+      - "tests/e2e/topology_diagnostics.py"
       - "tests/e2e/dynamic_padding_checks.py"
       - "tests/e2e/model_smoke.py"
       - "tests/e2e/ner_integration.py"
@@ -95,6 +100,7 @@ on:
       - "tests/e2e/topology-resources.env"
       - "tests/e2e/nginx.ner-proxy.conf"
       - "tests/e2e/litellm-config.topologies.yaml"
+      - "tests/e2e/litellm_scale_checks.py"
       - "presidio/**"
       - "litellm_guardrails/**"
       - "tests/e2e/docker-compose.ner-proxy.yml"
@@ -115,10 +121,37 @@ on:
         description: "Run paired x86 3-mode benchmark (main fixed vs PR dynamic vs PR fixed fallback)"
         type: boolean
         default: false
+      run_upgrade_rehearsal:
+        description: "Run live Docker rehearsal of single-node and A+B paired upgrade and rollback"
+        type: boolean
+        default: false
       base_ref:
-        description: "Base ref for main fixed comparison"
+        description: "Optional base ref for fixed-control comparison (empty = same checkout/model contract)"
         type: string
-        default: main
+        default: ""
+      benchmark_mode:
+        description: "Benchmark comparison mode: padding (same model) or cross-model (main vs PR)"
+        type: choice
+        options:
+          - padding
+          - cross-model
+        default: padding
+      include_main_dynamic:
+        description: "Include main dynamic variant in cross-model benchmark (requires base_ref)"
+        type: boolean
+        default: false
+      include_xlarge:
+        description: "Include separate xlarge multi-window profile"
+        type: boolean
+        default: false
+      main_expected_revision:
+        description: "Expected HF revision for main images in cross-model mode"
+        type: string
+        default: ""
+      main_expected_seq_len:
+        description: "Expected fixed sequence length for main images in cross-model mode (e.g. 386)"
+        type: string
+        default: "386"
       series:
         description: "Number of interleaved ABC/CBA benchmark series"
         type: string
@@ -205,13 +238,17 @@ jobs:
           tags: ru-llm-proxy-ner-tests:triton
           cache-from: type=gha,scope=presidio-analyzer
 
-      - name: Run fixed model on isolated internal network
+      - name: Run pinned model on isolated internal network
         if: matrix.variant == 'standard'
         run: make test-hf-model-run
 
       - name: Run real Analyzer proxy flow
         if: matrix.variant == 'standard'
         run: make test-ner-proxy
+
+      - name: Check production LiteLLM scale-down with Docker DNS
+        if: matrix.variant == 'standard'
+        run: python3 tests/e2e/litellm_scale_checks.py
 
       - name: Build LiteLLM for logistic Base64
         if: matrix.variant == 'logistic'
@@ -369,10 +406,26 @@ jobs:
       - name: Check out PR checkout
         uses: actions/checkout@v5
 
+      - name: Validate benchmark inputs
+        env:
+          BENCH_MODE: ${{ inputs.benchmark_mode || 'padding' }}
+          BASE_REF: ${{ inputs.base_ref }}
+          INCLUDE_MAIN_DYNAMIC: ${{ inputs.include_main_dynamic }}
+        run: |
+          if [ "$BENCH_MODE" = "cross-model" ] && [ -z "$BASE_REF" ]; then
+            echo "benchmark_mode=cross-model requires non-empty base_ref" >&2
+            exit 1
+          fi
+          if [ "$INCLUDE_MAIN_DYNAMIC" = "true" ] && [ -z "$BASE_REF" ]; then
+            echo "include_main_dynamic=true requires non-empty base_ref" >&2
+            exit 1
+          fi
+
       - name: Check out base ref for paired comparison
+        if: inputs.base_ref != ''
         uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.base_ref || 'main' }}
+          ref: ${{ inputs.base_ref }}
           path: base-main
 
       - name: Set up Python
@@ -396,21 +449,51 @@ jobs:
       - name: Build main fixed Analyzer image
         uses: docker/build-push-action@v7
         with:
-          context: ./base-main
-          file: ./base-main/presidio/Dockerfile
+          context: ${{ inputs.base_ref != '' && './base-main' || '.' }}
+          file: ${{ inputs.base_ref != '' && './base-main/presidio/Dockerfile' || './presidio/Dockerfile' }}
           target: analyzer
           load: true
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=0
           tags: ru-llm-proxy-bench:main-analyzer
           cache-from: type=gha,scope=presidio-analyzer
 
       - name: Build main fixed Triton image
         uses: docker/build-push-action@v7
         with:
+          context: ${{ inputs.base_ref != '' && './base-main' || '.' }}
+          file: ${{ inputs.base_ref != '' && './base-main/presidio/Dockerfile' || './presidio/Dockerfile' }}
+          target: ner-triton
+          load: true
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=0
+          tags: ru-llm-proxy-bench:main-triton
+          cache-from: type=gha,scope=presidio-analyzer
+
+      - name: Build main dynamic Analyzer image
+        if: inputs.include_main_dynamic == true && inputs.base_ref != ''
+        uses: docker/build-push-action@v7
+        with:
+          context: ./base-main
+          file: ./base-main/presidio/Dockerfile
+          target: analyzer
+          load: true
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=1
+          tags: ru-llm-proxy-bench:main-analyzer-dynamic
+          cache-from: type=gha,scope=presidio-analyzer
+
+      - name: Build main dynamic Triton image
+        if: inputs.include_main_dynamic == true && inputs.base_ref != ''
+        uses: docker/build-push-action@v7
+        with:
           context: ./base-main
           file: ./base-main/presidio/Dockerfile
           target: ner-triton
           load: true
-          tags: ru-llm-proxy-bench:main-triton
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=1
+          tags: ru-llm-proxy-bench:main-triton-dynamic
           cache-from: type=gha,scope=presidio-analyzer
 
       - name: Build PR dynamic Analyzer image
@@ -440,11 +523,45 @@ jobs:
       - name: Run paired 3-mode x86 benchmark
         env:
           BENCH_SERIES: ${{ inputs.series || '2' }}
+          BENCH_MODE: ${{ inputs.benchmark_mode || 'padding' }}
+          BASE_REF: ${{ inputs.base_ref }}
+          INCLUDE_MAIN_DYNAMIC: ${{ inputs.include_main_dynamic }}
+          INCLUDE_XLARGE: ${{ inputs.include_xlarge }}
+          MAIN_EXPECTED_REV: ${{ inputs.main_expected_revision }}
+          MAIN_EXPECTED_SEQ: ${{ inputs.main_expected_seq_len || '386' }}
         run: |
-          python3 tests/load/dynamic_padding_ab_bench.py \
-            --series "$BENCH_SERIES" \
-            --report tmp/x86-bench/report.json \
+          args=(
+            --mode "$BENCH_MODE"
+            --series "$BENCH_SERIES"
+            --report tmp/x86-bench/report.json
             --markdown tmp/x86-bench/summary.md
+          )
+          if [ "$BENCH_MODE" = "cross-model" ]; then
+            if [ -z "$BASE_REF" ]; then
+              echo "benchmark_mode=cross-model requires non-empty base_ref" >&2
+              exit 1
+            fi
+            args+=(
+              --main-contract-root ./base-main
+              --main-expected-seq-len "$MAIN_EXPECTED_SEQ"
+            )
+            if [ -n "$MAIN_EXPECTED_REV" ]; then
+              args+=(--main-expected-revision "$MAIN_EXPECTED_REV")
+            fi
+          fi
+          if [ "$INCLUDE_MAIN_DYNAMIC" = "true" ] && [ -n "$BASE_REF" ]; then
+            args+=(
+              --main-dynamic-analyzer-image ru-llm-proxy-bench:main-analyzer-dynamic
+              --main-dynamic-triton-image ru-llm-proxy-bench:main-triton-dynamic
+            )
+          elif [ "$INCLUDE_MAIN_DYNAMIC" = "true" ]; then
+            echo "include_main_dynamic=true requires non-empty base_ref" >&2
+            exit 1
+          fi
+          if [ "$INCLUDE_XLARGE" = "true" ]; then
+            args+=(--include-xlarge)
+          fi
+          python3 tests/load/dynamic_padding_ab_bench.py "${args[@]}"
           cat tmp/x86-bench/summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload x86 benchmark artifacts
@@ -461,3 +578,102 @@ jobs:
         run: |
           docker ps -aq --filter "name=^ru-ner-bench-" | xargs -r docker rm -f
           docker network ls --format '{{.Name}}' | grep -E '^ru-ner-bench-' | xargs -r docker network rm || true
+
+  upgrade-rollback-rehearsal:
+    name: Tiny2 - single-node & A+B upgrade/rollback rehearsal
+    if: github.event_name == 'workflow_dispatch' && inputs.run_upgrade_rehearsal == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out PR checkout
+        uses: actions/checkout@v5
+
+      - name: Check out base ref for upgrade/rollback rehearsal
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.base_ref || 'main' }}
+          path: base-main
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build main Analyzer image
+        uses: docker/build-push-action@v7
+        with:
+          context: ./base-main
+          file: ./base-main/presidio/Dockerfile
+          target: analyzer
+          load: true
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=0
+          tags: ru-llm-proxy-rehearsal:main-analyzer
+          cache-from: type=gha,scope=presidio-analyzer
+
+      - name: Build main Triton image
+        uses: docker/build-push-action@v7
+        with:
+          context: ./base-main
+          file: ./base-main/presidio/Dockerfile
+          target: ner-triton
+          load: true
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=0
+          tags: ru-llm-proxy-rehearsal:main-triton
+          cache-from: type=gha,scope=presidio-analyzer
+
+      - name: Build PR dynamic Analyzer image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./presidio/Dockerfile
+          target: analyzer
+          load: true
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=1
+          tags: ru-llm-proxy-rehearsal:pr-analyzer
+          cache-from: type=gha,scope=presidio-analyzer
+
+      - name: Build PR dynamic Triton image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./presidio/Dockerfile
+          target: ner-triton
+          load: true
+          build-args: |
+            NER_DYNAMIC_SEQUENCE=1
+          tags: ru-llm-proxy-rehearsal:pr-triton
+          cache-from: type=gha,scope=presidio-analyzer
+
+      - name: Run single-node and A+B upgrade/rollback rehearsal
+        run: |
+          python3 tests/e2e/upgrade_rollback_rehearsal.py \
+            --main-analyzer-image ru-llm-proxy-rehearsal:main-analyzer \
+            --main-triton-image ru-llm-proxy-rehearsal:main-triton \
+            --main-contract-root ./base-main \
+            --pr-analyzer-image ru-llm-proxy-rehearsal:pr-analyzer \
+            --pr-triton-image ru-llm-proxy-rehearsal:pr-triton \
+            --report tmp/upgrade-rehearsal/report.json \
+            --markdown tmp/upgrade-rehearsal/summary.md
+          cat tmp/upgrade-rehearsal/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload upgrade/rollback rehearsal artifacts
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: upgrade-rollback-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: tmp/upgrade-rehearsal/*
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Clean up rehearsal Docker resources
+        if: always()
+        run: |
+          docker ps -aq --filter "name=^ru-ner-rehearsal-" | xargs -r docker rm -f
+          docker network ls --format '{{.Name}}' | grep -E '^ru-ner-rehearsal-' | xargs -r docker network rm || true
+          docker volume ls --format '{{.Name}}' | grep -E '^ru-ner-rehearsal-' | xargs -r docker volume rm || true

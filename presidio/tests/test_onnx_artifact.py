@@ -9,7 +9,7 @@ import pytest
 
 from presidio.model_artifact import ModelArtifactError, load_manifest
 from presidio.model_contract import (
-    INPUT_NAMES, MODEL_ID, MODEL_REVISION, MODEL_VARIANT, EXPECTED_ID2LABEL,
+    INPUT_NAMES, MODEL_ID, MODEL_REVISION, MODEL_VARIANT, EXPECTED_ID2LABEL, SEQUENCE_LENGTH,
 )
 from presidio.onnx_artifact import label_digest, load_export_manifest, validate_export_manifest
 
@@ -23,7 +23,7 @@ def fixture_metadata():
         source_model_sha256=hashes["model.safetensors"], tokenizer_sha256=hashes["tokenizer.json"],
         onnx_sha256=hashlib.sha256(b"synthetic-graph").hexdigest(),
         label_contract_sha256=label_digest(), input_names=list(INPUT_NAMES),
-        sequence_length=386, max_batch_size=32,
+        sequence_length=SEQUENCE_LENGTH, max_batch_size=32,
         source_files=[dict(path=f.path, size=f.size, sha256=f.sha256) for f in source.files],
         versions={name:"test" for name in ("python","torch","transformers","onnx","onnxruntime","tokenizers")},
     )
@@ -84,8 +84,8 @@ def test_entrypoint_checks_bytes_before_creating_fixed_cpu_config(tmp_path, monk
         monkeypatch.setenv("TRITON_MODEL_INSTANCES", instances)
     configure(tmp_path)
     config = (directory / "config.pbtxt").read_text()
-    assert config.count("dims: [386]") == 3
-    assert "dims: [386, 17]" in config and "KIND_CPU" in config
+    assert config.count(f"dims: [{SEQUENCE_LENGTH}]") == 3
+    assert f"dims: [{SEQUENCE_LENGTH}, 17]" in config and "KIND_CPU" in config
     assert "timeout_action: REJECT" in config
     assert "max_queue_size: 64" in config
     assert "default_timeout_microseconds: 60000000" in config

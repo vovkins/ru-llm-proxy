@@ -295,6 +295,11 @@ def test_effective_profile_keeps_functional_and_explicit_queue_settings(tmp_path
     assert services["litellm"]["environment"]["PII_GUARDRAIL_ANALYZER_MAX_CONNECTIONS"] == "20"
     assert services["litellm"]["environment"]["PII_GUARDRAIL_ANALYZER_MAX_KEEPALIVE_CONNECTIONS"] == "10"
     assert services["litellm"]["environment"]["PII_GUARDRAIL_ANALYZER_TIMEOUT_SECONDS"] == "240.0"
+    readiness = "/etc/nginx/conf.d/litellm-readiness.conf"
+    mounts = [v for v in services["nginx"]["volumes"] if v["target"] == readiness]
+    assert len(mounts) == (1 if topology == "production" else 0)
+    assert all(v["read_only"] for v in mounts)
+    assert all(port["target"] != 4001 for port in services["nginx"]["ports"])
     if topology == "production":
         assert services["litellm"]["scale"] == 2
         assert analyzer["scale"] == 24 and int(analyzer["mem_limit"]) == 2*1024**3
@@ -439,6 +444,138 @@ def test_cold_start_is_incremental_but_up_does_not_shrink_live_pool(monkeypatch)
     assert list(context.start_counts([], "presidio-analyzer")) == list(range(1, 25))
     previous = [container("presidio-analyzer", str(index)) for index in range(24)]
     assert list(context.start_counts(previous, "presidio-analyzer")) == [24]
+
+
+@pytest.fixture
+def scale_pool(monkeypatch):
+    pool = deployment.litellm_pool
+    clock = SimpleNamespace(now=0, requests=[])
+    monkeypatch.setattr(pool, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=lambda delay: setattr(clock, "now", clock.now + delay)))
+    rows = [container("nginx", "gateway"), container("litellm", "one"), container("litellm", "two")]
+    for i, row in enumerate(rows):
+        row["NetworkSettings"] = {"Networks": {name: {"IPAddress": f"10.{net}.0.{i + 1}"}
+                                               for net, name in enumerate(("stack", "extended"))}}
+    rows[1]["NetworkSettings"]["Networks"]["unshared"] = {"IPAddress": "10.2.0.2"}
+    dns = {"10.1.0.2", "10.1.0.3"}
+    monkeypatch.setattr(pool, "_dns", lambda *_: dns)
+
+    def probe(*_):
+        clock.requests.append(clock.now)
+        return sorted(dns)[len(clock.requests) % 2]
+
+    monkeypatch.setattr(pool, "_probe", probe)
+    return pool, rows, dns, clock
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("missing", "replicas"), ("partial", "dns"), ("stale", "dns"), ("mixed", "dns"),
+    ("unshared", "dns"), ("uneven", "coverage"), ("unreachable", "route"), ("removed", "route"),
+])
+def test_scale_down_refuses_incomplete_or_stale_pool(monkeypatch, scale_pool, fault, reason):
+    pool, rows, dns, clock = scale_pool
+    if fault == "missing":
+        rows[1]["State"]["Running"] = False
+    elif fault in ("partial", "stale", "mixed", "unshared"):
+        answers = {"partial": {"10.1.0.2"}, "stale": dns | {"10.1.0.4"},
+                   "mixed": {"10.0.0.2", "10.1.0.3"}, "unshared": {"10.2.0.2", "10.2.0.3"}}
+        monkeypatch.setattr(pool, "_dns", lambda *_: answers[fault])
+    else:
+        # A single successful GET, even if the next attempt fails, used to be enough.
+        second = {"uneven": "10.1.0.2", "unreachable": None, "removed": "10.1.0.4"}[fault]
+        attempts = iter(["10.1.0.2", second] * 40)
+        monkeypatch.setattr(pool, "_probe", lambda *_: next(attempts))
+    with pytest.raises(TimeoutError, match=reason):
+        pool.wait_for_pool(lambda deadline: rows, 3, 2, 15)
+    assert clock.now == 15
+
+
+@pytest.mark.parametrize("fault", ["excluded", "dns-change", "replacement"])
+def test_scale_down_restarts_full_observation_window(monkeypatch, scale_pool, fault):
+    pool, rows, dns, clock = scale_pool
+    original = pool._probe
+
+    def probe(*args):
+        peer = original(*args)
+        if clock.now == 10:
+            if fault == "excluded":
+                return "10.1.0.4"  # an old peer re-enters after passive exclusion
+            if fault == "replacement":
+                rows[1]["Id"] = "new"  # same IP, new instance
+        return peer
+
+    def resolve(*_):
+        if clock.now < 2 or (fault == "dns-change" and clock.now == 10 and 10 in clock.requests):
+            return dns | {"10.1.0.4"}
+        return dns
+
+    monkeypatch.setattr(pool, "_dns", resolve)
+    monkeypatch.setattr(pool, "_probe", probe)
+    remaining = pool.wait_for_pool(lambda deadline: rows, 5, 2, 30)
+    assert clock.now == 22 and remaining == 8
+    assert min(clock.requests) == 2
+    assert clock.requests.count(11) == clock.requests.count(22) == 6
+
+
+@pytest.mark.parametrize("result,expected", [
+    ("HTTP/1.1 200 OK\n  X-LiteLLM-Peer: 10.1.0.2:4000\n", "10.1.0.2"),
+    ("HTTP/1.1 502 Error\n  X-LiteLLM-Peer: 10.1.0.2:4000\n", None),
+    ("HTTP/1.1 200 OK\n  X-LiteLLM-Peer: 10.1.0.4:4000, 10.1.0.2:4000\n", None),
+    ("HTTP/1.1 302 Found\n  HTTP/1.1 200 OK\n  X-LiteLLM-Peer: 10.1.0.2:4000\n", None),
+    ("HTTP/1.1 200 OK\n", None),
+])
+def test_scale_down_requires_one_successful_attempt(monkeypatch, result, expected):
+    pool = deployment.litellm_pool
+    monkeypatch.setattr(pool, "_exec", lambda *_: SimpleNamespace(stderr=result))
+    assert pool._probe("gateway", 60) == expected
+
+
+@pytest.mark.parametrize("topology,role,only,previous,expected", [
+    ("production", None, False, 3, True), ("production", "primary", True, 3, True),
+    ("production", "primary", False, 3, True), ("functional", None, False, 2, False),
+    ("production", None, False, 2, False), ("production", None, True, 1, False),
+    ("production", "compute", False, 0, False), ("production", None, False, 0, False),
+])
+def test_wait_for_actual_production_scale_down(monkeypatch, topology, role, only, previous, expected):
+    monkeypatch.setenv("TOPOLOGY", topology)
+    if role:
+        monkeypatch.setenv("NODE_ROLE", role)
+    ctx = deployment.Context()
+    ctx._model = {"name": "test", "services": {"litellm": {}}}
+    items = [container("litellm", str(i)) for i in range(previous + 1)]
+    items[-1]["State"]["Running"] = False
+    for item in items:
+        item["Config"]["Labels"]["ru-llm-proxy.topology"] = topology
+    calls = []
+    monkeypatch.setattr(ctx, "containers", lambda: items if role != "compute" else [])
+    for method in ("prepare_runtime", "summary", "guard", "persist_mode"):
+        monkeypatch.setattr(ctx, method, lambda *_: None)
+    monkeypatch.setattr(ctx, "compose", lambda *args, **kw: "service changed")
+    monkeypatch.setattr(ctx, "health", lambda wait=0, services=None: calls.append((wait, services)))
+
+    def wait(containers, before, after, timeout):
+        assert (containers, before, after, timeout) == (ctx.containers, 3, 2, ctx.start_timeout)
+        assert calls[-1] == (timeout, {"litellm": 2})
+        calls.append("pool")
+        return 20
+
+    monkeypatch.setattr(deployment.litellm_pool, "wait_for_pool", wait)
+    ctx.start(only_litellm=only)
+    assert ("pool" in calls) == expected
+    assert calls[-1] == (20 if expected else ctx.start_timeout, None)
+
+
+def test_scale_down_inspect_timeout_has_a_bounded_safe_reason(scale_pool):
+    pool, _, _, clock = scale_pool
+
+    def stalled(deadline):
+        assert deadline == 4
+        clock.now = deadline
+        raise subprocess.TimeoutExpired("private-sentinel", 4)
+
+    with pytest.raises(TimeoutError, match="^inspect$"):
+        pool.wait_for_pool(stalled, 3, 2, 4)
+    assert clock.now == 4 and not clock.requests
 
 
 def test_production_proxy_does_not_retry_sent_model_posts():
@@ -889,7 +1026,7 @@ def test_invalid_local_gate_binding_fails_explicitly(topology_gate, binding):
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("mode,expected", [("mask", 200), ("block", 422)])
 def test_topology_http_failure_keeps_status_without_disclosing_body(topology_module, monkeypatch, api, stream, mode, expected):
-    monkeypatch.setattr(topology_module, "request", lambda *args: (502, "DO_NOT_PRINT_RESPONSE_BODY"))
+    monkeypatch.setattr(topology_module, "request", lambda *args, **kwargs: (502, "DO_NOT_PRINT_RESPONSE_BODY", {}))
     with pytest.raises(topology_module.HTTPStatusFailure) as failure:
         topology_module.assert_request("http://localhost", mode, api, stream, "sk-private-test")
     assert failure.value.details == {"http_status": 502, "expected_status": expected,
@@ -901,7 +1038,7 @@ def test_topology_http_failure_keeps_status_without_disclosing_body(topology_mod
 
 @pytest.mark.parametrize("body", ["Not restored", "+79031234567 <PII_1>", "+79031234567 +79031234568"])
 def test_topology_success_status_does_not_weaken_restoration_checks(topology_module, monkeypatch, body):
-    monkeypatch.setattr(topology_module, "request", lambda *args: (200, body))
+    monkeypatch.setattr(topology_module, "request", lambda *args, **kwargs: (200, body, {}))
     with pytest.raises(AssertionError):
         topology_module.assert_request("http://localhost", "mask", "responses", False, "sk-private-test")
 
@@ -950,6 +1087,63 @@ def test_topology_failure_evidence_is_private_bounded_and_outlives_cleanup(topol
     assert (directory / "response.body").is_file()
 
 
+def test_startup_report_filters_private_logs_and_old_processes(topology_module, tmp_path, monkeypatch, capsys):
+    gate = make_diagnostic_gate(topology_module, tmp_path, monkeypatch)
+    row = container("presidio-analyzer", "new")
+    row.update(RestartCount=0, NetworkSettings={"Networks": {}})
+    row["State"].update(Running=False, Status="exited", ExitCode=3,
+                        StartedAt="2026-12-16T12:00:01.123456789Z", FinishedAt="2026-12-16T12:00:04Z")
+    gate.last_context = SimpleNamespace(containers=lambda: [row])
+    event = {"event": "presidio_ner_startup_failed", "phase": "triton_loading",
+             "failure_class": "triton_load_failed", "startup_step": "triton_config",
+             "startup_cause": "triton_unavailable", "body": "DO_NOT_PRINT"}
+    logged = "CRITICAL:analyzer:" + json.dumps(event)
+    lines = ["2026-12-16T12:00:01.010Z " + logged,
+             '2026-12-16T12:00:02Z {"event":"presidio_ner_startup_begin"}',
+             "2026-12-16T12:00:03.123456789Z " + logged,
+             "2026-12-16T12:00:03Z DO_NOT_PRINT"]
+    collect = subprocess.CompletedProcess([], 0, stdout=b"", stderr="\n".join(lines).encode())
+    monkeypatch.setattr(topology_module.subprocess, "run", lambda *a, **kw: collect)
+    with pytest.raises(RuntimeError):
+        with gate.step("force-recreate"):
+            raise RuntimeError("DO_NOT_PRINT")
+    gate.capture_failure(RuntimeError("DO_NOT_PRINT"))
+    assert gate.result["steps"][-1]["status"] == "failed"
+    item, = gate.result["diagnostics"]["containers"]
+    assert item["exit_code"] == 3 and item["finished_at"] > item["started_at"]
+    begin, failed = item["startup"]
+    assert begin["event"] == "presidio_ner_startup_begin"
+    assert failed["startup_step"] == "triton_config" and failed["startup_cause"] == "triton_unavailable"
+    assert "DO_NOT_PRINT" not in json.dumps(gate.result) + str(capsys.readouterr())
+    event.update(phase=["DO_NOT_PRINT"], startup_step="DO_NOT_PRINT", startup_cause={})
+    bad = ["2026-12-16T12:00:03Z " + json.dumps(event)]
+    unknown, = topology_module.diagnostics.startup_events(bad, item["started_at"])
+    assert unknown["startup_step"] == unknown["startup_cause"] == "unknown"
+    assert "DO_NOT_PRINT" not in str(unknown)
+    assert not topology_module.diagnostics.startup_events(lines, None)
+
+
+def test_nginx_report_keeps_all_attempts_and_only_generated_ids(topology_module, monkeypatch):
+    diagnostics = topology_module.diagnostics
+    rid = "a" * 32
+    record = (f"2026-12-16T12:00:01Z GATE {rid} chat 200|172.30.0.3:4000, 172.30.0.4:4000|"
+              "502, 200|-, 0.003|-, 0.004|0.021, 0.009")
+    rows = diagnostics.route_events([record] * 100 + [record.replace(rid, "DO_NOT_PRINT"),
+                                    record.replace("chat", "DO_NOT_PRINT")],
+                                    {"172.30.0.3": "a"}, {"172.30.0.4": "b"})
+    assert len(rows) == 32 and rows[-1]["status"] == 200
+    first, second = rows[-1]["attempts"]
+    assert first["peer"] == "removed" and first["status"] == 502 and first["connect_s"] is None
+    assert second["peer"] == "current" and second["header_s"] == 0.004
+    assert "172.30." not in str(rows) and "DO_NOT_PRINT" not in str(rows)
+    monkeypatch.setattr(topology_module, "request", lambda *args, **kwargs: (
+        502, "DO_NOT_PRINT", {"X-Topology-Request-Id": rid, "Authorization": "DO_NOT_PRINT"}))
+    with pytest.raises(topology_module.HTTPStatusFailure) as failed:
+        topology_module.assert_request("http://localhost", "mask", "chat/completions", True, "DO_NOT_PRINT")
+    assert failed.value.details["request_id"] == rows[-1]["request_id"]
+    assert "DO_NOT_PRINT" not in str(failed.value.details)
+
+
 def test_topology_inspection_failure_preserves_http_evidence(topology_module, tmp_path, monkeypatch):
     gate = make_diagnostic_gate(topology_module, tmp_path, monkeypatch)
     gate.last_context = MagicMock()
@@ -967,8 +1161,6 @@ def test_topology_captures_before_cleanup_without_masking_original_failure(topol
     gate = make_diagnostic_gate(topology_module, tmp_path, monkeypatch)
     events = []
     failure = topology_module.HTTPStatusFailure(503, 200, "private-body", "/v1/chat/completions")
-    monkeypatch.setitem(sys.modules, "triton_routing_checks", SimpleNamespace(
-        check_no_replay=MagicMock(), check_replica_recovery=MagicMock(), _command_diagnostic=MagicMock()))
     monkeypatch.setattr(topology_module.threading, "Thread", MagicMock())
     monkeypatch.setattr(topology_module, "image_id", lambda image: image)
     monkeypatch.setattr(topology_module, "identities", MagicMock(side_effect=failure))

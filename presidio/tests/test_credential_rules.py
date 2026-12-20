@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from presidio.evaluation.account_cases import ACCOUNT_LOGINS, ACCOUNT_NON_VALUES
+
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -856,3 +858,124 @@ def test_command_line_rules_ignore_placeholders_and_near_misses(text, rule_id):
 )
 def test_command_line_rules_do_not_treat_following_option_as_credential(text):
     assert _results(CommandLineCredentialRecognizer(), text) == []
+
+
+@pytest.mark.parametrize(
+    "text, expected_value",
+    [
+        ("Учётная запись: иван.петров.", "иван.петров"),
+        ("Учётная запись: марина.орлова.", "марина.орлова"),
+        ("Учетная запись: михаил.соколов.", "михаил.соколов"),
+        ("Учётная запись пользователя: svc-backup_01.", "svc-backup_01"),
+        ("Учетная запись для CRM = elena.kuznetsova;", "elena.kuznetsova"),
+        ("Учётная запись: tester@example.test.", "tester@example.test"),
+        ("Учётная запись: иван.петров; пароль: Secret123!", "иван.петров"),
+        ("Учётная запись: иван.петров, почта: demo@example.test", "иван.петров"),
+        ("Учётная запись: андрей статус: активен.", "андрей"),
+        ("Учётная запись: андрей; статус: активен.", "андрей"),
+        ("Учётная запись: андрей дата регистрации: завтра.", "андрей"),
+        ("Учётная запись: андрей описание: служебная.", "андрей"),
+        ("Учётная запись: андрей печать документов: разрешена.", "андрей"),
+        ("Учётная запись: андрей доступ извне: закрыт.", "андрей"),
+        ("Учётная запись: андрей вход автоматически: разрешён.", "андрей"),
+        ("Учётная запись: рыжий доступ извне: закрыт.", "рыжий"),
+        ('Учётная запись: "анонимный" доступ извне: закрыт.', "анонимный"),
+        ("Учётная запись: анонимный; доступ извне: закрыт.", "анонимный"),
+        ("Учётная запись: благодать статус: активен.", "благодать"),
+        ("Учётная запись: марина роль: admin.", "марина"),
+        ("Учетная запись: елена пароль=Secret123!", "елена"),
+        ('Учётная запись: "status".', "status"),
+        ('Учётная запись: "роль".', "роль"),
+        ('Учётная запись: "issued".', "issued"),
+        ("Учётная\u202fзапись пользователя\u00a0:\u202fsvc-backup_01!", "svc-backup_01"),
+        ("Учетная запись для CRM =\r\n  tester@example.test?", "tester@example.test"),
+        ("Учётная запись\u202f—\u00a0«петров»!", "петров"),
+        ("**Учётная запись**: `status`.", "status"),
+        ("Учётная запись: петров. Вход в систему.", "петров"),
+        ("Учётная запись: \"петров\" и роль сотрудника.", "петров"),
+        ("Учётная запись: петров\u202fправо на вход: да", "петров"),
+        ("Учётная запись:\nиван.петров статус: активен", "иван.петров"),
+        *(pytest.param(text, value, id=key) for key, text, value in ACCOUNT_LOGINS),
+    ],
+)
+def test_account_field_rule_recognizes_explicit_account_logins(text, expected_value):
+    _assert_rule_match(
+        LoginRecognizer(), text, "credential.kv.account", "LOGIN", expected_value
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "В инструкции описано поле учётная запись.",
+        "Учётная запись: ",
+        "Учётная запись:\nПароль: не указан.",
+        "Учётная запись: не указана.",
+        "Учётная запись: пока не указано.",
+        "Учётная запись: временно отключена.",
+        "Учётная запись: активна.",
+        "Учётная запись: выдана.",
+        "Учётная запись: заведена.",
+        "Учётная запись: закрыта.",
+        "Учётная запись: приостановлена.",
+        "Учётная запись: статус: активен.",
+        "Учётная запись: status.",
+        "Учётная запись: роль.",
+        "Учётная запись: issued.",
+        "Учётная запись: успешно создана для сотрудника: доступ активен.",
+        "Учётная запись: клиент создана сотруднику: доступ активен.",
+        "Учётная запись: прочитайте описание поля: ниже подсказка.",
+        "Учётная запись: изучите описание: ниже подсказка.",
+        "Учётная запись: необходимо заполнить описание: поле обязательное.",
+        "Учётная запись: смотреть описание поля: ниже.",
+        "Учётная запись: подтвердить статус заявки: ниже инструкция.",
+        "Учётная запись: согласовать статус заявки: ниже инструкция.",
+        "Учётная запись: сменить статус заявки: ниже инструкция.",
+        "Учётная запись: теперь работает штатно: доступ активен.",
+        "Учётная запись: анонимный доступ извне: запрещён.",
+        "Учётная запись: прямой доступ извне: запрещён.",
+        "Учетная запись: заблокирована.",
+        "Учётная запись: будет создана позже.",
+        "Учётная запись: укажите свой логин.",
+        "Учётная запись: ${USER_ACCOUNT}",
+        "Учётная запись: <LOGIN>",
+        "Учётная запись: \n\nпетров",
+        "Учётная запись:\r\n  Ответственный = инженер",
+        "Учётная запись:\nДата регистрации: завтра",
+        'Учётная запись:\n"Статус": активно.',
+        "Учётная запись: сведения\u202fо пользователе.",
+        "Учётная запись: `echo hello`.",
+        "Учётная запись: `иван.петров",
+        "Учётная запись: **вход в систему**.",
+        "Учётная запись: `${USER_ACCOUNT}`",
+        "Учётная запись: config.account!",
+        "Учётная запись: прямое право на вход: да",
+        *(pytest.param(text, id=key) for key, text in ACCOUNT_NON_VALUES),
+    ],
+)
+def test_account_field_rule_rejects_prose_instructions_and_empty_fields(text):
+    assert _rule_results(LoginRecognizer(), text, "credential.kv.account") == []
+
+
+def test_account_delimiters_preserve_repeated_offsets_and_password_punctuation():
+    text = "Учётная запись:\u00a0иван.петров! Пароль: Key-77!?\nУчётная запись: `иван.петров`."
+    login = "иван.петров"
+    matches = _rule_results(LoginRecognizer(), text, "credential.kv.account")
+    assert sorted((m.start, m.end) for m in matches) == [
+        (start, start + len(login)) for start in (text.index(login), text.rindex(login))
+    ]
+    _assert_rule_match(
+        PasswordRecognizer(), text, "credential.kv.password", "PASSWORD", "Key-77!?"
+    )
+
+
+def test_credential_reference_spans_include_unquoted_env_placeholders_only():
+    from recognizers.credential_rules import credential_reference_spans
+
+    assert credential_reference_spans("password=${DB_PASSWORD}") == [(9, 23)]
+    assert credential_reference_spans("password=$DB_PASSWORD") == [(9, 21)]
+    assert credential_reference_spans("password={{DB_PASSWORD}}") == [(9, 24)]
+    # Quoted literal values and real passwords with '$' must never be treated as inert references.
+    assert credential_reference_spans('password="${DB_PASSWORD}"') == []
+    assert credential_reference_spans("password=$!a1") == []
+    assert credential_reference_spans("password=secret$99") == []

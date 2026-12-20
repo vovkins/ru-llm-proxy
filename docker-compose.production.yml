@@ -7,6 +7,7 @@ services:
       - "5001:5001"
     volumes:
       - ./nginx/conf.d/production.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/conf.d/litellm-readiness.conf:/etc/nginx/conf.d/litellm-readiness.conf:ro
     labels:
       ru-llm-proxy.topology: production
 

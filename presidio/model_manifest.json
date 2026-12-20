@@ -1,20 +1,25 @@
 {
   "schema_version": 1,
   "model_id": "Katerina-Bir/rubert-tiny2-secret-detection",
-  "revision": "4137142e79d52b0b69370e0e3dceb2d6ad82591d",
+  "revision": "bab931a08b416c1d9bf12fcb404fb3697150aaa7",
   "architecture": "BertForTokenClassification",
   "license": "mit",
   "base_model": "cointegrated/rubert-tiny2",
   "files": [
     {
+      "path": "added_tokens.json",
+      "size": 111,
+      "sha256": "4666de19144f6f59d5116d28794cfd8b8ce400f10d5d9b72b7e22a86688212ad"
+    },
+    {
       "path": "config.json",
       "size": 1471,
-      "sha256": "cf7dbc1a569ccec8105b1780e51a167df2dfe7e82fadbafdb46eca789b2ee25f"
+      "sha256": "ddc7cddf01a911aa1b162d47ac9d7c92cb4af2129ca8449f6d2ef083c23f93b6"
     },
     {
       "path": "model.safetensors",
-      "size": 116412100,
-      "sha256": "dcbacfba6daeb68cf87bfcf229fbb29f9639b8cc81383e631262247d07bd1d7d"
+      "size": 116420836,
+      "sha256": "c11c91bada23220802e07b1c5ecaf9945b804f05246fa9f841000bc7b7b4fe95"
     },
     {
       "path": "special_tokens_map.json",
@@ -23,13 +28,13 @@
     },
     {
       "path": "tokenizer.json",
-      "size": 2413438,
-      "sha256": "b6a9f282c732603652189b1fc2f32a2e2578b43927c5cf44a2e3585631419bb0"
+      "size": 2414687,
+      "sha256": "580a54e93b4e8db7fb72753afc0e9b58b287d4e7ed1c080ff2fcfaf6f0ca616a"
     },
     {
       "path": "tokenizer_config.json",
-      "size": 1458,
-      "sha256": "71b22b163773e6d2a3bc53236a6dca9245f2e0422b09e2d9597dbf02825c7135"
+      "size": 2637,
+      "sha256": "e70879983c7b0b11c88a8ae369b854d9076921352120692f5093c3dc58f19842"
     },
     {
       "path": "vocab.txt",
