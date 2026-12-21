@@ -1,14 +1,16 @@
-"""Test-only inspection peer for a single .test origin, never a general proxy."""
+"""Test-only inspection peer for one fixed lab origin, never a general proxy."""
 import collections
 import http.client
 import http.server
 import json
 import ssl
+import sys
 import threading
 from contextlib import contextmanager
 
 
 HOST = "pool.example.test"
+IPV4 = "192.0.2.40"
 
 
 class Inspection(http.server.BaseHTTPRequestHandler):
@@ -24,7 +26,7 @@ class Inspection(http.server.BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(self.server.seen).encode())
 
     def do_CONNECT(self):
-        if self.path != HOST + ":443":
+        if self.path != self.server.authority:
             self.send_error(403)
             return
         self.send_response_only(200)
@@ -59,7 +61,7 @@ class Inspected(Inspection):
             self.send_error(403)
             return
         headers = {k: self.headers[k] for k in ("Content-Type", "Authorization") if k in self.headers}
-        headers["Host"] = HOST
+        headers["Host"] = self.server.authority
         upstream = http.client.HTTPSConnection(*self.server.destination, context=self.server.trust, timeout=30)
         try:
             upstream.request(self.command, self.path, body, headers)
@@ -103,13 +105,16 @@ def serving(address, handler, **attrs):
             server.shutdown()
 
 
-def inspector(bridge, cert, key, destination=("127.0.0.1", 443)):
+def inspector(bridge, cert, key, destination=("127.0.0.1", 443), *, authority=HOST + ":443", origin_ca=None):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
-    return serving((bridge, 3128), Inspection, tls=tls, trust=ssl.create_default_context(cafile=cert),
-                   destination=destination, seen=collections.Counter(), deny=False)
+    return serving((bridge, 3128), Inspection, tls=tls, trust=ssl.create_default_context(cafile=origin_ca or cert),
+                   authority=authority, destination=destination, seen=collections.Counter(), deny=False)
 
 
 if __name__ == "__main__":
-    with inspector("0.0.0.0", "/tls/lab.crt", "/tls/lab.key", ("gateway", 8443)):
+    ipv4 = sys.argv[1:] == ["ipv4"]
+    # Inside the isolated network connect directly to the published port's target.
+    with inspector("0.0.0.0", "/tls/lab.crt", "/tls/lab.key", (IPV4 if ipv4 else "gateway", 8443),
+                   authority=IPV4 + ":2455" if ipv4 else HOST + ":443", origin_ca="/tls/server.crt"):
         threading.Event().wait()
