@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import shlex
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from urllib.parse import urlsplit
 from urllib.request import proxy_bypass_environment
 from decimal import Decimal
@@ -105,11 +107,22 @@ def resources(path: Path) -> dict[str, str]:
 
 
 def check_remote_url(url, proxy, bypass):
-    # One origin, no userinfo, query, alternate port or path normalization.
+    # Only the two supported DMZ origins; no userinfo, query or path normalization.
     label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-    match = re.fullmatch(rf"https://((?:{label}\.)+[a-z][a-z0-9-]{{0,61}}[a-z0-9])(?::443)?/v1", url)
-    if not match or len(match[1]) > 253:
-        raise DeploymentError("CODEX_LB_BASE_URL: ожидается https://fqdn/v1")
+    dns = re.fullmatch(rf"https://((?:{label}\.)+[a-z][a-z0-9-]{{0,61}}[a-z0-9])(?::443)?/v1", url)
+    ipv4 = re.fullmatch(r"https://([0-9]{1,3}(?:\.[0-9]{1,3}){3}):2455/v1", url)
+    address = None
+    if ipv4:
+        with suppress(ValueError):
+            candidate = ipaddress.IPv4Address(ipv4[1])
+            if str(candidate) == ipv4[1] and not (candidate.is_unspecified or candidate.is_multicast):
+                address = candidate
+    if address is not None:
+        authority = f"{address}:2455"
+    elif dns and len(dns[1]) <= 253:
+        authority = f"{dns[1]}:443"
+    else:
+        raise DeploymentError("CODEX_LB_BASE_URL: ожидается https://fqdn/v1 или https://IPv4:2455/v1")
     try:
         endpoint = urlsplit(proxy)
         valid = (endpoint.scheme in {"http", "https"} and endpoint.hostname
@@ -119,9 +132,13 @@ def check_remote_url(url, proxy, bypass):
         valid = False
     if not valid:
         raise DeploymentError("Для remote требуется HTTPS_PROXY")
-    if any("*" in rule or proxy_bypass_environment(match[1] + ":443", {"no": rule.strip()})
-           for rule in bypass.split(",")):
-        raise DeploymentError("NO_PROXY не должен исключать адрес codex-lb")
+    for rule in map(str.strip, bypass.split(",")):
+        if "*" in rule or proxy_bypass_environment(authority, {"no": rule}):
+            raise DeploymentError("NO_PROXY не должен исключать адрес codex-lb")
+        if address is not None and "/" in rule:
+            with suppress(ValueError):
+                if address in ipaddress.IPv4Network(rule, strict=False):
+                    raise DeploymentError("NO_PROXY не должен исключать адрес codex-lb")
 
 
 class Context:

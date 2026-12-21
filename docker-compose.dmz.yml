@@ -5,7 +5,7 @@ services:
     pull_policy: never
     restart: unless-stopped
     ports:
-      - "${DMZ_API_BIND_IP:?}:443:8443"
+      - "${DMZ_API_BIND_IP:?}:${DMZ_API_PORT:-443}:8443"
       - "${DMZ_ADMIN_BIND_IP:?}:443:9443"
     volumes:
       - ./deploy/generated/dmz/nginx.conf:/etc/nginx/conf.d/default.conf:ro

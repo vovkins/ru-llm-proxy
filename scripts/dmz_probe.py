@@ -84,9 +84,10 @@ def probe(client, url):
 
 def remote(action, url):
     import httpx
-    host = urllib.parse.urlsplit(url).hostname
+    endpoint = urllib.parse.urlsplit(url)
+    authority = f"{endpoint.hostname}:{endpoint.port or 443}"
     proxy = os.environ["HTTPS_PROXY"]
-    check(proxy and proxy == os.environ["https_proxy"] and not urllib.request.proxy_bypass_environment(host + ":443"))
+    check(proxy and proxy == os.environ["https_proxy"] and not urllib.request.proxy_bypass_environment(authority))
     with httpx.Client(proxy=proxy, verify=ssl.create_default_context(), follow_redirects=False, timeout=30) as client:
         if action == "check":
             probe(client, url)

@@ -29,13 +29,23 @@ def acl(value):
 
 
 def render(config, probe):
+    api_port = config.get("DMZ_API_PORT", "443")
+    require(api_port in {"443", "2455"}, "DMZ_API_PORT: допустимы 443 и 2455")
+    single_ip = api_port == "2455"
     for role in ("API", "ADMIN"):
         host = config[f"DMZ_{role}_HOST"]
-        require(re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z][a-z0-9-]+", host), "Проверьте FQDN")
         ip = ipaddress.IPv4Address(config[f"DMZ_{role}_BIND_IP"])
         require(not (ip.is_unspecified or ip.is_multicast), "Укажите конкретный адрес интерфейса")
-    require(config["DMZ_API_BIND_IP"] != config["DMZ_ADMIN_BIND_IP"]
-            and config["DMZ_API_HOST"] != config["DMZ_ADMIN_HOST"], "Нужны разные входы API и управления")
+        if single_ip:
+            require(host == str(ip), "На порту 2455 укажите IPv4 интерфейса вместо FQDN")
+        else:
+            require(re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z][a-z0-9-]+", host), "Проверьте FQDN")
+    if single_ip:
+        require(config["DMZ_API_BIND_IP"] == config["DMZ_ADMIN_BIND_IP"],
+                "Для схемы с портом 2455 укажите один IPv4 для API и управления")
+    else:
+        require(config["DMZ_API_BIND_IP"] != config["DMZ_ADMIN_BIND_IP"]
+                and config["DMZ_API_HOST"] != config["DMZ_ADMIN_HOST"], "Нужны разные входы API и управления")
     fields = dict(API_HOST=config["DMZ_API_HOST"], ADMIN_HOST=config["DMZ_ADMIN_HOST"],
                   PROXY_ACL=acl(config["DMZ_ALLOWED_PROXY_IPS"]),
                   ADMIN_ACL=acl(config["DMZ_ALLOWED_ADMIN_IPS"]),
@@ -55,7 +65,7 @@ def check_tls(config):
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(config["DMZ_TLS_CERT_FILE"], config["DMZ_TLS_KEY_FILE"], password="")
     client = ssl.create_default_context(cafile=config["DMZ_CA_FILE"])
-    # In-memory handshakes check both SANs and chain without binding any port.
+    # In-memory handshakes check both endpoint identities and the chain without binding any port.
     for role in ("API", "ADMIN"):
         a, b, c, d = [ssl.MemoryBIO() for _ in range(4)]
         peer = server.wrap_bio(a, b, server_side=True)
@@ -81,7 +91,7 @@ class Server(Stack):
 
     def __init__(self):
         path = ROOT / ".env.dmz"
-        self.config = parameters(path, KEYS)
+        self.config = parameters(path, KEYS, optional={"DMZ_API_PORT"})
         self.folder = private_dir(Path(self.config["DMZ_TRANSFER_DIR"]))
         self.journal = Journal("C", self.project, path)
         self.command = ["docker", "compose", "-p", self.project, "--env-file", os.devnull,
@@ -108,8 +118,8 @@ class Server(Stack):
         self.env["CODEX_LB_RESTORE_ID"] = self.journal.info["generation"]
 
     def validate(self):
-        check_tls(self.config)
         render(self.config, True)
+        check_tls(self.config)
         self.compose("config", "--quiet")
         for key, image in IMAGES.items():
             expected = self.config[key]
