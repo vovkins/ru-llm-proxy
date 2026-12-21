@@ -43,15 +43,27 @@ def test_documented_c_files_run_without_a_checkout(tmp_path):
     assert not (tmp_path / "deploy/generated/dmz/db.password").exists()
 
 
-def test_dmz_model_has_no_public_db_pool_or_credentials():
-    env = dict(os.environ, **config(), DMZ_DB_PASSWORD="synthetic")
+def single_ip_config():
+    return {**config(), "DMZ_API_PORT": "2455",
+            "DMZ_API_HOST": "192.0.2.40", "DMZ_ADMIN_HOST": "192.0.2.40",
+            "DMZ_API_BIND_IP": "192.0.2.40", "DMZ_ADMIN_BIND_IP": "192.0.2.40"}
+
+
+@pytest.mark.parametrize("single_ip", [False, True])
+def test_dmz_model_has_no_public_db_pool_or_credentials(single_ip):
+    settings = single_ip_config() if single_ip else config()
+    env = dict(os.environ, **settings, DMZ_DB_PASSWORD="synthetic")
     command = ["docker", "compose", "--env-file", os.devnull, "-f", "docker-compose.dmz.yml",
                "--profile", "admission", "config", "--format", "json"]
     services = json.loads(subprocess.check_output(command, cwd=ROOT, env=env))["services"]
     assert {s["image"] for s in services.values()} == set(server.IMAGES.values())
     assert all(s["pull_policy"] == "never" and "build" not in s for s in services.values())
     assert {n for n, s in services.items() if s.get("ports")} == {"nginx"}
-    assert {p["host_ip"] for p in services["nginx"]["ports"]} == {"192.0.2.40", "192.0.2.41"}
+    published = {p["target"]: (p["host_ip"], p["published"]) for p in services["nginx"]["ports"]}
+    assert published == {
+        8443: ("192.0.2.40", "2455" if single_ip else "443"),
+        9443: ("192.0.2.40" if single_ip else "192.0.2.41", "443"),
+    }
     assert not services["probe"].get("environment")
     assert services["probe"]["restart"] == "no"
     assert set(services["probe"]["networks"]) == {"api"}
@@ -70,6 +82,33 @@ def test_dmz_model_has_no_public_db_pool_or_credentials():
 def test_invalid_access_rules_rejected(key, value):
     with pytest.raises((ValueError, common.Stop)):
         server.render({**config(), key: value}, False)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("DMZ_API_PORT", "443"),
+    ("DMZ_API_PORT", "8443"),
+    ("DMZ_ADMIN_BIND_IP", "192.0.2.41"),
+    ("DMZ_API_HOST", "pool.example.org"),
+])
+def test_single_ip_requires_both_hosts_on_the_same_ipv4_and_separate_ports(key, value):
+    with pytest.raises(common.Stop):
+        server.render({**single_ip_config(), key: value}, False)
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="OpenSSL CLI not installed")
+def test_single_ip_certificate_and_gateway(tmp_path):
+    cert, key = tmp_path / "server.crt", tmp_path / "server.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=192.0.2.40", "-addext", "subjectAltName=IP:192.0.2.40",
+                    "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", str(key),
+                    "-out", str(cert)], check=True, capture_output=True)
+    config = {**single_ip_config(), "DMZ_TLS_CERT_FILE": str(cert), "DMZ_TLS_KEY_FILE": str(key),
+              "DMZ_CA_FILE": str(cert)}
+    server.check_tls(config)
+    gateway = server.render(config, False)
+    assert gateway.count("if ($host != 192.0.2.40)") == 2
+    with pytest.raises(ValueError):
+        server.check_tls({**config, "DMZ_API_HOST": "192.0.2.41"})
 
 
 def test_api_surface_and_temporary_backend():
@@ -97,6 +136,71 @@ def test_buffered_events_cannot_pass_admission():
     client.stream.side_effect = buffered
     with pytest.raises(ValueError, match="mismatch"):
         dmz_probe.probe(client, "https://test/v1")
+
+
+@pytest.mark.parametrize("origin,rule", [
+    ("192.0.2.40:2455", "192.0.2.40:2455"),
+    ("192.0.2.40:2455", "db, https://192.0.2.40:2455 ,redis"),
+    ("192.0.2.40:2455", "https://192.0.2.40:443"),
+    ("192.0.2.40:2455", "all://192.0.2.40"),
+    ("192.0.2.40:2455", "192.0.2.0/24"),
+    ("pool.example.org", "https://POOL.example.org/v1"),
+    ("pool.example.org:443", "all://pool.example.org:443"),
+    ("pool.example.org", ".example.org"),
+    ("pool.example.org", "https://"),
+    ("pool.example.org", "https://pool.example.org:bad"),
+])
+def test_remote_probe_and_operator_reject_bypass_before_io(monkeypatch, origin, rule):
+    from deployment import DeploymentError
+
+    url, proxy = f"https://{origin}/v1", "http://proxy:3128"
+    with pytest.raises(DeploymentError, match="NO_PROXY"):
+        primary.check_remote_url(url, proxy, rule)
+    monkeypatch.setenv("HTTPS_PROXY", proxy)
+    monkeypatch.setenv("https_proxy", proxy)
+    monkeypatch.setenv("no_proxy", rule)
+    httpx = MagicMock()
+    monkeypatch.setitem(sys.modules, "httpx", httpx)
+    with pytest.raises(ValueError, match="mismatch"):
+        dmz_probe.remote("check", url)
+    httpx.Client.assert_not_called()
+
+
+@pytest.mark.parametrize("origin,rule", [
+    ("192.0.2.40:2455", "localhost,127.0.0.1,db,redis,presidio-analyzer,litellm,nginx,codex-lb,codex-lb-db"),
+    ("192.0.2.40:2455", "192.0.2.40:443,192.0.3.0/24,https://192.0.2.41:2455"),
+    ("192.0.2.40:2455", "http://192.0.2.40:2455,all://192.0.2.40:8080"),
+    ("pool.example.org", "https://other.example.org,all://pool.example.org:2455,192.0.2.0/24"),
+])
+def test_remote_allows_unrelated_exclusions(monkeypatch, origin, rule):
+    url, proxy = f"https://{origin}/v1", "http://proxy:3128"
+    primary.check_remote_url(url, proxy, rule)
+    monkeypatch.setenv("HTTPS_PROXY", proxy)
+    monkeypatch.setenv("https_proxy", proxy)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", rule)
+    httpx = MagicMock()
+    monkeypatch.setitem(sys.modules, "httpx", httpx)
+    monkeypatch.setattr(dmz_probe, "probe", Mock())
+    dmz_probe.remote("check", url)
+    assert "proxy" not in httpx.Client.call_args.kwargs
+    assert httpx.Client.call_args.kwargs["trust_env"] is True
+    dmz_probe.probe.assert_called_once_with(httpx.Client.return_value.__enter__.return_value, url)
+
+
+@pytest.mark.parametrize("action", ["check", "catalog"])
+def test_probe_rejects_direct_transport_even_if_no_proxy_looks_safe(monkeypatch, action):
+    for key in ("HTTPS_PROXY", "https_proxy"):
+        monkeypatch.setenv(key, "http://proxy:3128")
+    monkeypatch.setenv("no_proxy", "localhost")
+    httpx = MagicMock()
+    client = httpx.Client.return_value.__enter__.return_value
+    client._transport_for_url.return_value = client._transport
+    monkeypatch.setitem(sys.modules, "httpx", httpx)
+    with pytest.raises(ValueError, match="mismatch"):
+        dmz_probe.remote(action, "https://192.0.2.40:2455/v1")
+    client.get.assert_not_called()
+    client.post.assert_not_called()
 
 
 def test_journal_is_bound_to_the_local_project(tmp_path, monkeypatch):

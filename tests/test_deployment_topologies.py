@@ -37,6 +37,12 @@ def clean_context(monkeypatch):
     ("https://pool.example.org/v1", "http://proxy", ".example.org"),
     ("https://pool.example.org/v1", "http://proxy", "db,pool.example.org:443"),
     ("https://pool.example.org/v1", "http://proxy", "*"),
+    ("https://pool.example.org:2455/v1", "http://proxy", ""),
+    ("https://192.0.2.40/v1", "http://proxy", ""),
+    ("https://192.0.2.40:443/v1", "http://proxy", ""),
+    ("https://192.0.2.256:2455/v1", "http://proxy", ""),
+    ("https://192.0.2.40:2455/v1", "http://proxy", "192.0.2.40:2455"),
+    ("https://192.0.2.40:2455/v1", "http://proxy", "192.0.2.0/24"),
 ])
 def test_remote_requires_inspected_origin(url, proxy, bypass):
     with pytest.raises(deployment.DeploymentError):
@@ -44,9 +50,9 @@ def test_remote_requires_inspected_origin(url, proxy, bypass):
 
 
 @pytest.mark.parametrize("role", [None, "primary"])
-def test_production_remote_uses_only_the_existing_api_key(tmp_path, monkeypatch, role):
+@pytest.mark.parametrize("url", ["https://pool.example.org/v1", "https://192.0.2.40:2455/v1"])
+def test_production_remote_uses_only_the_existing_api_key(tmp_path, monkeypatch, role, url):
     path = tmp_path / ".env"
-    url = "https://pool.example.org/v1"
     path.write_text(f"CODEX_LB_MODE=remote\nCODEX_LB_BASE_URL={url}\n"
                     "HTTPS_PROXY=http://squid:3128\nCODEX_LB_API_KEY=fake-key\n"
                     "POSTGRES_PASSWORD=test\nUI_PASSWORD=test\nLITELLM_SALT_KEY=test\nLITELLM_MASTER_KEY=test\n")

@@ -183,7 +183,7 @@ CPU — положительное число, допускается дробн
 | Переменная | Значение по умолчанию | Допустимые значения | На что влияет |
 | --- | --- | --- | --- |
 | `CODEX_LB_MODE` | `local` | `local`, `remote` | В ENV_FILE A. Удалённый режим только для расширенного production. Переключается через `make dmz`. |
-| `CODEX_LB_BASE_URL` | `http://codex-lb:2455/v1` в local | В remote: `https://fqdn/v1` | Адрес GPT на A. В local жёстко закреплён за сервисом Compose. |
+| `CODEX_LB_BASE_URL` | `http://codex-lb:2455/v1` в local | В remote: `https://fqdn/v1` или `https://<IPv4-C>:2455/v1` | Адрес GPT на A. В local жёстко закреплён за сервисом Compose. |
 | `CODEX_LB_RESTORE_ID` | Нет | Служебный идентификатор возврата | Выбирает новую пару томов на A при возврате с C. Не менять вручную. |
 | `CODEX_LB_POSTGRES_PASSWORD` | Генерируется `make setup STACK=litellm-presidio-codex-lb` | Стойкая строка из латинских букв, цифр, `-` и `_` | Пароль отдельного PostgreSQL `codex-lb`. Входит во внутренний `CODEX_LB_DATABASE_URL`; вручную заданный пароль не перезаписывается. |
 | `CODEX_LB_API_KEY` | `***` до первичной настройки | Служебный ключ вида `sk-clb-...` | `make setup STACK=litellm-presidio-codex-lb` создаёт или перевыпускает именованный ключ через штатный административный API, проверяет его и атомарно сохраняет в `.env`. Используется только LiteLLM для внутренних вызовов. |

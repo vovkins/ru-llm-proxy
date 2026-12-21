@@ -7,6 +7,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from dmz_inspection import HOST, IPV4
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -17,6 +19,13 @@ def pool():
     from mock_openai_upstream import Handler
 
     class Backend(Handler):
+        def do_GET(self):
+            if self.path == "/v1/models":
+                if self.headers.get("Authorization") != "Bearer synthetic-pool-key":
+                    return self._write_json(401, {})
+                return self._write_json(200, {"data": [{"id": "lab"}]})
+            super().do_GET()
+
         def _write_sse(self, events, **kwargs):
             if "EMPTY_BEFORE_DELTA" in json.dumps(events):
                 events = []
@@ -25,23 +34,36 @@ def pool():
     ThreadingHTTPServer(("0.0.0.0", 2455), Backend).serve_forever()
 
 
-def prepare(folder, project):
-    from dmz_server import render
-    cert, key = folder / "lab.crt", folder / "lab.key"
+def certificate(folder, name, san):
+    cert, key = folder / (name + ".crt"), folder / (name + ".key")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-keyout", key, "-out", cert, "-subj", "/CN=pool.example.test",
-                    "-addext", "subjectAltName=DNS:pool.example.test,DNS:gateway"],
+                    "-keyout", key, "-out", cert, "-subj", "/CN=" + name,
+                    "-addext", "subjectAltName=" + san, "-addext", "basicConstraints=critical,CA:FALSE"],
                    stderr=subprocess.DEVNULL, check=True)
-    tls = dict(DMZ_API_HOST="pool.example.test", DMZ_ADMIN_HOST="admin.example.test",
+    return cert, key
+
+
+def prepare(folder, project, ipv4):
+    from dmz_server import check_tls, render
+    authority = IPV4 + ":2455" if ipv4 else HOST
+    cert, key = certificate(folder, "lab", "IP:" + IPV4 if ipv4 else "DNS:" + HOST)
+    origin, origin_key = certificate(folder, "server", "IP:" + IPV4 if ipv4 else
+                                     f"DNS:{HOST},DNS:admin.example.test,DNS:gateway")
+    tls = dict(DMZ_API_HOST=HOST, DMZ_ADMIN_HOST="admin.example.test",
                DMZ_API_BIND_IP="192.0.2.1", DMZ_ADMIN_BIND_IP="192.0.2.2",
                DMZ_ALLOWED_PROXY_IPS="172.16.0.0/12,192.168.0.0/16,10.0.0.0/8",
-               DMZ_ALLOWED_ADMIN_IPS="192.0.2.4/32")
+               DMZ_ALLOWED_ADMIN_IPS="192.0.2.4/32", DMZ_TLS_CERT_FILE=origin,
+               DMZ_TLS_KEY_FILE=origin_key, DMZ_CA_FILE=origin)
+    if ipv4:
+        tls.update(DMZ_API_HOST=IPV4, DMZ_ADMIN_HOST=IPV4, DMZ_API_BIND_IP=IPV4, DMZ_ADMIN_BIND_IP=IPV4,
+                   DMZ_API_PORT="2455", DMZ_ALLOWED_PROXY_IPS="192.0.2.5", DMZ_ALLOWED_ADMIN_IPS="192.0.2.6")
+    check_tls(tls)
     conf = folder / "gateway.conf"
     conf.write_text(render(tls, False))
     env = dict(PATH=os.environ["PATH"], HOME=os.environ["HOME"], LITELLM_MASTER_KEY="sk-" + secrets.token_hex(24),
                LITELLM_SALT_KEY=secrets.token_hex(24), POSTGRES_PASSWORD="fixture",
                LITELLM_DB_URL="postgresql://litellm:fixture@db:5432/litellm",
-               HTTPS_PROXY="http://inspection:3128", CODEX_LB_BASE_URL="https://pool.example.test/v1",
+               HTTPS_PROXY="http://inspection:3128", CODEX_LB_BASE_URL=f"https://{authority}/v1",
                CODEX_LB_API_KEY="synthetic-pool-key", LITELLM_REPLICAS="1")
     config = subprocess.check_output(["docker", "compose", "-p", project, "--env-file", os.devnull,
         "-f", "docker-compose.yml", "-f", "docker-compose.remote.yml", "-f", "docker-compose.production.yml",
@@ -60,9 +82,10 @@ def prepare(folder, project):
     lite["volumes"].append(f"{cert}:/lab.crt:ro")
     lite["environment"].update(SSL_CERT_FILE="/lab.crt", REQUESTS_CA_BUNDLE="/lab.crt",
                                LITELLM_LOCAL_MODEL_COST_MAP="True", DISABLE_ADMIN_UI="True")
-    tls_mounts = [f"{cert}:/tls/lab.crt:ro", f"{key}:/tls/lab.key:ro"]
+    trust = f"{origin}:/tls/server.crt:ro"
+    tls_mounts = [f"{cert}:/tls/lab.crt:ro", f"{key}:/tls/lab.key:ro", trust]
     services["gateway"] = dict(image=services["nginx"]["image"], networks=["outside"],
-        volumes=[f"{cert}:/tls/server.crt:ro", f"{key}:/tls/server.key:ro",
+        volumes=[trust, f"{origin_key}:/tls/server.key:ro",
                  f"{conf}:/etc/nginx/conf.d/default.conf:ro"])
     for name, nets, port in (("presidio-analyzer", ["inside"], 5001), ("codex-lb", ["outside"], 2455),
                              ("inspection", ["inside", "outside"], 3128)):
@@ -75,14 +98,30 @@ def prepare(folder, project):
     # Read the private test key without making it world-readable.
     services["inspection"]["user"] = "0:0"
     services["codex-lb"]["entrypoint"] = ["python", "-B", "/lab/dmz_route.py", "pool"]
-    return dict(services=services, networks={"inside": {"internal": True}, "outside": {"internal": True}},
-                volumes={"pgdata": {}})
+    networks = {"inside": {"internal": True}, "outside": {"internal": True}}
+    if ipv4:
+        # Keep the fixed gateway and ACL identities outside Docker's dynamic range.
+        networks["outside"]["ipam"] = {"config": [{"subnet": "192.0.2.0/24", "ip_range": "192.0.2.128/25"}]}
+        services["gateway"]["networks"] = {"outside": {"ipv4_address": IPV4}}
+        services["inspection"]["entrypoint"].append("ipv4")
+        services["inspection"]["networks"] = {"inside": {}, "outside": {"ipv4_address": tls["DMZ_ALLOWED_PROXY_IPS"]}}
+        services["bastion"] = dict(image=services["inspection"]["image"], entrypoint=["sleep", "1800"],
+            networks={"outside": {"ipv4_address": tls["DMZ_ALLOWED_ADMIN_IPS"]}}, volumes=[trust, f"{HERE}:/lab:ro"])
+        services["probe"] = dict(image=services["inspection"]["image"], networks=["outside"],
+            entrypoint=["python", "-B", "/probe.py", "serve"], volumes=[f"{ROOT}/scripts/dmz_probe.py:/probe.py:ro"])
+        admission = folder / "admission.conf"
+        admission.write_text(render(tls, True))
+        services["gateway"]["volumes"][-1] = f"{admission}:/etc/nginx/conf.d/default.conf:ro"
+    return dict(services=services, networks=networks, volumes={"pgdata": {}})
 
 
-def exercise(folder):
+def exercise(folder, ipv4):
     project = "dmz-route-" + secrets.token_hex(5)
     config = folder / "compose.json"
-    model = prepare(folder, project)
+    model = prepare(folder, project, ipv4)
+    lite = model["services"]["litellm"]
+    remote = lite["environment"]["CODEX_LB_BASE_URL"]
+    print("Testing origin:", remote, flush=True)
     config.write_text(json.dumps(model))
     config.chmod(0o600)
 
@@ -93,15 +132,24 @@ def exercise(folder):
 
     def client(case):
         print("Testing:", case, flush=True)
-        compose("exec", "-T", "inspection", "python", "-B", "/lab/dmz_route.py", case,
-                stdin=model["services"]["litellm"]["environment"]["LITELLM_MASTER_KEY"])
+        compose("exec", "-T", "inspection", "python", "-B", "/lab/dmz_route.py", case, remote,
+                stdin=lite["environment"]["LITELLM_MASTER_KEY"])
 
     up = ["up", "--no-build", "--pull", "never", "-d", "--wait", "--wait-timeout", "180"]
     try:
-        compose(*up, "db", "redis", "nginx", "presidio-analyzer", "inspection", "gateway", "codex-lb")
+        compose(*up, "db", "redis", "nginx", "presidio-analyzer", "inspection", "gateway", "codex-lb",
+                *(["probe", "bastion"] if ipv4 else []))
+        probe = (ROOT / "scripts/dmz_probe.py").read_text()
+        if ipv4:
+            compose("run", "--rm", "--no-deps", "--pull", "never", "-T", "--entrypoint", "python",
+                    "litellm", "-", "check", remote, stdin=probe)
+            compose("stop", "probe")
+            model["services"]["gateway"]["volumes"][-1] = f"{folder}/gateway.conf:/etc/nginx/conf.d/default.conf:ro"
+            config.write_text(json.dumps(model))
+            compose(*up, "gateway")
+            for role in ("inspection", "bastion"):
+                compose("exec", "-T", role, "python", "-B", "/lab/dmz_route.py", "acl", role)
         # Same model, proxy settings and backend. Only the pool route changes.
-        lite = model["services"]["litellm"]
-        remote = lite["environment"]["CODEX_LB_BASE_URL"]
         lite["environment"]["CODEX_LB_BASE_URL"] = "http://codex-lb:2455/v1"
         lite["networks"].append("outside")
         config.write_text(json.dumps(model))
@@ -111,6 +159,7 @@ def exercise(folder):
         lite["networks"].remove("outside")
         config.write_text(json.dumps(model))
         compose(*up, "--force-recreate", "litellm")
+        compose("exec", "-T", "litellm", "python", "-", "catalog", remote, stdin=probe)
         client("mask")
         client("failures")
         compose("stop", "gateway")
@@ -143,7 +192,21 @@ print("OK: inspection offline")
         compose("down", "--volumes", "--timeout", "3")
 
 
-def check_client(case):
+def check_acl(role):
+    import ssl
+    import httpx
+    # Probe the internal targets of the two published ports with the external Host headers.
+    with httpx.Client(verify=ssl.create_default_context(cafile="/tls/server.crt"), trust_env=False) as client:
+        api, panel = f"https://{IPV4}:8443", f"https://{IPV4}:9443"
+        headers = {"Host": IPV4 + ":2455", "Authorization": "Bearer synthetic-pool-key"}
+        assert client.get(api + "/v1/models", headers=headers).status_code == (200 if role == "inspection" else 403)
+        assert client.get(api + "/health", headers=headers).status_code == 404
+        assert client.get(panel + "/health", headers={"Host": IPV4}).status_code == (200 if role == "bastion" else 403)
+        assert client.get(panel + "/v1/models", headers={"Host": IPV4}).status_code == 404
+    print("OK: IPv4 ACL", role)
+
+
+def check_client(case, remote):
     import time
     import httpx
     auth = {"Authorization": "Bearer " + sys.stdin.read()}
@@ -195,7 +258,7 @@ def check_client(case):
             import ssl
             with httpx.Client(proxy="http://127.0.0.1:3128", trust_env=False,
                               verify=ssl.create_default_context(cafile="/tls/lab.crt")) as proxied:
-                assert proxied.get("https://pool.example.test/v1/models").status_code == 401
+                assert proxied.get(remote + "/models").status_code == 401
             reply = request(email, chat=True)
             assert reply.status_code == 200, (reply.status_code, capture())
             assert reply.json()["choices"][0]["message"]["content"] == email
@@ -278,9 +341,12 @@ def check_client(case):
 
 if __name__ == "__main__":
     if len(sys.argv) == 1:
-        with tempfile.TemporaryDirectory(prefix="dmz-route-") as temp:
-            exercise(Path(temp))
+        for ipv4 in (False, True):
+            with tempfile.TemporaryDirectory(prefix="dmz-route-") as temp:
+                exercise(Path(temp), ipv4)
     elif sys.argv[1] == "pool":
         pool()
+    elif sys.argv[1] == "acl":
+        check_acl(sys.argv[2])
     else:
-        check_client(sys.argv[1])
+        check_client(sys.argv[1], sys.argv[2])

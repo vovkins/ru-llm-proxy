@@ -67,15 +67,17 @@ def checksum(path):
     return digest.hexdigest()
 
 
-def parameters(path, keys):
+def parameters(path, keys, optional=()):
     values = {}
     for line in path.read_text().splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         key, sep, value = line.strip().partition("=")
-        require(sep and key in keys and key not in values and value.strip(), "Проверьте параметры " + path.name)
+        require(sep and (key in keys or key in optional) and key not in values and value.strip(),
+                "Проверьте параметры " + path.name)
         values[key] = value.strip()
-    require(values.keys() == set(keys), "Не хватает параметров: " + ", ".join(sorted(set(keys) - values.keys())))
+    missing = set(keys) - values.keys()
+    require(not missing, "Не хватает параметров: " + ", ".join(sorted(missing)))
     return values
 
 

@@ -1,12 +1,14 @@
 """Self-contained synthetic admission probe; also executed via stdin inside LiteLLM."""
 import gzip
 import http.server
+import ipaddress
 import json
 import os
 import secrets
 import ssl
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 
@@ -82,12 +84,53 @@ def probe(client, url):
                 check(time.monotonic() - first >= 1 and next(events) == "data: [DONE]")
 
 
+def bypasses_inspection(url, no_proxy):
+    """Shared by the stdlib-only operator CLI and the standalone probe on A."""
+    endpoint = urllib.parse.urlsplit(url)
+    host, port = endpoint.hostname, endpoint.port or 443
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    for rule in map(str.strip, no_proxy.split(",")):
+        if not rule:
+            continue
+        if "*" in rule:
+            return True
+        if "://" in rule:
+            # HTTPX treats URL entries as origin patterns, not literal hostnames.
+            try:
+                pattern = urllib.parse.urlsplit(rule)
+                match_port = pattern.port
+            except ValueError:
+                return True
+            if pattern.scheme not in ("https", "all"):
+                continue
+            if pattern.scheme == "https" and match_port == 443:
+                match_port = None  # HTTPX normalizes away an explicit default port.
+            if pattern.hostname in (None, host) and match_port in (None, port):
+                return True
+        elif "/" in rule:
+            try:
+                network = ipaddress.ip_network(rule, strict=False)
+            except ValueError:
+                return True
+            if address is not None and address in network:
+                return True
+        elif urllib.request.proxy_bypass_environment(f"{host}:{port}", {"no": rule}):
+            return True
+    return False
+
+
 def remote(action, url):
     import httpx
-    host = urllib.parse.urlsplit(url).hostname
     proxy = os.environ["HTTPS_PROXY"]
-    check(proxy and proxy == os.environ["https_proxy"] and not urllib.request.proxy_bypass_environment(host + ":443"))
-    with httpx.Client(proxy=proxy, verify=ssl.create_default_context(), follow_redirects=False, timeout=30) as client:
+    check(proxy and proxy == os.environ["https_proxy"])
+    check(not bypasses_inspection(url, urllib.request.getproxies_environment().get("no", "")))
+    # Use the replica's proxy mounts like the upstream pool. An explicit proxy
+    # would ignore NO_PROXY. Refuse the default (direct) transport before any I/O.
+    with httpx.Client(trust_env=True, verify=ssl.create_default_context(), follow_redirects=False, timeout=30) as client:
+        check(client._transport_for_url(httpx.URL(url)) is not client._transport)
         if action == "check":
             probe(client, url)
         else:
