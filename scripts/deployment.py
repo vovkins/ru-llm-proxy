@@ -14,10 +14,10 @@ import sys
 import time
 from contextlib import suppress
 from urllib.parse import urlsplit
-from urllib.request import proxy_bypass_environment
 from decimal import Decimal
 from pathlib import Path
 
+from dmz_probe import bypasses_inspection
 from setup_codex_lb import update_env_value
 from node_config import NodeConfigurationError, load_node_configuration
 import node_bundle
@@ -117,11 +117,7 @@ def check_remote_url(url, proxy, bypass):
             candidate = ipaddress.IPv4Address(ipv4[1])
             if str(candidate) == ipv4[1] and not (candidate.is_unspecified or candidate.is_multicast):
                 address = candidate
-    if address is not None:
-        authority = f"{address}:2455"
-    elif dns and len(dns[1]) <= 253:
-        authority = f"{dns[1]}:443"
-    else:
+    if address is None and not (dns and len(dns[1]) <= 253):
         raise DeploymentError("CODEX_LB_BASE_URL: ожидается https://fqdn/v1 или https://IPv4:2455/v1")
     try:
         endpoint = urlsplit(proxy)
@@ -132,13 +128,8 @@ def check_remote_url(url, proxy, bypass):
         valid = False
     if not valid:
         raise DeploymentError("Для remote требуется HTTPS_PROXY")
-    for rule in map(str.strip, bypass.split(",")):
-        if "*" in rule or proxy_bypass_environment(authority, {"no": rule}):
-            raise DeploymentError("NO_PROXY не должен исключать адрес codex-lb")
-        if address is not None and "/" in rule:
-            with suppress(ValueError):
-                if address in ipaddress.IPv4Network(rule, strict=False):
-                    raise DeploymentError("NO_PROXY не должен исключать адрес codex-lb")
+    if bypasses_inspection(url, bypass):
+        raise DeploymentError("NO_PROXY не должен исключать адрес codex-lb")
 
 
 class Context:

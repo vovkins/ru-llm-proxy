@@ -138,15 +138,69 @@ def test_buffered_events_cannot_pass_admission():
         dmz_probe.probe(client, "https://test/v1")
 
 
-def test_remote_probe_refuses_no_proxy_for_ipv4_api_port(monkeypatch):
-    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:3128")
-    monkeypatch.setenv("https_proxy", "http://proxy:3128")
-    monkeypatch.setenv("no_proxy", "192.0.2.40:2455")
-    httpx = Mock()
+@pytest.mark.parametrize("origin,rule", [
+    ("192.0.2.40:2455", "192.0.2.40:2455"),
+    ("192.0.2.40:2455", "db, https://192.0.2.40:2455 ,redis"),
+    ("192.0.2.40:2455", "https://192.0.2.40:443"),
+    ("192.0.2.40:2455", "all://192.0.2.40"),
+    ("192.0.2.40:2455", "192.0.2.0/24"),
+    ("pool.example.org", "https://POOL.example.org/v1"),
+    ("pool.example.org:443", "all://pool.example.org:443"),
+    ("pool.example.org", ".example.org"),
+    ("pool.example.org", "https://"),
+    ("pool.example.org", "https://pool.example.org:bad"),
+])
+def test_remote_probe_and_operator_reject_bypass_before_io(monkeypatch, origin, rule):
+    from deployment import DeploymentError
+
+    url, proxy = f"https://{origin}/v1", "http://proxy:3128"
+    with pytest.raises(DeploymentError, match="NO_PROXY"):
+        primary.check_remote_url(url, proxy, rule)
+    monkeypatch.setenv("HTTPS_PROXY", proxy)
+    monkeypatch.setenv("https_proxy", proxy)
+    monkeypatch.setenv("no_proxy", rule)
+    httpx = MagicMock()
     monkeypatch.setitem(sys.modules, "httpx", httpx)
     with pytest.raises(ValueError, match="mismatch"):
-        dmz_probe.remote("check", "https://192.0.2.40:2455/v1")
+        dmz_probe.remote("check", url)
     httpx.Client.assert_not_called()
+
+
+@pytest.mark.parametrize("origin,rule", [
+    ("192.0.2.40:2455", "localhost,127.0.0.1,db,redis,presidio-analyzer,litellm,nginx,codex-lb,codex-lb-db"),
+    ("192.0.2.40:2455", "192.0.2.40:443,192.0.3.0/24,https://192.0.2.41:2455"),
+    ("192.0.2.40:2455", "http://192.0.2.40:2455,all://192.0.2.40:8080"),
+    ("pool.example.org", "https://other.example.org,all://pool.example.org:2455,192.0.2.0/24"),
+])
+def test_remote_allows_unrelated_exclusions(monkeypatch, origin, rule):
+    url, proxy = f"https://{origin}/v1", "http://proxy:3128"
+    primary.check_remote_url(url, proxy, rule)
+    monkeypatch.setenv("HTTPS_PROXY", proxy)
+    monkeypatch.setenv("https_proxy", proxy)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", rule)
+    httpx = MagicMock()
+    monkeypatch.setitem(sys.modules, "httpx", httpx)
+    monkeypatch.setattr(dmz_probe, "probe", Mock())
+    dmz_probe.remote("check", url)
+    assert "proxy" not in httpx.Client.call_args.kwargs
+    assert httpx.Client.call_args.kwargs["trust_env"] is True
+    dmz_probe.probe.assert_called_once_with(httpx.Client.return_value.__enter__.return_value, url)
+
+
+@pytest.mark.parametrize("action", ["check", "catalog"])
+def test_probe_rejects_direct_transport_even_if_no_proxy_looks_safe(monkeypatch, action):
+    for key in ("HTTPS_PROXY", "https_proxy"):
+        monkeypatch.setenv(key, "http://proxy:3128")
+    monkeypatch.setenv("no_proxy", "localhost")
+    httpx = MagicMock()
+    client = httpx.Client.return_value.__enter__.return_value
+    client._transport_for_url.return_value = client._transport
+    monkeypatch.setitem(sys.modules, "httpx", httpx)
+    with pytest.raises(ValueError, match="mismatch"):
+        dmz_probe.remote(action, "https://192.0.2.40:2455/v1")
+    client.get.assert_not_called()
+    client.post.assert_not_called()
 
 
 def test_journal_is_bound_to_the_local_project(tmp_path, monkeypatch):
