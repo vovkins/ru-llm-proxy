@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from decimal import Decimal
 from pathlib import Path
 
-from dmz_probe import bypasses_inspection
+from dmz_probe import DMZ_FQDN, bypasses_inspection
 from setup_codex_lb import update_env_value
 from node_config import NodeConfigurationError, load_node_configuration
 import node_bundle
@@ -40,6 +40,10 @@ RESOURCE_KEYS |= COUNT_KEYS
 
 class DeploymentError(RuntimeError):
     pass
+
+
+class RemoteConfigError(DeploymentError):
+    """Fixed diagnostics safe to show without printing URL or proxy credentials."""
 
 
 def setting(path: Path, key: str, default: str = "") -> str:
@@ -107,9 +111,8 @@ def resources(path: Path) -> dict[str, str]:
 
 
 def check_remote_url(url, proxy, bypass):
-    # Only the two supported DMZ origins; no userinfo, query or path normalization.
-    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-    dns = re.fullmatch(rf"https://((?:{label}\.)+[a-z][a-z0-9-]{{0,61}}[a-z0-9])(?::443)?/v1", url)
+    # No userinfo, query or path normalization.
+    dns = re.fullmatch(rf"https://({DMZ_FQDN})(?::443|:2455)?/v1", url)
     ipv4 = re.fullmatch(r"https://([0-9]{1,3}(?:\.[0-9]{1,3}){3}):2455/v1", url)
     address = None
     if ipv4:
@@ -118,7 +121,7 @@ def check_remote_url(url, proxy, bypass):
             if str(candidate) == ipv4[1] and not (candidate.is_unspecified or candidate.is_multicast):
                 address = candidate
     if address is None and not (dns and len(dns[1]) <= 253):
-        raise DeploymentError("CODEX_LB_BASE_URL: ожидается https://fqdn/v1 или https://IPv4:2455/v1")
+        raise RemoteConfigError("CODEX_LB_BASE_URL: ожидается https://fqdn/v1, https://fqdn:2455/v1 или https://IPv4:2455/v1")
     try:
         endpoint = urlsplit(proxy)
         valid = (endpoint.scheme in {"http", "https"} and endpoint.hostname
@@ -127,9 +130,9 @@ def check_remote_url(url, proxy, bypass):
     except ValueError:
         valid = False
     if not valid:
-        raise DeploymentError("Для remote требуется HTTPS_PROXY")
+        raise RemoteConfigError("Для remote требуется HTTPS_PROXY")
     if bypasses_inspection(url, bypass):
-        raise DeploymentError("NO_PROXY не должен исключать адрес codex-lb")
+        raise RemoteConfigError("NO_PROXY не должен исключать адрес codex-lb")
 
 
 class Context:

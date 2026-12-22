@@ -113,8 +113,9 @@ def inspector(bridge, cert, key, destination=("127.0.0.1", 443), *, authority=HO
 
 
 if __name__ == "__main__":
-    ipv4 = sys.argv[1:] == ["ipv4"]
+    mode = sys.argv[1] if len(sys.argv) > 1 else "default"
+    host = IPV4 if mode == "ipv4" else HOST
     # Inside the isolated network connect directly to the published port's target.
-    with inspector("0.0.0.0", "/tls/lab.crt", "/tls/lab.key", (IPV4 if ipv4 else "gateway", 8443),
-                   authority=IPV4 + ":2455" if ipv4 else HOST + ":443", origin_ca="/tls/server.crt"):
+    with inspector("0.0.0.0", "/tls/lab.crt", "/tls/lab.key", ("gateway" if mode == "default" else host, 8443),
+                   authority=host + (":443" if mode == "default" else ":2455"), origin_ca="/tls/server.crt"):
         threading.Event().wait()

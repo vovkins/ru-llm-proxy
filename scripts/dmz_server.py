@@ -13,6 +13,7 @@ from pathlib import Path
 
 from dmz_common import (DB, POOL, ROOT, STATE, VERSION, Journal, Stack, confirm, parameters,
                         private_dir, require, run, write)
+from dmz_probe import DMZ_FQDN
 from dmz_transfer import export_pool, restore_pool
 
 IMAGES = {"DMZ_POOL_ID": "dmz-codex-lb:" + VERSION, "DMZ_POSTGRES_ID": "dmz-postgres:16",
@@ -36,10 +37,8 @@ def render(config, probe):
         host = config[f"DMZ_{role}_HOST"]
         ip = ipaddress.IPv4Address(config[f"DMZ_{role}_BIND_IP"])
         require(not (ip.is_unspecified or ip.is_multicast), "Укажите конкретный адрес интерфейса")
-        if single_ip:
-            require(host == str(ip), "На порту 2455 укажите IPv4 интерфейса вместо FQDN")
-        else:
-            require(re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z][a-z0-9-]+", host), "Проверьте FQDN")
+        if not (single_ip and host == str(ip)):
+            require(len(host) <= 253 and re.fullmatch(DMZ_FQDN, host), f"Проверьте DMZ_{role}_HOST: нужен FQDN")
     if single_ip:
         require(config["DMZ_API_BIND_IP"] == config["DMZ_ADMIN_BIND_IP"],
                 "Для схемы с портом 2455 укажите один IPv4 для API и управления")
@@ -65,11 +64,14 @@ def check_tls(config):
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(config["DMZ_TLS_CERT_FILE"], config["DMZ_TLS_KEY_FILE"], password="")
     client = ssl.create_default_context(cafile=config["DMZ_CA_FILE"])
+    if ssl.HAS_NEVER_CHECK_COMMON_NAME:
+        client.hostname_checks_common_name = False
     # In-memory handshakes check both endpoint identities and the chain without binding any port.
     for role in ("API", "ADMIN"):
         a, b, c, d = [ssl.MemoryBIO() for _ in range(4)]
         peer = server.wrap_bio(a, b, server_side=True)
-        caller = client.wrap_bio(c, d, server_hostname=config[f"DMZ_{role}_HOST"])
+        host = config[f"DMZ_{role}_HOST"]
+        caller = client.wrap_bio(c, d, server_hostname=host)
         for _ in range(8):
             try:
                 caller.do_handshake()
@@ -83,6 +85,12 @@ def check_tls(config):
             c.write(b.read())
         else:
             require(False, "Не удалось проверить TLS")
+        # Some Python 3.9 builds cannot disable CN fallback. TLS still checks the name.
+        if not ssl.HAS_NEVER_CHECK_COMMON_NAME:
+            required = "DNS" if re.fullmatch(DMZ_FQDN, host) else "IP Address"
+            names = caller.getpeercert().get("subjectAltName", ())
+            if not any(kind == required for kind, _ in names):
+                raise ssl.SSLCertVerificationError(f"DMZ_{role}_HOST requires a {required} SAN")
 
 
 class Server(Stack):

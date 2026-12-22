@@ -42,7 +42,8 @@ C недоступен GPT, не переключайте его на прямо
 4. Из разрешённого источника установите Docker Engine с Compose 2.24+,
    GNU Make, Bash, Python 3.9+ со стандартной библиотекой и coreutils.
    Для выпуска и проверки сертификата на C нужен OpenSSL с поддержкой
-   `req -addext` и `verify -verify_ip`. Проверьте `openssl version`.
+   `req -addext` и `verify -verify_hostname` (для IPv4: `verify -verify_ip`).
+   Проверьте `openssl version`.
    Например, для Debian с подготовленными внутренними репозиториями Docker
    и ОС: `apt install docker-ce docker-ce-cli containerd.io docker-compose-plugin make bash python3 coreutils openssl`.
    Проверьте `docker info`, `docker compose version`, `make --version`,
@@ -74,9 +75,26 @@ GPT не работает.
 настройки B для этой схемы не нужно.
 
 По умолчанию API и панель используют разные IP и DNS-имена на порту 443;
-сертификат C должен покрывать оба имени. Для одного IPv4 замените значения
-в шаблоне `.env.dmz` на C и раскомментируйте порт. Пример для адреса
-`192.0.2.40` (подставьте фактический адрес интерфейса C):
+сертификат C должен покрывать оба имени. Для одного IPv4 API слушает 2455,
+панель — 443. Подставьте фактический адрес интерфейса C вместо `192.0.2.40`.
+
+**С DNS-именами.** На A и C нужна версия с поддержкой FQDN на порту 2455:
+в v0.8.2 этот вариант ещё недоступен. Проверьте через DNS имя API на Squid
+и имя панели на бастионе: оба должны указывать на один IPv4 C. Сертификат C
+должен покрывать оба имени в DNS SAN. На C в `.env.dmz`:
+
+```dotenv
+DMZ_API_HOST=codex-dmz.example.org
+DMZ_API_BIND_IP=192.0.2.40
+DMZ_API_PORT=2455
+DMZ_ADMIN_HOST=admin-dmz.example.org
+DMZ_ADMIN_BIND_IP=192.0.2.40
+```
+
+На A в `.env.dmz-target` укажите `CODEX_LB_BASE_URL=https://codex-dmz.example.org:2455/v1`.
+Панель с бастиона: `https://admin-dmz.example.org/`.
+
+**Без DNS-имён.** На C в `.env.dmz`:
 
 ```dotenv
 DMZ_API_HOST=192.0.2.40
@@ -87,14 +105,44 @@ DMZ_ADMIN_BIND_IP=192.0.2.40
 ```
 
 На A в `.env.dmz-target` укажите `CODEX_LB_BASE_URL=https://192.0.2.40:2455/v1`.
-Панель открывайте с бастиона по `https://192.0.2.40/` (порт 443). Оба входа
-работают только по HTTPS. Укажите **фактические** адреса источников после NAT
+Панель открывайте с бастиона по `https://192.0.2.40/` (порт 443).
+
+В обоих вариантах входы работают только по HTTPS.
+Укажите **фактические** адреса источников после NAT
 в `DMZ_ALLOWED_PROXY_IPS` и `DMZ_ALLOWED_ADMIN_IPS`. Не давайте Squid доступ
 к панели, а бастиону к API.
 
-Если корпоративный УЦ недоступен, на C можно создать самоподписанный сертификат
-сроком на 3650 дней. В каталоге оператора, где ещё нет `server.crt` и
-`server.key`, подставьте реальный IPv4 и выполните:
+### Сертификат C
+
+Для каждого входа проверяется `subjectAltName` (SAN). Одного совпадения
+`Common Name` (CN) недостаточно. Для уже выданного сертификата выполните
+`openssl x509 -in server.crt -noout -ext subjectAltName`. Сверьте DNS-имена
+или IP-адрес с `DMZ_API_HOST` и `DMZ_ADMIN_HOST`. Если сертификат подходит,
+перевыпускать его не нужно.
+
+Если корпоративный УЦ недоступен, выберите **один** пример ниже.
+Выполняйте команды на C в каталоге оператора, где ещё нет `server.crt`
+и `server.key`. Не заменяйте действующий ключ при проверке.
+
+**Два DNS-имени.** Подставьте значения `DMZ_API_HOST` и `DMZ_ADMIN_HOST`
+из `.env.dmz` без схемы и портов. Обе проверки должны вернуть `server.crt: OK`.
+
+```bash
+API_HOST=codex-dmz.example.org
+ADMIN_HOST=admin-dmz.example.org
+umask 077
+openssl req -x509 -newkey rsa:3072 -sha256 -days 3650 -nodes \
+  -subj "/CN=${API_HOST}" \
+  -addext "subjectAltName=DNS:${API_HOST},DNS:${ADMIN_HOST}" \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
+  -addext "extendedKeyUsage=serverAuth" \
+  -keyout server.key -out server.crt
+openssl verify -purpose sslserver -verify_hostname "$API_HOST" -CAfile server.crt server.crt
+openssl verify -purpose sslserver -verify_hostname "$ADMIN_HOST" -CAfile server.crt server.crt
+```
+
+**Без DNS-имён.** Подставьте фактический IPv4 C. Нужен SAN типа IP:
 
 ```bash
 IP_C=192.0.2.40
@@ -109,18 +157,19 @@ openssl req -x509 -newkey rsa:3072 -sha256 -days 3650 -nodes \
 openssl verify -purpose sslserver -verify_ip "$IP_C" -CAfile server.crt server.crt
 ```
 
-Укажите абсолютный путь к `server.crt` в `DMZ_TLS_CERT_FILE` и `DMZ_CA_FILE`,
-а путь к `server.key` — в `DMZ_TLS_KEY_FILE`. Закрытый ключ остаётся на C.
+Для самоподписанного сертификата укажите абсолютный путь к `server.crt`
+в `DMZ_TLS_CERT_FILE` и `DMZ_CA_FILE`, а путь к `server.key` в `DMZ_TLS_KEY_FILE`.
+Закрытый ключ остаётся на C.
 
 **До переноса проверьте три соединения:**
 
 | Соединение | Что проверить |
 | --- | --- |
-| Squid/KWTS → C | Разрешён `CONNECT <IPv4-C>:2455` для A (включая ограничения `SSL_ports`), действует инспекция, а не сквозной туннель. Инспектор доверяет именно сертификату C. Для самоподписанного передайте ему только `server.crt`. |
-| LiteLLM → инспектор | Обе реплики на A доверяют [УЦ инспектора](air-gapped.md). Предъявляемый им сертификат при перешифровании содержит IPv4 C в SAN **типа IP**, как и сертификат C. Одного CN или SAN типа DNS недостаточно. Политика инспекции должна работать без DNS-имени в SNI. |
+| Squid/KWTS → C | Разрешён `CONNECT <DMZ_API_HOST>:2455` для A (при двух IP порт 443), в том числе в `SSL_ports`. Действует инспекция, а не сквозной туннель. Инспектор доверяет сертификату C. Для самоподписанного передайте ему только `server.crt`. |
+| LiteLLM → инспектор | Обе реплики на A доверяют [УЦ инспектора](air-gapped.md). При перешифровании сертификат должен содержать DNS SAN для имени API либо IP SAN для URL с IPv4. Для IPv4 инспекция должна работать без DNS-имени в SNI. |
 | Бастион → панель | Браузер администратора доверяет сертификату C (`server.crt` для самоподписанного). Проверяйте вход в панель после запуска пула, а не на временном ответчике. |
 
-Если инспектор не поддерживает такое доверие или не выдаёт корректный IP SAN,
+Если инспектор не поддерживает такое доверие или не выдаёт корректный SAN,
 оставьте пул на A. Не отключайте проверку TLS и не добавляйте исключение
 из инспекции. Для проверки через обе реплики используйте
 [`CHECK_ONLY=1`](#перенос) до остановки рабочего пула.
@@ -199,7 +248,7 @@ chmod 600 .env.dmz-target
 ```
 
 В [файле назначения](../deploy/dmz-target.env.example) задайте адрес
-`https://имя-API-C/v1` (DNS-имя в ASCII) или `https://<IPv4-C>:2455/v1`
+`https://имя-API-C/v1` (DNS-имя в ASCII) либо `https://имя-API-C:2455/v1` или `https://<IPv4-C>:2455/v1`
 для схемы с одним IPv4, а также местный
 каталог переноса. На каждом узле используйте отдельный пустой каталог
 вне Git, владелец оператор, права `0700`. Сверьте действующий `HTTPS_PROXY`

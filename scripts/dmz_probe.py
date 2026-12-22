@@ -12,6 +12,10 @@ import urllib.parse
 import urllib.request
 
 
+DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+DMZ_FQDN = rf"(?:{DNS_LABEL}\.)+[a-z][a-z0-9-]{{0,61}}[a-z0-9]"
+
+
 def check(condition):
     if not condition:
         raise ValueError("DMZ response mismatch")

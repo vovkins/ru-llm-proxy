@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 
 import litellm_pool
-from deployment import Context, check_remote_url, setting
+from deployment import Context, RemoteConfigError, check_remote_url, setting
 from dmz_common import (DB, POOL, ROOT, STATE, Journal, Stack, Stop, confirm, parameters,
                         private_dir, require, run)
 from dmz_transfer import export_pool, restore_pool
@@ -122,7 +122,10 @@ class Primary(Stack):
 
     def test_route(self, action):
         cfg = self.ctx.model["services"]["litellm"]["environment"]
-        check_remote_url(self.url, cfg["HTTPS_PROXY"], cfg["NO_PROXY"])
+        try:
+            check_remote_url(self.url, cfg["HTTPS_PROXY"], cfg["NO_PROXY"])
+        except RemoteConfigError as exc:
+            raise Stop(str(exc)) from exc
         code = (ROOT / "scripts/dmz_probe.py").read_bytes()
         for index, replica in enumerate(self.replicas(), start=1):
             print(f"LiteLLM {index}: {action}", flush=True)
