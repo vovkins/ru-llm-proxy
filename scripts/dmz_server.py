@@ -13,6 +13,7 @@ from pathlib import Path
 
 from dmz_common import (DB, POOL, ROOT, STATE, VERSION, Journal, Stack, confirm, parameters,
                         private_dir, require, run, write)
+from dmz_probe import DMZ_FQDN
 from dmz_transfer import export_pool, restore_pool
 
 IMAGES = {"DMZ_POOL_ID": "dmz-codex-lb:" + VERSION, "DMZ_POSTGRES_ID": "dmz-postgres:16",
@@ -36,10 +37,8 @@ def render(config, probe):
         host = config[f"DMZ_{role}_HOST"]
         ip = ipaddress.IPv4Address(config[f"DMZ_{role}_BIND_IP"])
         require(not (ip.is_unspecified or ip.is_multicast), "Укажите конкретный адрес интерфейса")
-        if single_ip:
-            require(host == str(ip), "На порту 2455 укажите IPv4 интерфейса вместо FQDN")
-        else:
-            require(re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z][a-z0-9-]+", host), "Проверьте FQDN")
+        if not (single_ip and host == str(ip)):
+            require(len(host) <= 253 and re.fullmatch(DMZ_FQDN, host), f"Проверьте DMZ_{role}_HOST: нужен FQDN")
     if single_ip:
         require(config["DMZ_API_BIND_IP"] == config["DMZ_ADMIN_BIND_IP"],
                 "Для схемы с портом 2455 укажите один IPv4 для API и управления")

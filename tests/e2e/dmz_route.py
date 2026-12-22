@@ -43,9 +43,10 @@ def certificate(folder, name, san):
     return cert, key
 
 
-def prepare(folder, project, ipv4):
+def prepare(folder, project, mode):
     from dmz_server import check_tls, render
-    authority = IPV4 + ":2455" if ipv4 else HOST
+    ipv4 = mode == "ipv4"
+    authority = (IPV4 if ipv4 else HOST) + (":2455" if mode != "default" else "")
     cert, key = certificate(folder, "lab", "IP:" + IPV4 if ipv4 else "DNS:" + HOST)
     origin, origin_key = certificate(folder, "server", "IP:" + IPV4 if ipv4 else
                                      f"DNS:{HOST},DNS:admin.example.test,DNS:gateway")
@@ -55,7 +56,9 @@ def prepare(folder, project, ipv4):
                DMZ_ALLOWED_ADMIN_IPS="192.0.2.4/32", DMZ_TLS_CERT_FILE=origin,
                DMZ_TLS_KEY_FILE=origin_key, DMZ_CA_FILE=origin)
     if ipv4:
-        tls.update(DMZ_API_HOST=IPV4, DMZ_ADMIN_HOST=IPV4, DMZ_API_BIND_IP=IPV4, DMZ_ADMIN_BIND_IP=IPV4,
+        tls.update(DMZ_API_HOST=IPV4, DMZ_ADMIN_HOST=IPV4)
+    if mode != "default":
+        tls.update(DMZ_API_BIND_IP=IPV4, DMZ_ADMIN_BIND_IP=IPV4,
                    DMZ_API_PORT="2455", DMZ_ALLOWED_PROXY_IPS="192.0.2.5", DMZ_ALLOWED_ADMIN_IPS="192.0.2.6")
     check_tls(tls)
     conf = folder / "gateway.conf"
@@ -99,11 +102,13 @@ def prepare(folder, project, ipv4):
     services["inspection"]["user"] = "0:0"
     services["codex-lb"]["entrypoint"] = ["python", "-B", "/lab/dmz_route.py", "pool"]
     networks = {"inside": {"internal": True}, "outside": {"internal": True}}
-    if ipv4:
+    if mode != "default":
         # Keep the fixed gateway and ACL identities outside Docker's dynamic range.
         networks["outside"]["ipam"] = {"config": [{"subnet": "192.0.2.0/24", "ip_range": "192.0.2.128/25"}]}
         services["gateway"]["networks"] = {"outside": {"ipv4_address": IPV4}}
-        services["inspection"]["entrypoint"].append("ipv4")
+        if not ipv4:
+            services["gateway"]["networks"]["outside"]["aliases"] = [HOST, tls["DMZ_ADMIN_HOST"]]
+        services["inspection"]["entrypoint"].append(mode)
         services["inspection"]["networks"] = {"inside": {}, "outside": {"ipv4_address": tls["DMZ_ALLOWED_PROXY_IPS"]}}
         services["bastion"] = dict(image=services["inspection"]["image"], entrypoint=["sleep", "1800"],
             networks={"outside": {"ipv4_address": tls["DMZ_ALLOWED_ADMIN_IPS"]}}, volumes=[trust, f"{HERE}:/lab:ro"])
@@ -115,10 +120,10 @@ def prepare(folder, project, ipv4):
     return dict(services=services, networks=networks, volumes={"pgdata": {}})
 
 
-def exercise(folder, ipv4):
+def exercise(folder, mode):
     project = "dmz-route-" + secrets.token_hex(5)
     config = folder / "compose.json"
-    model = prepare(folder, project, ipv4)
+    model = prepare(folder, project, mode)
     lite = model["services"]["litellm"]
     remote = lite["environment"]["CODEX_LB_BASE_URL"]
     print("Testing origin:", remote, flush=True)
@@ -138,9 +143,9 @@ def exercise(folder, ipv4):
     up = ["up", "--no-build", "--pull", "never", "-d", "--wait", "--wait-timeout", "180"]
     try:
         compose(*up, "db", "redis", "nginx", "presidio-analyzer", "inspection", "gateway", "codex-lb",
-                *(["probe", "bastion"] if ipv4 else []))
+                *(["probe", "bastion"] if mode != "default" else []))
         probe = (ROOT / "scripts/dmz_probe.py").read_text()
-        if ipv4:
+        if mode != "default":
             compose("run", "--rm", "--no-deps", "--pull", "never", "-T", "--entrypoint", "python",
                     "litellm", "-", "check", remote, stdin=probe)
             compose("stop", "probe")
@@ -148,7 +153,7 @@ def exercise(folder, ipv4):
             config.write_text(json.dumps(model))
             compose(*up, "gateway")
             for role in ("inspection", "bastion"):
-                compose("exec", "-T", role, "python", "-B", "/lab/dmz_route.py", "acl", role)
+                compose("exec", "-T", role, "python", "-B", "/lab/dmz_route.py", "acl", role, mode)
         # Same model, proxy settings and backend. Only the pool route changes.
         lite["environment"]["CODEX_LB_BASE_URL"] = "http://codex-lb:2455/v1"
         lite["networks"].append("outside")
@@ -192,18 +197,19 @@ print("OK: inspection offline")
         compose("down", "--volumes", "--timeout", "3")
 
 
-def check_acl(role):
+def check_acl(role, mode):
     import ssl
     import httpx
     # Probe the internal targets of the two published ports with the external Host headers.
     with httpx.Client(verify=ssl.create_default_context(cafile="/tls/server.crt"), trust_env=False) as client:
-        api, panel = f"https://{IPV4}:8443", f"https://{IPV4}:9443"
-        headers = {"Host": IPV4 + ":2455", "Authorization": "Bearer synthetic-pool-key"}
+        host, admin = (IPV4, IPV4) if mode == "ipv4" else (HOST, "admin.example.test")
+        api, panel = f"https://{host}:8443", f"https://{admin}:9443"
+        headers = {"Host": host + ":2455", "Authorization": "Bearer synthetic-pool-key"}
         assert client.get(api + "/v1/models", headers=headers).status_code == (200 if role == "inspection" else 403)
         assert client.get(api + "/health", headers=headers).status_code == 404
-        assert client.get(panel + "/health", headers={"Host": IPV4}).status_code == (200 if role == "bastion" else 403)
-        assert client.get(panel + "/v1/models", headers={"Host": IPV4}).status_code == 404
-    print("OK: IPv4 ACL", role)
+        assert client.get(panel + "/health", headers={"Host": admin}).status_code == (200 if role == "bastion" else 403)
+        assert client.get(panel + "/v1/models", headers={"Host": admin}).status_code == 404
+    print("OK: ACL", mode, role)
 
 
 def check_client(case, remote):
@@ -341,12 +347,12 @@ def check_client(case, remote):
 
 if __name__ == "__main__":
     if len(sys.argv) == 1:
-        for ipv4 in (False, True):
+        for mode in ("default", "ipv4", "fqdn-2455"):
             with tempfile.TemporaryDirectory(prefix="dmz-route-") as temp:
-                exercise(Path(temp), ipv4)
+                exercise(Path(temp), mode)
     elif sys.argv[1] == "pool":
         pool()
     elif sys.argv[1] == "acl":
-        check_acl(sys.argv[2])
+        check_acl(sys.argv[2], sys.argv[3])
     else:
         check_client(sys.argv[1], sys.argv[2])
