@@ -64,11 +64,14 @@ def check_tls(config):
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(config["DMZ_TLS_CERT_FILE"], config["DMZ_TLS_KEY_FILE"], password="")
     client = ssl.create_default_context(cafile=config["DMZ_CA_FILE"])
+    if ssl.HAS_NEVER_CHECK_COMMON_NAME:
+        client.hostname_checks_common_name = False
     # In-memory handshakes check both endpoint identities and the chain without binding any port.
     for role in ("API", "ADMIN"):
         a, b, c, d = [ssl.MemoryBIO() for _ in range(4)]
         peer = server.wrap_bio(a, b, server_side=True)
-        caller = client.wrap_bio(c, d, server_hostname=config[f"DMZ_{role}_HOST"])
+        host = config[f"DMZ_{role}_HOST"]
+        caller = client.wrap_bio(c, d, server_hostname=host)
         for _ in range(8):
             try:
                 caller.do_handshake()
@@ -82,6 +85,12 @@ def check_tls(config):
             c.write(b.read())
         else:
             require(False, "Не удалось проверить TLS")
+        # Some Python 3.9 builds cannot disable CN fallback. TLS still checks the name.
+        if not ssl.HAS_NEVER_CHECK_COMMON_NAME:
+            required = "DNS" if re.fullmatch(DMZ_FQDN, host) else "IP Address"
+            names = caller.getpeercert().get("subjectAltName", ())
+            if not any(kind == required for kind, _ in names):
+                raise ssl.SSLCertVerificationError(f"DMZ_{role}_HOST requires a {required} SAN")
 
 
 class Server(Stack):

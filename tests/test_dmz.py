@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -97,29 +98,52 @@ def test_single_ip_requires_both_hosts_on_the_same_ipv4_and_separate_ports(key, 
         server.render({**single_ip_config(), key: value}, False)
 
 
+def certificate_config(tmp_path, api, admin, san, cn):
+    cert, key = tmp_path / "server.crt", tmp_path / "server.key"
+    extensions = ["-addext", f"subjectAltName={san}"] if san else []
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", f"/CN={cn}", *extensions,
+                    "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", str(key),
+                    "-out", str(cert)], check=True, capture_output=True)
+    return {**single_ip_config(), "DMZ_API_HOST": api, "DMZ_ADMIN_HOST": admin,
+            "DMZ_TLS_CERT_FILE": str(cert), "DMZ_TLS_KEY_FILE": str(key),
+            "DMZ_CA_FILE": str(cert)}
+
+
 @pytest.mark.skipif(shutil.which("openssl") is None, reason="OpenSSL CLI not installed")
 @pytest.mark.parametrize("api,admin,san", [
     ("192.0.2.40", "192.0.2.40", "IP:192.0.2.40"),
     ("pool.example.org", "admin.example.org", "DNS:pool.example.org,DNS:admin.example.org"),
+    ("pool.example.org", "admin.example.org", "DNS:*.example.org"),
 ])
 def test_single_ip_certificate_and_gateway(tmp_path, api, admin, san):
-    cert, key = tmp_path / "server.crt", tmp_path / "server.key"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", f"/CN={api}", "-addext", f"subjectAltName={san}",
-                    "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", str(key),
-                    "-out", str(cert)], check=True, capture_output=True)
-    config = {**single_ip_config(), "DMZ_API_HOST": api, "DMZ_ADMIN_HOST": admin,
-              "DMZ_TLS_CERT_FILE": str(cert), "DMZ_TLS_KEY_FILE": str(key),
-              "DMZ_CA_FILE": str(cert)}
+    config = certificate_config(tmp_path, api, admin, san, cn="unused.invalid")
     server.check_tls(config)
     gateway = server.render(config, False)
     front, panel = gateway.split("listen 9443")
     assert f"if ($host != {api})" in front
     assert f"if ($host != {admin})" in panel
-    with pytest.raises(ValueError):
+    with pytest.raises(ssl.SSLCertVerificationError):
         server.check_tls({**config, "DMZ_API_HOST": "192.0.2.41"})
-    with pytest.raises(ValueError):
-        server.check_tls({**config, "DMZ_ADMIN_HOST": "wrong.example.org"})
+    with pytest.raises(ssl.SSLCertVerificationError):
+        server.check_tls({**config, "DMZ_ADMIN_HOST": "wrong.invalid"})
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="OpenSSL CLI not installed")
+@pytest.mark.parametrize("san", [None, "IP:192.0.2.40", "DNS:pool.example.org", "DNS:admin.example.org"])
+def test_both_dns_names_require_san_even_when_common_name_matches(tmp_path, san):
+    config = certificate_config(tmp_path, "pool.example.org", "admin.example.org", san, cn="*.example.org")
+    with pytest.raises(ssl.SSLCertVerificationError):
+        server.check_tls(config)
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="OpenSSL CLI not installed")
+def test_certificate_without_common_name_switch(tmp_path, monkeypatch):
+    monkeypatch.setattr(ssl, "HAS_NEVER_CHECK_COMMON_NAME", False)
+    config = certificate_config(tmp_path, "192.0.2.40", "192.0.2.40", "IP:192.0.2.40", cn="*.example.org")
+    server.check_tls(config)
+    with pytest.raises(ssl.SSLCertVerificationError):
+        server.check_tls({**config, "DMZ_ADMIN_HOST": "admin.example.org"})
 
 
 def test_route_error_explains_allowed_ports_without_printing_secrets():
