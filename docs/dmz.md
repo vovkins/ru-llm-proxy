@@ -388,9 +388,12 @@ Nginx C не повторяет отправку, но если LiteLLM ещё �
 и `.env.dmz`.
 
 1. Закройте клиентский вход и остановите пул на C: `make dmz ACTION=stop`.
-2. Снимите согласованный дамп БД `codex_lb` и копию тома `codex-lb-data` по
-   [инструкции резервного копирования](codex-lb.md#резервное-копирование)
-   (используя `docker-compose.dmz.yml` и проект `ru-codex-dmz`).
+2. `ACTION=stop` останавливает и PostgreSQL. Для `pg_dump` временно запустите
+   только `codex-lb-db` с действующим набором Compose-файлов проекта
+   `ru-codex-dmz`. Оставьте `codex-lb` и Nginx остановленными, сохраните дамп
+   `codex_lb` и копию используемого тома `codex-lb-data` с `encryption.key`.
+   После дампа снова остановите PostgreSQL. Если пул переносили между узлами,
+   используйте действующие тома из `docker-compose.returned.yml`.
 3. Загрузите новый архив образа `docker image load -i dmz-images.tar`, обновите
    файлы поставки на C (сохранив `deploy/generated/dmz/` и `.env.dmz`) и
    пропишите новый `DMZ_POOL_ID` из `docker image inspect` в `.env.dmz`.
@@ -399,14 +402,23 @@ Nginx C не повторяет отправку, но если LiteLLM ещё �
    `Settings -> Routing -> Upstream stream transport` (переменная
    `CODEX_LB_UPSTREAM_STREAM_TRANSPORT` в `v1.25.0-beta.9` удалена), а также
    `make dmz ACTION=health` на A.
-5. Перед открытием трафика проверьте параллельные потоковые вызовы инструментов
-   через `/v1/chat/completions` и отсутствие `responsesapi.websocket_timing` в
-   SSE `/v1/responses`.
+5. Перед открытием трафика для `gpt-6.2-sol` проверьте весь клиентский поток
+   `/v1/chat/completions` через LiteLLM и подтвердите, что запрос пула прошёл
+   через `/v1/responses`. При `finish_reason: "tool_calls"` в предыдущих
+   чанках должны быть `delta.tool_calls` с ID, именем и собранными аргументами.
+   В публичном SSE `/v1/responses` проверьте отсутствие события
+   `responsesapi.websocket_timing`, нормальное завершение и совместимость с
+   OpenCode (событие `response.metadata` в официальном образе
+   `v1.25.0-beta.9` ещё проходит).
 
 **Откат на `1.24.0`.** Не запускайте `dmz-codex-lb:1.24.0` поверх мигрированной
 БД. Остановите новый контейнер `codex-lb`, восстановите дамп `codex_lb` и том
 `codex-lb-data` из резервной копии шага 2, верните прежние файлы поставки и
 `DMZ_POOL_ID`, затем выполните `make dmz ACTION=start` и проверьте подписки.
+
+Для переноса пула между A и C используйте один выпуск инструментов и образа на
+обоих узлах. `ACTION=rollback` переноса на A с `1.24.0` отвергнет архив,
+выгруженный на C с `v1.25.0-beta.9`.
 
 ## Остановка и возврат
 
