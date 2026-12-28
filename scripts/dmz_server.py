@@ -229,7 +229,8 @@ class Server(Stack):
         print("OK: to-a.dmz.tar SHA-256:", digest, "Перенесите на A, ACTION=rollback")
 
     def stop(self):
-        self.journal.expect("serving")
+        # A failed start can leave services running before the journal changes.
+        self.journal.expect("serving", "stopped")
         confirm("Доступ закрыт и все активные запросы завершены?")
         self.compose("stop", "nginx", POOL, DB)
         self.journal.save("stopped")

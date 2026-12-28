@@ -10,8 +10,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 OVERLAY_PATH = ROOT / "docker-compose.codex-lb.yml"
 CODEX_LB_IMAGE = (
-    "ghcr.io/soju06/codex-lb:1.24.0@"
-    "sha256:ba5598aaa70f7acf74a958139037604621ec2582a7fb5fe1e870f08bece807d6"
+    "ghcr.io/soju06/codex-lb:1.25.0-beta.9@"
+    "sha256:093344377e618acab906a36a4ed23d23e4b2f0fd2882e38df545b170d4278832"
 )
 POSTGRES_IMAGE = (
     "postgres:16-alpine@"
@@ -131,9 +131,7 @@ def test_existing_nginx_publishes_dashboard_while_codex_lb_publishes_metrics():
     assert app["environment"]["CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED"] == (
         "${CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED:-true}"
     )
-    assert app["environment"]["CODEX_LB_UPSTREAM_STREAM_TRANSPORT"] == (
-        "${CODEX_LB_UPSTREAM_STREAM_TRANSPORT:-auto}"
-    )
+    assert "CODEX_LB_UPSTREAM_STREAM_TRANSPORT" not in app["environment"]
     assert "1455" not in OVERLAY_PATH.read_text(encoding="utf-8")
     assert "BIND_ADDRESS" not in OVERLAY_PATH.read_text(encoding="utf-8")
 
@@ -223,7 +221,7 @@ def test_codex_lb_operator_environment_is_minimal_and_documented():
     assert "CODEX_LB_POSTGRES_PASSWORD=***" in env_example
     assert "CODEX_LB_API_KEY=***" in env_example
     assert "CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED=true" in env_example
-    assert "CODEX_LB_UPSTREAM_STREAM_TRANSPORT=auto" in env_example
+    assert "CODEX_LB_UPSTREAM_STREAM_TRANSPORT" not in env_example
     assert "CODEX_LB_PORT=" not in env_example
     assert "CODEX_LB_METRICS_PORT=" not in env_example
 
@@ -305,7 +303,7 @@ def test_codex_lb_runbook_covers_the_operational_contract():
         "codex-lb-data",
         "CODEX_LB_TELEMETRY_ENABLED=false",
         "CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED=false",
-        "CODEX_LB_UPSTREAM_STREAM_TRANSPORT=http",
+        "Settings -> Routing -> Upstream stream transport",
         "chatgpt.com:443",
         "auth.openai.com:443",
         "Порт обратного вызова `1455`",

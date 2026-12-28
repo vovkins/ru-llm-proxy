@@ -47,9 +47,10 @@
    HTTPS_PROXY=http://proxy.corp.example:3128
    NO_PROXY=localhost,127.0.0.1,db,redis,presidio-analyzer,ner-triton,litellm,nginx,codex-lb,codex-lb-db
 
-   # Используйте эти значения, если корпоративный прокси не поддерживает WebSocket.
+   # Используйте false, если корпоративный прокси не поддерживает WebSocket.
+   # В v1.25.0-beta.9 транспорт потока выбирается в панели codex-lb:
+   # Settings -> Routing -> Upstream stream transport (значение http).
    CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED=false
-   CODEX_LB_UPSTREAM_STREAM_TRANSPORT=http
 
    PIP_INDEX_URL=https://pypi.corp.example/simple
    PIP_TRUSTED_HOST=
@@ -62,10 +63,12 @@
    сервисов проекта: иначе обращения к Analyzer, Redis и PostgreSQL уйдут во
    внешний прокси.
 
-   В режиме local LiteLLM обращается к `codex-lb` по HTTP. Две настройки выше управляют
-   только участком `codex-lb` -> ChatGPT: они отключают преобразование HTTP-
-   запросов в WebSocket-сеанс и сохраняют потоковые ответы через HTTP/SSE.
-   Оставьте штатные `true` и `auto`, если WebSocket разрешён.
+   В режиме local LiteLLM обращается к `codex-lb` по HTTP. Параметр
+   `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED` и настройка транспорта в
+   панели `codex-lb` (`Settings -> Routing -> Upstream stream transport`)
+   управляют только участком `codex-lb` -> ChatGPT: они отключают
+   преобразование HTTP-запросов в WebSocket-сеанс и сохраняют потоковые ответы
+   через HTTP/SSE. Оставьте штатные `true` и `auto`, если WebSocket разрешён.
 
    `PIP_TRUSTED_HOST` отключает проверку TLS для указанного узла. Оставляйте его
    пустым, если внутреннее зеркало использует сертификат из согласованной

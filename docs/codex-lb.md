@@ -8,10 +8,22 @@
 Состав не меняет обычный запуск с GLM. Здесь описан вариант по умолчанию,
 `local`, с `docker-compose.codex-lb.yml`. Для отдельного сервера C используйте
 [инструкцию по переносу в DMZ](dmz.md), а не повторную настройку ключей.
-Сейчас закреплён стабильный официальный образ
-`v1.24.0`; локальных патчей LiteLLM или `codex-lb` нет. Производный образ
-добавляет только корпоративную цепочку доверия TLS, без изменения кода
-платформы.
+Сейчас закреплён официальный предварительный образ `v1.25.0-beta.9`.
+Производный образ добавляет только корпоративную цепочку доверия TLS.
+Временный патч кода `codex-lb` для производного образа требует согласования
+с maintainer проекта.
+
+В этой версии публичный SSE `/v1/responses` фильтрует событие
+`responsesapi.websocket_timing`. Событие `response.metadata` по-прежнему
+доходит до клиента. Для этого события требуется отдельное исправление в
+фильтре публичного потока. [Исправление upstream #2114](https://github.com/Soju06/codex-lb/pull/2114)
+
+В HTTP Responses Session Bridge исправлена маршрутизация событий без ID при
+одном уже созданном ответе и втором ожидающем запросе. В маршруте DMZ с
+Responses Bridge запрос клиента к Chat Completions уходит от LiteLLM через
+KWTS на `/v1/responses` пула. Клиентские Chat-чанки формирует LiteLLM.
+Этот маршрут нужно проверять для случая `finish_reason: "tool_calls"` без
+дельт вызовов для `gpt-6.2-sol`. [Исправление upstream #2357](https://github.com/Soju06/codex-lb/pull/2357)
 
 ## Состав и поток запроса
 
@@ -210,8 +222,13 @@ docker compose --env-file .env \
    Responses API, потоковые ответы, защитные обработчики, журналы и метрики.
 
 Возврат только старого образа может быть недостаточен после миграции схемы;
-держите согласованную резервную копию базы и тома. Порядок обновления LiteLLM
-описан в [monitoring.md](monitoring.md#обновление-litellm).
+держите согласованную резервную копию базы и тома. Переход с `1.24.0` на
+`1.25.0-beta.9` применяет около сорока новых миграций Alembic (роли и учётки
+панели, таблицы HTTP bridge), поэтому перед первым запуском нового образа
+обязательно сохраните дамп `codex_lb` и том `codex-lb-data` с
+`encryption.key`. Откат на `1.24.0` возможен только восстановлением этих копий
+после остановки нового контейнера. Порядок обновления LiteLLM описан в
+[monitoring.md](monitoring.md#обновление-litellm).
 
 ## Сеть и доступ
 
@@ -248,11 +265,14 @@ LiteLLM обращается к `codex-lb` по OpenAI-совместимому 
 
 ```dotenv
 CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED=false
-CODEX_LB_UPSTREAM_STREAM_TRANSPORT=http
 ```
 
-При такой настройке потоковая передача сохраняется через HTTP/SSE. Выбор
-подписки, квоты и привязка диалога продолжают работать в `codex-lb`.
+В `v1.25.0-beta.9` переменная `CODEX_LB_UPSTREAM_STREAM_TRANSPORT` удалена и
+игнорируется с предупреждением при старте: выбор транспорта (`auto`, `http` или
+`websocket`) задаётся в панели `codex-lb` в разделе
+`Settings -> Routing -> Upstream stream transport`. При переключении на `http`
+потоковая передача сохраняется через HTTP/SSE, а выбор подписки, квоты и
+привязка диалога продолжают работать в `codex-lb`.
 
 Во время работы `codex-lb` обращается к `chatgpt.com:443` и
 `auth.openai.com:443`. Телеметрия отключена через
@@ -268,7 +288,7 @@ CODEX_LB_UPSTREAM_STREAM_TRANSPORT=http
 | `/v1/models` возвращает `401` | Создан ли служебный ключ, включена ли **API key authentication**, совпадает ли `CODEX_LB_API_KEY`, пересоздан ли LiteLLM |
 | Нет доступных моделей | Состояние OAuth-подписок и живой каталог `codex-lb` |
 | Запросы OpenAI не проходят | Внутренний адрес `http://codex-lb:2455/v1`, служебный ключ, квоты и журналы выбранной подписки |
-| OpenAI отвечает `405 Method Not Allowed` после выбора подписки | Поддержку WebSocket корпоративным прокси; при её отсутствии задайте `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED=false` и `CODEX_LB_UPSTREAM_STREAM_TRANSPORT=http`, затем пересоздайте `codex-lb` |
+| OpenAI отвечает `405 Method Not Allowed` после выбора подписки | Поддержку WebSocket корпоративным прокси; при её отсутствии задайте `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED=false`, переключите `Settings -> Routing -> Upstream stream transport` в `http` в панели `codex-lb` и пересоздайте контейнер |
 | Ошибка проверки TLS в `codex-lb` | Корпоративная цепочка `certs/*.crt`, полная пересборка образа и доступность корпоративного прокси |
 | Панель на `2455` недоступна | Состояние общего Nginx, его сеть `codex-lb-proxy` и готовность `codex-lb` |
 | GLM не работает | Ключи Z.AI и прямой маршрут LiteLLM; `codex-lb` в нём не участвует |
@@ -285,4 +305,4 @@ CODEX_LB_UPSTREAM_STREAM_TRANSPORT=http
 - [Мониторинг](monitoring.md)
 - [Административный доступ](admin-access.md)
 - [Документация codex-lb](https://soju06.github.io/codex-lb/)
-- [Выпуск codex-lb 1.24.0](https://github.com/Soju06/codex-lb/releases/tag/v1.24.0)
+- [Выпуск codex-lb 1.25.0-beta.9](https://github.com/Soju06/codex-lb/releases/tag/v1.25.0-beta.9)

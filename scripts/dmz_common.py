@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "deploy/generated/dmz"
 DB = "codex-lb-db"
 POOL = "codex-lb"
-VERSION = "1.24.0"
+VERSION = "1.25.0-beta.9"
 
 
 class Stop(RuntimeError):

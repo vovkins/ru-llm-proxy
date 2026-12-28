@@ -1,5 +1,5 @@
 # Специализированный образ для корпоративного прокси, переподписывающего TLS.
-FROM ghcr.io/soju06/codex-lb:1.24.0@sha256:ba5598aaa70f7acf74a958139037604621ec2582a7fb5fe1e870f08bece807d6
+FROM ghcr.io/soju06/codex-lb:1.25.0-beta.9@sha256:093344377e618acab906a36a4ed23d23e4b2f0fd2882e38df545b170d4278832
 
 USER root
 

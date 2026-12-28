@@ -191,16 +191,16 @@ Compose: в примере имя проекта `ru-llm-proxy`. Не подме
 а не плавающий тег БД LiteLLM.
 
 ```bash
-docker image tag ru-llm-proxy-codex-lb:latest dmz-codex-lb:1.24.0
+docker image tag ru-llm-proxy-codex-lb:latest dmz-codex-lb:1.25.0-beta.9
 docker image tag postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685 dmz-postgres:16
-docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' dmz-codex-lb:1.24.0 nginx:1.27-alpine dmz-postgres:16
-docker image save -o dmz-images.tar dmz-codex-lb:1.24.0 nginx:1.27-alpine dmz-postgres:16
+docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' dmz-codex-lb:1.25.0-beta.9 nginx:1.27-alpine dmz-postgres:16
+docker image save -o dmz-images.tar dmz-codex-lb:1.25.0-beta.9 nginx:1.27-alpine dmz-postgres:16
 git archive -o dmz-files.tar HEAD Makefile docker-compose.dmz.yml docker-compose.returned.yml deploy/dmz.env.example nginx/templates/dmz.conf.template scripts/dmz.py scripts/dmz_common.py scripts/dmz_server.py scripts/dmz_transfer.py scripts/dmz_probe.py
 sha256sum dmz-images.tar dmz-files.tar
 ```
 
 При совпадении ID Nginx и PostgreSQL на C достаточно
-`docker image save -o dmz-images.tar dmz-codex-lb:1.24.0`. Запишите три ID
+`docker image save -o dmz-images.tar dmz-codex-lb:1.25.0-beta.9`. Запишите три ID
 со сборочного сервера и передайте оба файла утверждённым способом. Не
 переносите `.env` A, ключи сборочного сервера и образы NER. Сравните
 `sha256sum` на C с исходными значениями. В отдельном каталоге C:
@@ -379,6 +379,58 @@ Nginx C не повторяет отправку, но если LiteLLM ещё �
 проверки резервной копии и пути возврата удалите временные копии архивов на
 обоих узлах по правилам площадки. Не удаляйте исходные тома. Для отчёта
 достаточны тег, этап, OK/STOP и результаты проверок без журналов и секретов.
+
+### Обновление образа `codex-lb` на C (`1.24.0` → `1.25.0-beta.9`)
+
+Переход применяет новые миграции Alembic, поэтому перед первым запуском нового
+образа обязательна резервная копия PostgreSQL `codex_lb` и тома `codex-lb-data`
+(включая `encryption.key`). Сохраните также прежний образ `dmz-codex-lb:1.24.0`
+и `.env.dmz`. Заранее отрепетируйте восстановление дампа и тома в
+изолированном окружении. Перед остановкой зафиксируйте настройки транспорта
+и фактическую работу HTTP/SSE или WebSocket на участке C → провайдер.
+
+1. Закройте все клиентские входы к пулу и дождитесь завершения активных
+   запросов. Затем на C выполните `make dmz ACTION=stop`.
+2. `ACTION=stop` останавливает и PostgreSQL. Для `pg_dump` временно запустите
+   только существующий контейнер `codex-lb-db` проекта `ru-codex-dmz` с его
+   текущими томами. Оставьте `codex-lb` и Nginx остановленными, сохраните дамп
+   `codex_lb` и копию используемого тома `codex-lb-data` с `encryption.key`.
+   После дампа снова остановите PostgreSQL. Если пул переносили между узлами,
+   используйте действующие тома из `docker-compose.returned.yml`.
+3. Загрузите новый архив образа `docker image load -i dmz-images.tar`, обновите
+   файлы поставки на C (сохранив `deploy/generated/dmz/` и `.env.dmz`) и
+   пропишите новый `DMZ_POOL_ID` из `docker image inspect` в `.env.dmz`.
+4. Запустите пул `make dmz ACTION=start`, дождитесь готовности `/health/ready`
+   и проверьте вход в панель управления, состояние подписок, транспорт в
+   `Settings -> Routing -> Upstream stream transport` (переменная
+   `CODEX_LB_UPSTREAM_STREAM_TRANSPORT` в `v1.25.0-beta.9` удалена). Если
+   старый выбор хранился только в переменной окружения, прежнее `default`
+   мигрирует в `auto`. Сверьте его с согласованным транспортом и проверьте
+   `make dmz ACTION=health` на A.
+5. Перед открытием трафика для `gpt-6.2-sol` проверьте весь клиентский поток
+   `/v1/chat/completions` через LiteLLM и подтвердите, что запрос пула прошёл
+   через `/v1/responses`. При `finish_reason: "tool_calls"` в предыдущих
+   чанках должны быть `delta.tool_calls` с ID, именем и собранными аргументами.
+   Для приёмки публичного SSE `/v1/responses` нужны отсутствие событий
+   `responsesapi.websocket_timing` и `response.metadata`, нормальное
+   завершение и успешный прогон OpenCode. В официальном образе
+   `v1.25.0-beta.9` событие `response.metadata` ещё проходит.
+
+**Откат на `1.24.0`.** Оставьте вход закрытым и выполните `make dmz ACTION=stop`
+на C, в том числе если `ACTION=start` завершился ошибкой и статус остался
+`stopped`.
+До запуска прежнего образа восстановите дамп из шага 2 в пустую БД `codex_lb`
+и восстановите согласованную копию тома `codex-lb-data` с `encryption.key`.
+Сохраните мигрированные данные до проверки результата. Верните прежний комплект
+файлов и `DMZ_POOL_ID`, выполните `make dmz ACTION=start` и проверьте подписки и
+рабочий API-ключ в закрытом контуре. Восстановление возвращает состояние пула
+на момент резервной копии. Если после обновления менялись подписки или
+обновлялись OAuth-токены, проверьте их через панель и при необходимости
+повторите авторизацию.
+
+Для переноса пула между A и C используйте один выпуск инструментов и образа на
+обоих узлах. `ACTION=rollback` переноса на A с `1.24.0` отвергнет архив,
+выгруженный на C с `v1.25.0-beta.9`.
 
 ## Остановка и возврат
 

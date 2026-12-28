@@ -71,7 +71,7 @@ def test_dmz_model_has_no_public_db_pool_or_credentials(single_ip):
     assert set(services[common.DB]["networks"]) == {"database"}
     pool = services[common.POOL]["environment"]
     assert pool["CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED"] == "true"
-    assert pool["CODEX_LB_UPSTREAM_STREAM_TRANSPORT"] == "auto"
+    assert "CODEX_LB_UPSTREAM_STREAM_TRANSPORT" not in pool
     assert "CODEX_LB_API_KEY" not in pool
 
 
@@ -685,6 +685,29 @@ def test_fresh_bootstrap_stays_disconnected_without_auth(tmp_path, monkeypatch):
         host.receive()
     with pytest.raises(common.Stop):
         host.rollback()
+
+
+def test_stop_c_after_failed_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "STATE", tmp_path)
+    monkeypatch.setattr("builtins.input", lambda _: "yes")
+    host = server.Server.__new__(server.Server)
+    host.journal = common.Journal("C", "test-c", tmp_path)
+    host.journal.save("stopped")
+    host.validate = Mock()
+    host.compose = Mock()
+    host.up = Mock(side_effect=[None, common.Stop("pool failed healthcheck")])
+    host.gateway = Mock()
+
+    with pytest.raises(common.Stop, match="healthcheck"):
+        host.start()
+    assert host.up.call_args_list == [call(common.DB), call(common.POOL)]
+    host.gateway.assert_not_called()
+    assert host.journal.phase == "stopped"
+
+    host.stop()
+
+    host.compose.assert_called_once_with("stop", "nginx", common.POOL, common.DB)
+    assert host.journal.phase == "stopped"
 
 
 def interrupt_after_save(host, operation, phase, directory):

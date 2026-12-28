@@ -20,7 +20,7 @@ services:
 
   # No real API key, OAuth volume or DB access during admission.
   probe:
-    image: dmz-codex-lb:1.24.0
+    image: dmz-codex-lb:1.25.0-beta.9
     pull_policy: never
     profiles: [admission]
     restart: "no"
@@ -30,7 +30,7 @@ services:
     networks: [api]
 
   codex-lb:
-    image: dmz-codex-lb:1.24.0
+    image: dmz-codex-lb:1.25.0-beta.9
     pull_policy: never
     restart: unless-stopped
     cpus: 2
@@ -42,7 +42,6 @@ services:
       CODEX_LB_METRICS_ENABLED: "true"
       CODEX_LB_TELEMETRY_ENABLED: "false"
       CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED: "true"
-      CODEX_LB_UPSTREAM_STREAM_TRANSPORT: auto
     networks: [api, database]
     volumes:
       - codex-lb-data:/var/lib/codex-lb
