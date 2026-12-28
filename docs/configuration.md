@@ -195,7 +195,7 @@ CPU — положительное число, допускается дробн
 | `CODEX_LB_METRICS_ENABLED` | `true` | `true` в этом профиле | Включает штатный сервер метрик на внутреннем порту `9090`. |
 | `CODEX_LB_TELEMETRY_ENABLED` | `false` | `false` в этом составе | Запрещает внешнюю телеметрию `codex-lb` с первого запуска. |
 | `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED` | `true` | `true`, `false` | Разрешает `codex-lb` преобразовывать входящие HTTP-запросы Responses API в сеанс с постоянным соединением до ChatGPT. Установите `false`, если корпоративный прокси не пропускает WebSocket. Между LiteLLM и `codex-lb` по-прежнему используется HTTP. |
-| `CODEX_LB_UPSTREAM_STREAM_TRANSPORT` | `auto` | `auto`, `http`, `websocket` | Выбирает транспорт от `codex-lb` до ChatGPT. Значение `http` принудительно использует HTTP/SSE и подходит для прокси без WebSocket; `auto` сохраняет штатный выбор платформы. |
+| `CODEX_LB_UPSTREAM_STREAM_TRANSPORT` | Удалена в `v1.25.0-beta.9` | Не задаётся в Compose и `.env` | Начиная с `v1.25.0-beta.9` переменная окружения игнорируется с предупреждением при старте. Транспорт от `codex-lb` до ChatGPT (`auto`, `http`, `websocket`) задаётся только в панели `codex-lb`: `Settings -> Routing -> Upstream stream transport`. |
 
 ## Изолированная корпоративная среда
 

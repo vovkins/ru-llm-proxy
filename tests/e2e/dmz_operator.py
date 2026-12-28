@@ -17,7 +17,7 @@ from mock_openai_upstream import Handler
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = "operator-lab"
-POOL = "dmz-codex-lb:1.24.0"
+POOL = "dmz-codex-lb:1.25.0-beta.9"
 IMAGES = {"DMZ_POOL_ID": POOL, "DMZ_NGINX_ID": "nginx:1.27-alpine", "DMZ_POSTGRES_ID": "dmz-postgres:16"}
 EXTENDED = "litellm-presidio-codex-lb"
 BASELINE = "98daaac22b35f623515ad9caac89bac7e338c154"  # v0.8.0

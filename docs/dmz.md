@@ -191,16 +191,16 @@ Compose: в примере имя проекта `ru-llm-proxy`. Не подме
 а не плавающий тег БД LiteLLM.
 
 ```bash
-docker image tag ru-llm-proxy-codex-lb:latest dmz-codex-lb:1.24.0
+docker image tag ru-llm-proxy-codex-lb:latest dmz-codex-lb:1.25.0-beta.9
 docker image tag postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685 dmz-postgres:16
-docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' dmz-codex-lb:1.24.0 nginx:1.27-alpine dmz-postgres:16
-docker image save -o dmz-images.tar dmz-codex-lb:1.24.0 nginx:1.27-alpine dmz-postgres:16
+docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' dmz-codex-lb:1.25.0-beta.9 nginx:1.27-alpine dmz-postgres:16
+docker image save -o dmz-images.tar dmz-codex-lb:1.25.0-beta.9 nginx:1.27-alpine dmz-postgres:16
 git archive -o dmz-files.tar HEAD Makefile docker-compose.dmz.yml docker-compose.returned.yml deploy/dmz.env.example nginx/templates/dmz.conf.template scripts/dmz.py scripts/dmz_common.py scripts/dmz_server.py scripts/dmz_transfer.py scripts/dmz_probe.py
 sha256sum dmz-images.tar dmz-files.tar
 ```
 
 При совпадении ID Nginx и PostgreSQL на C достаточно
-`docker image save -o dmz-images.tar dmz-codex-lb:1.24.0`. Запишите три ID
+`docker image save -o dmz-images.tar dmz-codex-lb:1.25.0-beta.9`. Запишите три ID
 со сборочного сервера и передайте оба файла утверждённым способом. Не
 переносите `.env` A, ключи сборочного сервера и образы NER. Сравните
 `sha256sum` на C с исходными значениями. В отдельном каталоге C:
@@ -379,6 +379,34 @@ Nginx C не повторяет отправку, но если LiteLLM ещё �
 проверки резервной копии и пути возврата удалите временные копии архивов на
 обоих узлах по правилам площадки. Не удаляйте исходные тома. Для отчёта
 достаточны тег, этап, OK/STOP и результаты проверок без журналов и секретов.
+
+### Обновление образа `codex-lb` на C (`1.24.0` → `1.25.0-beta.9`)
+
+Переход применяет новые миграции Alembic, поэтому перед первым запуском нового
+образа обязательна резервная копия PostgreSQL `codex_lb` и тома `codex-lb-data`
+(включая `encryption.key`). Сохраните также прежний образ `dmz-codex-lb:1.24.0`
+и `.env.dmz`.
+
+1. Закройте клиентский вход и остановите пул на C: `make dmz ACTION=stop`.
+2. Снимите согласованный дамп БД `codex_lb` и копию тома `codex-lb-data` по
+   [инструкции резервного копирования](codex-lb.md#резервное-копирование)
+   (используя `docker-compose.dmz.yml` и проект `ru-codex-dmz`).
+3. Загрузите новый архив образа `docker image load -i dmz-images.tar`, обновите
+   файлы поставки на C (сохранив `deploy/generated/dmz/` и `.env.dmz`) и
+   пропишите новый `DMZ_POOL_ID` из `docker image inspect` в `.env.dmz`.
+4. Запустите пул `make dmz ACTION=start`, дождитесь готовности `/health/ready`
+   и проверьте вход в панель управления, состояние подписок, транспорт в
+   `Settings -> Routing -> Upstream stream transport` (переменная
+   `CODEX_LB_UPSTREAM_STREAM_TRANSPORT` в `v1.25.0-beta.9` удалена), а также
+   `make dmz ACTION=health` на A.
+5. Перед открытием трафика проверьте параллельные потоковые вызовы инструментов
+   через `/v1/chat/completions` и отсутствие `responsesapi.websocket_timing` в
+   SSE `/v1/responses`.
+
+**Откат на `1.24.0`.** Не запускайте `dmz-codex-lb:1.24.0` поверх мигрированной
+БД. Остановите новый контейнер `codex-lb`, восстановите дамп `codex_lb` и том
+`codex-lb-data` из резервной копии шага 2, верните прежние файлы поставки и
+`DMZ_POOL_ID`, затем выполните `make dmz ACTION=start` и проверьте подписки.
 
 ## Остановка и возврат
 

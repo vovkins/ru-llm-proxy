@@ -71,7 +71,7 @@ def test_dmz_model_has_no_public_db_pool_or_credentials(single_ip):
     assert set(services[common.DB]["networks"]) == {"database"}
     pool = services[common.POOL]["environment"]
     assert pool["CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED"] == "true"
-    assert pool["CODEX_LB_UPSTREAM_STREAM_TRANSPORT"] == "auto"
+    assert "CODEX_LB_UPSTREAM_STREAM_TRANSPORT" not in pool
     assert "CODEX_LB_API_KEY" not in pool
 
 
