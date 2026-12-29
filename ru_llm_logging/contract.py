@@ -8,6 +8,7 @@ ACTIONS = frozenset({
     "application_exited", "application_log", "application_error", "asgi_log", "asgi_error",
     "litellm_log", "litellm_error", "router_log", "router_error", "proxy_log", "proxy_error",
     "vendor_log", "http_access", "analyzer_access", "triton_access", "codex_lb_request",
+    "dmz_api_access", "dmz_admin_access",
     "gateway_attachment_request_shape", "gateway_deployment_attempt", "gateway_guardrail_audit",
     "gateway_guardrail_request_shape", "gateway_request_completed", "dictionary_substitution_applied",
     "dictionary_substitution_config_invalid", "dictionary_substitution_failed_closed",

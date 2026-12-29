@@ -465,7 +465,10 @@ docker compose logs --no-log-prefix --no-color litellm nginx presidio-analyzer |
 Сначала проверьте `gateway_request_completed`: `http.response.status_code`
 показывает отправленный HTTP-статус, `gateway.stream` — началась ли выдача SSE,
 `gateway.outcome` — итог обработки. HTTP 200 совместим с `incomplete`,
-`upstream_failure`, `post_call_failure`, `client_disconnected` и `cancelled`.
+`upstream_failure`, `stream_error`, `post_call_failure`, `client_disconnected` и `cancelled`.
+`response.incomplete` означает `incomplete` независимо от PII; отсутствие
+терминального события — `stream_error`. Ошибка модели — `upstream_failure`,
+а получение терминального события само по себе не означает успех.
 При обрыве до отправки заголовков статуса может не быть.
 Для HTTP 401/403 до первой попытки вызова модели итог — `auth_error`,
 после попытки — `upstream_failure`. Явно отмеченный отказ защиты или
@@ -488,10 +491,18 @@ docker compose logs --no-log-prefix --no-color litellm nginx presidio-analyzer |
 У Analyzer различайте поля по `analyzer.text_field_index`, в Nginx — по `nginx.field`.
 Для Triton UUID передаётся также как `id` HTTP V2 infer. Для внутреннего
 маршрута codex-lb — как `x-request-id`; отправка отмечена `codex_lb_request`.
+Это работает также для точного доверенного адреса `CODEX_LB_BASE_URL`.
+Nginx C проверяет UUID, передаёт его в пул и пишет `dmz_api_access`;
+панель пишет `dmz_admin_access` с собственным ID. Вместо сырого error log
+доступны HTTP-статус и фиксированный `error.type` (например, `access_denied`
+или `upstream_unavailable`).
 Нативные записи этих процессов могут не содержать ID. Для поиска отдельного
 инференса используйте `triton_access`, а не строку запуска модели.
 
 ### Настройки и переход на схему 1.0
+
+Для действующей установки используйте [инструкцию обновления и отката](upgrades/structured-logging.md),
+включая комплект автономного развёртывания C и mapping существующих индексов.
 
 | Переменная | По умолчанию | Действие |
 | --- | --- | --- |
@@ -549,6 +560,7 @@ User-Agent; `LOG_MAX_EVENT_BYTES` к нему не применяется. Вм�
 | `error_type`, `error_code` | `error.type`, `error.code` | `keyword`, без текста исключения |
 | `redaction_count`, `entity_counts` | `guardrail.redaction_count`, `guardrail.entity_counts` | целое, объект счётчиков |
 | `outcome`, `capacity`, `text_field_index` Analyzer | `analyzer.outcome`, `analyzer.capacity`, `analyzer.text_field_index` | строка, объект, целое |
+| `phase`, `failure_class`, `startup_step`, `startup_cause` | `analyzer.phase`, `analyzer.failure_class`, `analyzer.startup_step`, `analyzer.startup_cause` | `keyword`; step/cause ограничены перечислением |
 | `method`, `status` Nginx | `http.request.method`, `http.response.status_code` | `keyword`, `integer` |
 | `upstream_status`, `field` | `nginx.upstream_status`, `nginx.field` | строки |
 | Произвольные `model`, имена политик и ID словарей | Не экспортируются | Не подставляйте пользовательские строки в индекс |

@@ -4,16 +4,22 @@ services:
     image: nginx:1.27-alpine
     pull_policy: never
     restart: unless-stopped
+    entrypoint: ["sh", "/etc/nginx/start.sh"]
+    environment:
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     ports:
       - "${DMZ_API_BIND_IP:?}:${DMZ_API_PORT:-443}:8443"
       - "${DMZ_ADMIN_BIND_IP:?}:443:9443"
     volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/start.sh:/etc/nginx/start.sh:ro
       - ./deploy/generated/dmz/nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ${DMZ_TLS_CERT_FILE:?}:/tls/server.crt:ro
       - ${DMZ_TLS_KEY_FILE:?}:/tls/server.key:ro
     networks: [api]
     healthcheck:
-      test: ["CMD", "nginx", "-t"]
+      test: ["CMD-SHELL", "nginx -t -q -c /tmp/ru-nginx.conf >/dev/null 2>&1"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -36,6 +42,10 @@ services:
     cpus: 2
     mem_limit: 4g
     environment:
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_MAX_EVENT_BYTES: ${LOG_MAX_EVENT_BYTES:-8192}
+      CODEX_LB_LOG_FORMAT: json
       CODEX_LB_DATABASE_URL: postgresql+asyncpg://codex_lb:${DMZ_DB_PASSWORD:?}@codex-lb-db:5432/codex_lb
       CODEX_LB_DATA_DIR: /var/lib/codex-lb
       CODEX_LB_DASHBOARD_AUTH_MODE: standard

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, TypeGuard
 
 from .contract import ACTIONS, ENV_COUNTS, ENV_POLICY_VERSION
+from .startup import STEPS, CAUSES
 
 request_id: ContextVar[str | None] = ContextVar("ru_llm_request_id", default=None)
 AUDIT = "gateway_guardrail_audit"
@@ -121,7 +122,10 @@ def _safe_fields(fields: dict[str, Any], action: str) -> dict[str, Any]:
             result["policy_version"] = ENV_POLICY_VERSION
         return result
     for key, value in fields.items():
-        if (
+        if key in ("startup_step", "startup_cause"):
+            allowed = STEPS if key == "startup_step" else CAUSES
+            result[key] = value if isinstance(value, str) and value in allowed else "unknown"
+        elif (
             key in _NUMBERS
             and type(value) in (bool, int, float)
             and math.isfinite(value)

@@ -9,6 +9,7 @@ from ru_llm_logging import emit, request_id
 import os
 import ssl
 import time
+from urllib.parse import urlsplit
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from weakref import WeakKeyDictionary
 
@@ -33,6 +34,32 @@ IDLE_POOL_SECONDS = 60
 _MANAGERS = WeakKeyDictionary()
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+
+def _base_identity(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        url = urlsplit(value)
+        if (url.scheme not in {"http", "https"} or not url.hostname
+                or url.username is not None or url.password is not None or url.query or url.fragment):
+            return None
+        port = url.port if url.port is not None else (443 if url.scheme == "https" else 80)
+        if not 1 <= port <= 65535:
+            return None
+        return (url.scheme, url.hostname.lower(), port,
+                url.path.rstrip("/"))
+    except ValueError:
+        return None
+
+
+def is_codex_lb_base(value):
+    """Only operator-configured origins and exact API base paths are trusted."""
+    identity = _base_identity(value)
+    return identity is not None and identity in {
+        _base_identity("http://codex-lb:2455/v1"),
+        _base_identity(os.getenv("CODEX_LB_BASE_URL")),
+    }
 
 
 def transport_request_id(data):
@@ -94,8 +121,10 @@ class RequestHTTPClient(httpx.AsyncClient):
         if outcome == "provider_error":
             mark_failure("upstream_failure")
         if outcome == "incomplete":
-            mark_failure("incomplete")
+            mark_failure("stream_error")
             self.stream_failure = reason
+        if outcome == "provider_incomplete":
+            mark_failure("incomplete")
         UPSTREAM_STREAMS.labels(api=self.api, outcome=outcome).inc()
         _log("upstream_stream_result", api=self.api, outcome=outcome, reason=reason, request_id=self.key)
 
@@ -278,7 +307,7 @@ async def close_upstream_stream_clients():
 class UpstreamStreamAdapter(CustomLogger):
     async def async_pre_call_deployment_hook(self, kwargs, call_type):
         uid = request_id.get()
-        if uid and kwargs.get("api_base") == "http://codex-lb:2455/v1":
+        if uid and is_codex_lb_base(kwargs.get("api_base")):
             headers = kwargs.get("extra_headers") or {}
             if not isinstance(headers, dict):
                 headers = {}

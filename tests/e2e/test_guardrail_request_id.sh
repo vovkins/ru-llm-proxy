@@ -45,6 +45,7 @@ redis_acl() {
 
 "${compose[@]}" up -d --wait --wait-timeout 120
 run mask
+run stream-outcomes
 
 redis_acl -setex
 run mapping-save

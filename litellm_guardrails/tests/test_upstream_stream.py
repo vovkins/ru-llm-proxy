@@ -48,6 +48,21 @@ async def test_codex_correlation_is_scoped_to_internal_route():
         request_id.reset(token)
 
 
+@pytest.mark.parametrize("trusted", [
+    "https://pool.example.test/v1", "https://pool.example.test:443/v1/",
+    "https://192.0.2.40:2455/v1",
+])
+def test_remote_codex_url_requires_exact_origin_and_base_path(monkeypatch, trusted):
+    monkeypatch.setenv("CODEX_LB_BASE_URL", trusted)
+    assert upstream.is_codex_lb_base(trusted.rstrip("/"))
+    assert upstream.is_codex_lb_base("http://codex-lb:2455/v1")
+    assert upstream.is_codex_lb_base("https://pool.example.test:443/v1") == ("pool.example" in trusted)
+    for bad in (trusted + "/other", trusted + "-other", trusted.replace("https:", "http:"),
+                "https://pool.example.test.evil/v1", "https://other.invalid/v1", None,
+                "https://user:secret@pool.example.test/v1", trusted + "?token=secret"):
+        assert not upstream.is_codex_lb_base(bad)
+
+
 def test_config_loader_returns_the_same_adapter_as_guardrail_imports():
     config = str(Path(__file__).resolve().parents[2] / "litellm-config.yaml")
     for _ in range(2):
@@ -182,6 +197,9 @@ async def manager(monkeypatch):
 
     async def provider(request):
         requests.append(request)
+        if getattr(value, "test_status", 200) != 200:
+            return httpx.Response(value.test_status, json={"error": {
+                "type": "authentication_error", "message": "Synthetic provider rejection"}})
         api = "responses" if request.url.path.endswith("/responses") else "chat"
         wire = Wire(getattr(value, "test_frames", frames(api, getattr(value, "test_mode", "complete"))))
         wires.append(wire)
@@ -192,6 +210,57 @@ async def manager(monkeypatch):
     yield value, wires, requests
     await value.aclose()
     assert not value.requests and not value.closing and not value.pools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("status", [200, 401, 403])
+@pytest.mark.parametrize("base", [
+    "http://codex-lb:2455/v1", "https://pool.example.test/v1",
+    "https://pool.example.test:443/v1", "https://192.0.2.40/v1",
+    "https://192.0.2.40:2455/v1", "https://other.invalid/v1",
+])
+async def test_router_delivers_only_server_id_to_trusted_codex(
+    manager, monkeypatch, caplog, api, status, base,
+):
+    import logging
+    from ru_llm_logging import request_id
+
+    value, _, requests = manager
+    value.test_status = status
+    trusted = "other.invalid" not in base
+    monkeypatch.setenv("CODEX_LB_BASE_URL", base if trusted else "https://pool.example.test/v1")
+    monkeypatch.setattr(litellm, "callbacks", [upstream.adapter])
+    router = litellm.Router(model_list=[{"model_name": "test", "litellm_params": {
+        "model": "openai/mock-chat", "api_base": base, "api_key": "synthetic",
+        "max_retries": 0, "extra_headers": {"X-REQUEST-id": "caller", "rEQUEST-ID": "caller"},
+    }}], num_retries=0, disable_cooldowns=True, timeout=3)
+    uid = "95465418-b654-4fc7-a829-6df41b13af90"
+    token = request_id.set(uid)
+    try:
+        with caplog.at_level(logging.INFO):
+            kwargs = {"model": "test", "stream": True,
+                      "litellm_metadata": {upstream.TRANSPORT_ID: uid}}
+            try:
+                stream = await (router.acompletion(messages=[{"role": "user", "content": "safe"}], **kwargs)
+                                if api == "chat" else router.aresponses(input="safe", **kwargs))
+                try:
+                    _ = [event async for event in stream]
+                finally:
+                    await stream.aclose()
+                assert status == 200
+            except (litellm.AuthenticationError, litellm.PermissionDeniedError, litellm.APIError) as error:
+                # LiteLLM currently maps some provider 403s to APIError.
+                assert status in (401, 403) and error.status_code == status
+            finally:
+                await value.close_request(uid)
+        received, = requests
+        assert received.headers["X-Request-ID"] == (uid if trusted else "caller")
+        assert received.headers.get("Request-ID") == (None if trusted else "caller")
+        events = [row for row in caplog.records if getattr(row.msg, "action", "") == "codex_lb_request"]
+        assert len(events) == int(trusted)
+    finally:
+        request_id.reset(token)
 
 
 @pytest.mark.asyncio

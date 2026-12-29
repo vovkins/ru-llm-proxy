@@ -18,7 +18,7 @@ def samples():
         service = "litellm"
         if action.startswith("presidio_"):
             service = "presidio-analyzer"
-        elif action in {"analyzer_access", "triton_access", "http_access"}:
+        elif action in {"analyzer_access", "triton_access", "http_access", "dmz_api_access", "dmz_admin_access"}:
             service = "nginx"
         elif action == "vendor_log":
             service = "triton"
@@ -27,6 +27,9 @@ def samples():
             fields.update(name_count=3, value_count=4, policy_version="env54-v1", names=["PRIVATE"])
         if action.startswith("pii_guardrail_stream_"):
             fields.update(mapping_size=3, restored_fields=2)
+        if action == "presidio_ner_startup_failed":
+            fields.update(phase="triton_loading", failure_class="triton_load_failed",
+                          startup_step="triton_config", startup_cause="triton_unavailable")
         record = logging.LogRecord("test", logging.INFO, "", 0, Event(action, fields), (), None)
         doc = json.loads(StructuredFormatter(service, Settings()).format(record))
         assert doc["event"]["action"] == action
@@ -44,7 +47,8 @@ def transform():
              "guardrail": {**event["guardrail"], "input": "PRIVATE",
                            "entity_counts": {"PRIVATE": 3, "PERSON": 2},
                            "rules": ["PRIVATE", "provider_key", "provider_key"]},
-             "gateway": {"stream": "PRIVATE"}, "http": {"response": {"status_code": "PRIVATE"}}}
+              "gateway": {"stream": "PRIVATE"}, "http": {"response": {"status_code": "PRIVATE"}}}
+    dirty["analyzer"] = {"startup_step": "PRIVATE", "startup_cause": "PRIVATE"}
     nginx = {**event, "request_id": "a" * 32, "service": {"name": "nginx"},
              "event": {"action": "analyzer_access"}, "nginx": {"field": "1000000", "upstream_status": "502, 200"},
              "http": {"request": {"method": "POST"}, "response": {"status_code": 200}}}
@@ -78,10 +82,10 @@ def transform():
     verified = [valid]
     for uid, doc in expected.items():
         actual = by_id[uid]
-        for field in ("service", "event", "guardrail"):
+        for field in ("service", "event", "guardrail", "analyzer"):
             assert actual.get(field) == doc.get(field), doc["event"]
         if doc["event"]["action"] in ("env_assignment_masked", "pii_guardrail_stream_restored",
-                                      "pii_guardrail_stream_incomplete"):
+                                      "pii_guardrail_stream_incomplete", "presidio_ner_startup_failed"):
             verified.append(actual)
     return verified
 
@@ -122,6 +126,10 @@ def elk(events):
         assert hits["hits"]["hits"][0]["_source"]["guardrail"] == {
             "name_count": 3, "value_count": 4, "policy_version": "env54-v1",
         }
+        for key, value in (("phase", "triton_loading"), ("failure_class", "triton_load_failed"),
+                           ("startup_step", "triton_config"), ("startup_cause", "triton_unavailable")):
+            hits = send("/ru-llm-v1-test/_search", {"query": {"term": {"analyzer." + key: value}}})
+            assert hits["hits"]["total"]["value"] == 1
     finally:
         subprocess.run([*compose, "down", "-v"], check=True)
 

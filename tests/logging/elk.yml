@@ -4,6 +4,10 @@ services:
     environment:
       discovery.type: single-node
       xpack.security.enabled: "false"
+      # Disposable, bounded synthetic records only. Docker's shared disk may
+      # exceed the allocation watermark even when this test needs little space.
+      # Never copy this setting into production.
+      cluster.routing.allocation.disk.threshold_enabled: "false"
       ES_JAVA_OPTS: -Xms512m -Xmx512m
     ports: ["127.0.0.1::9200"]
   kibana:

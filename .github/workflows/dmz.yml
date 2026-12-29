@@ -18,6 +18,11 @@ on:
       - 'litellm/Dockerfile'
       - 'litellm-config.codex-lb.yaml'
       - 'nginx/templates/dmz.conf.template'
+      - 'nginx/nginx.conf'
+      - 'nginx/start.sh'
+      - 'ru_llm_logging/**'
+      - 'litellm_guardrails/upstream_stream.py'
+      - 'tests/e2e/check_dmz_logging.py'
       - 'tests/e2e/dmz_*.py'
       - 'tests/e2e/mock_openai_upstream.py'
       - 'tests/test_dmz.py'
@@ -41,6 +46,8 @@ jobs:
           pg=postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
           docker pull "$pg"
           docker image tag "$pg" dmz-postgres:16
+      - name: Verify safe node C output before collection
+        run: python3 tests/e2e/check_dmz_logging.py
       - name: Rehearse manual save and load, preserving image identities
         run: |
           images=(dmz-codex-lb:1.25.0-beta.9 nginx:1.27-alpine dmz-postgres:16)

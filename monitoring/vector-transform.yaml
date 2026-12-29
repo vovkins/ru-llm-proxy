@@ -15,6 +15,7 @@ transforms:
       actions = [
         "env_assignment_masked", "dictionary_substitution_failed_closed", "dictionary_substitution_failed_open",
         "pii_guardrail_stream_restored", "pii_guardrail_stream_incomplete",
+        "dmz_api_access", "dmz_admin_access",
         "application_starting", "application_ready", "application_stopped", "application_start_failed",
         "application_exited", "application_log", "application_error", "asgi_log", "asgi_error",
         "litellm_log", "litellm_error", "router_log", "router_error", "proxy_log", "proxy_error",
@@ -124,6 +125,19 @@ transforms:
               . = set!(., [ns, key], v)
             }
           }
+        }
+        for_each(["startup_step","startup_cause"]) -> |_i, key| {
+          v = get!(doc, ["analyzer", key])
+          allowed = if key == "startup_step" {
+            ["artifact","manifest","imports","tokenizer","local_config","triton_client","triton_ready",
+             "triton_config","triton_contract","runtime_contract","warmup","unknown"]
+          } else {
+            ["configuration","io_error","invalid_value","dependency_import_failed","triton_overloaded",
+             "triton_contract_invalid","triton_unavailable","not_ready","analysis_deadline_exceeded",
+             "unexpected_failure","triton_inference_failed","forward_pass_failed","tokenizer_failed",
+             "triton_load_failed","warmup_failed","unknown"]
+          }
+          if includes(allowed, v) { . = set!(., ["analyzer", key], v) }
         }
         for_each(["type","code"]) -> |_i, key| {
           v = string(get!(doc, ["error", key])) ?? ""

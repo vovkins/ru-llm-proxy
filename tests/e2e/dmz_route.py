@@ -16,17 +16,35 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 def pool():
     from http.server import ThreadingHTTPServer
+    import threading
     from mock_openai_upstream import Handler
+
+    correlations, lock = [], threading.Lock()
 
     class Backend(Handler):
         def do_GET(self):
+            if self.path == "/correlation":
+                with lock:
+                    return self._write_json(200, list(correlations))
             if self.path == "/v1/models":
                 if self.headers.get("Authorization") != "Bearer synthetic-pool-key":
                     return self._write_json(401, {})
                 return self._write_json(200, {"data": [{"id": "lab"}]})
             super().do_GET()
 
+        def record_correlation(self, status):
+            if self.path in ("/v1/responses", "/v1/chat/completions"):
+                with lock:
+                    correlations.append({"request_id": self.headers.get("X-Request-ID"),
+                                         "duplicate": self.headers.get("Request-ID"),
+                                         "status": status, "path": self.path})
+
+        def _write_json(self, status, body, *args, **kwargs):
+            self.record_correlation(status)
+            return super()._write_json(status, body, *args, **kwargs)
+
         def _write_sse(self, events, **kwargs):
+            self.record_correlation(200)
             if "EMPTY_BEFORE_DELTA" in json.dumps(events):
                 events = []
             super()._write_sse(events, **kwargs)
@@ -88,7 +106,10 @@ def prepare(folder, project, mode):
     trust = f"{origin}:/tls/server.crt:ro"
     tls_mounts = [f"{cert}:/tls/lab.crt:ro", f"{key}:/tls/lab.key:ro", trust]
     services["gateway"] = dict(image=services["nginx"]["image"], networks=["outside"],
+        entrypoint=["sh", "/etc/nginx/start.sh"],
         volumes=[trust, f"{origin_key}:/tls/server.key:ro",
+                 f"{ROOT}/nginx/nginx.conf:/etc/nginx/nginx.conf:ro",
+                 f"{ROOT}/nginx/start.sh:/etc/nginx/start.sh:ro",
                  f"{conf}:/etc/nginx/conf.d/default.conf:ro"])
     for name, nets, port in (("presidio-analyzer", ["inside"], 5001), ("codex-lb", ["outside"], 2455),
                              ("inspection", ["inside", "outside"], 3128)):
@@ -140,6 +161,28 @@ def exercise(folder, mode):
         compose("exec", "-T", "inspection", "python", "-B", "/lab/dmz_route.py", case, remote,
                 stdin=lite["environment"]["LITELLM_MASTER_KEY"])
 
+    def verify_correlations():
+        command = ["docker", "compose", "-p", project, "--env-file", os.devnull, "-f", config]
+        raw = subprocess.check_output([*command, "exec", "-T", "inspection", "python", "-c",
+            "import json,urllib.request; print(urllib.request.urlopen('http://codex-lb:2455/correlation').read().decode())"],
+            text=True)
+        received = {row["request_id"] for row in json.loads(raw)}
+        rows = {}
+        for service in ("gateway", "litellm"):
+            container = subprocess.check_output([*command, "ps", "-q", service], text=True).strip()
+            result = subprocess.run(["docker", "logs", container], capture_output=True, text=True, check=True)
+            assert not result.stderr
+            assert "statechat-dmz@example.test" not in result.stdout
+            rows[service] = [json.loads(line) for line in result.stdout.splitlines()]
+        completed = {row["request_id"] for row in rows["litellm"]
+                     if row["event"]["action"] == "gateway_request_completed"}
+        attempted = {row["request_id"] for row in rows["litellm"]
+                     if row["event"]["action"] == "codex_lb_request"}
+        boundary = {row["request_id"] for row in rows["gateway"]
+                    if row["event"]["action"] == "dmz_api_access" and row["request_id"] in received}
+        assert boundary and boundary <= completed & attempted
+        print("OK: gateway → C → receiver correlation:", len(boundary), flush=True)
+
     up = ["up", "--no-build", "--pull", "never", "-d", "--wait", "--wait-timeout", "180"]
     try:
         compose(*up, "db", "redis", "nginx", "presidio-analyzer", "inspection", "gateway", "codex-lb",
@@ -167,6 +210,7 @@ def exercise(folder, mode):
         compose("exec", "-T", "litellm", "python", "-", "catalog", remote, stdin=probe)
         client("mask")
         client("failures")
+        verify_correlations()
         compose("stop", "gateway")
         client("gateway-down")
         compose("start", "gateway")
@@ -232,9 +276,21 @@ def check_client(case, remote):
             return data["provider_requests"], seen
 
         def request(text, *, chat=False, model="gpt-6-luna", **params):
+            from uuid import UUID
             url = "http://nginx:4000/v1/" + ("chat/completions" if chat else "responses")
             payload = {"messages": [{"role": "user", "content": text}]} if chat else {"input": text}
-            return client.post(url, headers=auth, json=dict(payload, model=model, **params))
+            result = client.post(url, headers={**auth, "X-Request-ID": "caller",
+                                 "Request-ID": "caller"}, json=dict(payload, model=model, **params))
+            uid = result.headers["X-Ru-LLM-Proxy-Request-ID"]
+            assert UUID(uid).version == 4
+            receipts = client.get("http://codex-lb:2455/correlation").json()
+            matches = [row for row in receipts if row["request_id"] == uid]
+            if result.status_code == 200:
+                # Empty pre-delta responses can legitimately cause retries;
+                # the case-specific checks below assert their exact counts.
+                assert matches, (case, model, url, matches)
+            assert all(row["duplicate"] is None for row in matches)
+            return result
 
         def events(result):
             return [json.loads(line[5:]) for line in result.iter_lines()

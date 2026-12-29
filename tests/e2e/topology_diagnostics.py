@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import json
 import re
+from ru_llm_logging.startup import startup_event
 
 
 # Loaded only in the disposable production topology. Never log a URI, body,
@@ -23,20 +24,6 @@ access_log /dev/stdout gate_route if=$gate_route;
 add_header X-Topology-Request-Id $request_id always;
 """
 
-STARTUP_FAILURES = {
-    ("artifact_verification", "artifact_invalid"),
-    ("model_validation", "manifest_contract_invalid"),
-    ("triton_loading", "triton_load_failed"),
-    ("startup", "startup_failed"),
-}
-STEPS = frozenset(("artifact", "manifest", "imports", "tokenizer", "local_config",
-                   "triton_client", "triton_ready", "triton_config", "triton_contract",
-                   "runtime_contract", "warmup"))
-CAUSES = frozenset(("configuration", "io_error", "invalid_value", "dependency_import_failed",
-                    "triton_overloaded", "triton_contract_invalid", "triton_unavailable",
-                    "not_ready", "analysis_deadline_exceeded", "unexpected_failure",
-                    "triton_inference_failed", "forward_pass_failed", "tokenizer_failed",
-                    "triton_load_failed", "warmup_failed"))
 REQUEST_ID = re.compile("[a-f0-9]{32}")
 _TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z")
 
@@ -69,17 +56,10 @@ def startup_events(lines, started_at):
             continue
         if not isinstance(parsed, dict):
             continue
-        event = parsed.get("event")
-        if event not in ("presidio_ner_startup_begin", "presidio_ner_startup_failed", "presidio_ner_startup_ready"):
+        row = startup_event(parsed)
+        if row is None:
             continue
-        row = {"utc": when, "event": event}
-        if event == "presidio_ner_startup_failed":
-            pair = (parsed.get("phase"), parsed.get("failure_class"))
-            if all(isinstance(x, str) for x in pair) and pair in STARTUP_FAILURES:
-                row.update(phase=pair[0], failure_class=pair[1])
-            for key, allowed in (("startup_step", STEPS), ("startup_cause", CAUSES)):
-                val = parsed.get(key)
-                row[key] = val if isinstance(val, str) and val in allowed else "unknown"
+        row["utc"] = when
         events.append(row)
     return sorted(events, key=lambda item: item["utc"])[-3:]
 

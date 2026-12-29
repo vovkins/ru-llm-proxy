@@ -99,7 +99,8 @@ class Server(Stack):
 
     def __init__(self):
         path = ROOT / ".env.dmz"
-        self.config = parameters(path, KEYS, optional={"DMZ_API_PORT"})
+        self.config = parameters(path, KEYS, optional={
+            "DMZ_API_PORT", "LOG_FORMAT", "LOG_LEVEL", "LOG_MAX_EVENT_BYTES"})
         self.folder = private_dir(Path(self.config["DMZ_TRANSFER_DIR"]))
         self.journal = Journal("C", self.project, path)
         self.command = ["docker", "compose", "-p", self.project, "--env-file", os.devnull,

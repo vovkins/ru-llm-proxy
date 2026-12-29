@@ -46,6 +46,7 @@ from litellm_guardrails.restoration_mapping import (
 
 from litellm_guardrails.streaming_restoration import (
     ResponsesStreamNormalizer,
+    StreamOutcome,
     StreamingResponseRestorer,
     restore_arguments,
     restore_text,
@@ -53,6 +54,7 @@ from litellm_guardrails.streaming_restoration import (
 from litellm_guardrails.stream_cleanup import finish_stream_cleanup as _finish_stream_cleanup
 from litellm_guardrails import guardrail_reporting as reporting
 from litellm_guardrails.sse_integrity import IncompleteUpstreamStream
+from litellm_guardrails.request_id import mark_failure
 from litellm_guardrails.attachment_policy import (
     AttachmentPolicyError, AttachmentTextTarget, collect_attachment_targets,
 )
@@ -5105,6 +5107,7 @@ class RuPIIGuardrail(CustomGuardrail):
         anthropic = None
         wire = None
         normalizer = ResponsesStreamNormalizer()
+        stream_outcome = StreamOutcome()
         mapping = {}
         cleanup_mapping = bool(request_id)
         messages_route = is_messages_route(request_data)
@@ -5140,16 +5143,16 @@ class RuPIIGuardrail(CustomGuardrail):
             # no PII. Otherwise malformed JSON could become an empty tool call.
             anthropic = AnthropicStreamRestorer(mapping)
             def process_event(event):
-                kind = self._get_container_field(event, "type")
-                if kind == "error" or (kind in {"response.failed", "response.incomplete"}
-                                       and (restorer is None or not mapping)):
+                event = normalizer.prepare(event)
+                outcome = stream_outcome.observe(event)
+                if outcome is not None:
                     payload = self._get_container_field(event, "error")
                     error_type = (self._get_container_field(payload, "type")
                                   or self._get_container_field(payload, "code")
                                   or self._get_container_field(event, "code"))
-                    reporting.stream_failure(decision, "upstream_failure", "upstream_protocol",
-                                             error_type=reporting.upstream_error_type(error_type))
-                event = normalizer.prepare(event)
+                    reporting.stream_failure(decision, outcome, "upstream_protocol",
+                                             error_type=(reporting.upstream_error_type(error_type)
+                                                         if outcome == "upstream_failure" else None))
                 if anthropic.accepts(event, expected=messages_route):
                     return anthropic.process(event)
                 return restorer.process(event) if restorer else [event]
@@ -5188,12 +5191,13 @@ class RuPIIGuardrail(CustomGuardrail):
             if restorer:
                 for item in restorer.finish():
                     yield item
-                # Diagnose a bare EOF before cleanup can report a secondary
-                # close/delete error. Transport adapters may already have
-                # raised IncompleteUpstreamStream; this covers plain iterators.
-                if not (restorer.terminated or anthropic.terminated):
-                    reporting.stream_failure(decision, "incomplete", "upstream_protocol")
+            # Diagnose a bare EOF before cleanup can report a secondary
+            # close/delete error, including requests without a PII mapping.
+            if not (stream_outcome.terminated or anthropic.terminated):
+                mark_failure("stream_error")
+                reporting.stream_failure(decision, "incomplete", "upstream_protocol")
         except IncompleteUpstreamStream as error:
+            mark_failure("stream_error")
             reporting.stream_failure(decision, "incomplete", "upstream_protocol", error)
             if not messages_route:
                 raise
