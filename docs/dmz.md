@@ -195,7 +195,7 @@ docker image tag ru-llm-proxy-codex-lb:latest dmz-codex-lb:1.25.0-beta.9
 docker image tag postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685 dmz-postgres:16
 docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' dmz-codex-lb:1.25.0-beta.9 nginx:1.27-alpine dmz-postgres:16
 docker image save -o dmz-images.tar dmz-codex-lb:1.25.0-beta.9 nginx:1.27-alpine dmz-postgres:16
-git archive -o dmz-files.tar HEAD Makefile docker-compose.dmz.yml docker-compose.returned.yml deploy/dmz.env.example nginx/templates/dmz.conf.template scripts/dmz.py scripts/dmz_common.py scripts/dmz_server.py scripts/dmz_transfer.py scripts/dmz_probe.py
+git archive -o dmz-files.tar HEAD Makefile docker-compose.dmz.yml docker-compose.returned.yml deploy/dmz.env.example nginx/nginx.conf nginx/start.sh nginx/templates/dmz.conf.template scripts/dmz.py scripts/dmz_common.py scripts/dmz_server.py scripts/dmz_transfer.py scripts/dmz_probe.py
 sha256sum dmz-images.tar dmz-files.tar
 ```
 

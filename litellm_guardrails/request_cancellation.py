@@ -1,7 +1,7 @@
 """Cancel pre-provider work and preserve headers on our HTTP refusals."""
 
 import asyncio
-import json
+from ru_llm_logging import emit
 import logging
 
 import anyio
@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, TypeVar
 
 from litellm_guardrails.stream_cleanup import finish_stream_cleanup
+from litellm_guardrails.request_id import mark_failure
 
 _DISCONNECTED: ContextVar[asyncio.Event | None] = ContextVar(
     "ru_pii_http_disconnected", default=None,
@@ -19,7 +20,6 @@ _T = TypeVar("_T")
 _REQUEST_MAPPING_CLEANUPS: ContextVar[dict | None] = ContextVar(
     "ru_pii_request_mapping_cleanups", default=None,
 )
-_AUDIT_ID_HEADER = b"x-ru-llm-proxy-request-id"
 _RETRY_AFTER_HEADER = b"retry-after"
 
 
@@ -48,6 +48,7 @@ def mark_guardrail_http_refusal(
 ) -> None:
     state = _AUDIT_RESPONSE.get()
     if state is not None and request_id is not None and state.request_id == request_id:
+        mark_failure("guardrail_refusal")
         state.refusal_status = status
         state.retry_after_seconds = retry_after_seconds
 
@@ -72,11 +73,9 @@ async def _finish_mapping_cleanups(cleanups: dict) -> None:
             with anyio.fail_after(2, shield=True):
                 await callback()
         except Exception as error:
-            logging.getLogger(__name__).warning(json.dumps({
-                "event": "pii_request_cleanup_failed", "request_id": request_id.rsplit(":", 1)[-1],
-                "operation": request_id.split(":", 1)[0],
-                "error_type": type(error).__name__,
-            }))
+            emit(logging.getLogger(__name__), logging.WARNING, "pii_request_cleanup_failed",
+                 request_id=request_id.rsplit(":", 1)[-1], operation=request_id.split(":", 1)[0],
+                 error_type=type(error).__name__)
 
 
 
@@ -171,24 +170,15 @@ class RequestCancellationMiddleware:
         async def send_with_guardrail_headers(message):
             if message["type"] == "http.response.start":
                 headers = message.get("headers", ())
-                request_id = audit_response.request_id
-                # Reserve the header for locally audited refusals, not the provider.
-                publish = (message["status"] in (422, 503)
-                           and message["status"] == audit_response.refusal_status
-                           and request_id is not None)
-                if publish or any(name.lower() == _AUDIT_ID_HEADER for name, _ in headers):
-                    headers = [(name, value) for name, value in headers
-                               if name.lower() != _AUDIT_ID_HEADER]
-                    if publish:
-                        headers.append((_AUDIT_ID_HEADER, request_id.encode("ascii")))
-                        retry_after = audit_response.retry_after_seconds
-                        # LiteLLM's Messages endpoint can discard the exception headers.
-                        if (
-                            is_messages and message["status"] == 503 and retry_after is not None
-                            and not any(name.lower() == _RETRY_AFTER_HEADER for name, _ in headers)
-                        ):
-                            headers.append((_RETRY_AFTER_HEADER, str(retry_after).encode("ascii")))
-                    message = {**message, "headers": headers}
+                retry_after = audit_response.retry_after_seconds
+                if (
+                    is_messages and message["status"] == audit_response.refusal_status == 503
+                    and retry_after is not None
+                    and not any(name.lower() == _RETRY_AFTER_HEADER for name, _ in headers)
+                ):
+                    message = {**message, "headers": [
+                        *headers, (_RETRY_AFTER_HEADER, str(retry_after).encode("ascii")),
+                    ]}
             await send(message)
 
         try:

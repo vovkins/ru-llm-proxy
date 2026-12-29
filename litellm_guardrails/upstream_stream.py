@@ -5,9 +5,11 @@ import copy
 import hashlib
 import json
 import logging
+from ru_llm_logging import emit, request_id
 import os
 import ssl
 import time
+from urllib.parse import urlsplit
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from weakref import WeakKeyDictionary
 
@@ -22,6 +24,7 @@ from litellm_guardrails.metrics import UPSTREAM_STREAMS, UPSTREAM_STREAM_CLEANUP
 from litellm_guardrails.anthropic_restoration import is_messages_route, messages_chat_response
 from litellm_guardrails.sse_integrity import IncompleteUpstreamStream, verified_response
 from litellm_guardrails.stream_cleanup import finish_stream_cleanup
+from litellm_guardrails.request_id import deployment_attempt, mark_failure
 
 TRANSPORT_ID = "ru_upstream_request_id"
 MAX_HTTP_POOLS = 8
@@ -31,10 +34,32 @@ IDLE_POOL_SECONDS = 60
 _MANAGERS = WeakKeyDictionary()
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
-if not logger.handlers:
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    logger.addHandler(handler)
+
+
+def _base_identity(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        url = urlsplit(value)
+        if (url.scheme not in {"http", "https"} or not url.hostname
+                or url.username is not None or url.password is not None or url.query or url.fragment):
+            return None
+        port = url.port if url.port is not None else (443 if url.scheme == "https" else 80)
+        if not 1 <= port <= 65535:
+            return None
+        return (url.scheme, url.hostname.lower(), port,
+                url.path.rstrip("/"))
+    except ValueError:
+        return None
+
+
+def is_codex_lb_base(value):
+    """Only operator-configured origins and exact API base paths are trusted."""
+    identity = _base_identity(value)
+    return identity is not None and identity in {
+        _base_identity("http://codex-lb:2455/v1"),
+        _base_identity(os.getenv("CODEX_LB_BASE_URL")),
+    }
 
 
 def transport_request_id(data):
@@ -44,7 +69,7 @@ def transport_request_id(data):
 
 
 def _log(event, *, level=logging.INFO, **fields):
-    logger.log(level, json.dumps({"event": event, **fields}, sort_keys=True))
+    emit(logger, level, event, **fields)
 
 
 class _NoCookies(DefaultCookiePolicy):
@@ -93,8 +118,13 @@ class RequestHTTPClient(httpx.AsyncClient):
         pool.borrowers += 1
 
     def observe(self, outcome, reason=None):
+        if outcome == "provider_error":
+            mark_failure("upstream_failure")
         if outcome == "incomplete":
+            mark_failure("stream_error")
             self.stream_failure = reason
+        if outcome == "provider_incomplete":
+            mark_failure("incomplete")
         UPSTREAM_STREAMS.labels(api=self.api, outcome=outcome).inc()
         _log("upstream_stream_result", api=self.api, outcome=outcome, reason=reason, request_id=self.key)
 
@@ -276,6 +306,17 @@ async def close_upstream_stream_clients():
 
 class UpstreamStreamAdapter(CustomLogger):
     async def async_pre_call_deployment_hook(self, kwargs, call_type):
+        uid = request_id.get()
+        if uid and is_codex_lb_base(kwargs.get("api_base")):
+            headers = kwargs.get("extra_headers") or {}
+            if not isinstance(headers, dict):
+                headers = {}
+            kwargs["extra_headers"] = {
+                **{k: v for k, v in headers.items()
+                   if isinstance(k, str) and k.lower() not in ("request-id", "x-request-id")},
+                "x-request-id": uid,
+            }
+            _log("codex_lb_request", request_id=uid)
         kind = getattr(call_type, "value", call_type)
         openai_route = kwargs.get("custom_llm_provider") == "openai" or str(kwargs.get("model", "")).startswith("openai/")
         if kind in {"acompletion", "aresponses"} and openai_route and is_messages_route(kwargs):
@@ -326,6 +367,7 @@ class UpstreamStreamAdapter(CustomLogger):
                 )
             # The stock bridge invokes acompletion, where the real Chat client is injected.
             return kwargs
+        deployment_attempt()
         if not kwargs.get("stream") or kind not in {"acompletion", "aresponses"} or not openai_route:
             return kwargs
         key = transport_request_id(kwargs)

@@ -183,15 +183,9 @@ def _status_code_from_exception(error):
 
 
 def _json_log_events(caplog, event):
-    events = []
-    for record in caplog.records:
-        try:
-            payload = json.loads(record.getMessage())
-        except json.JSONDecodeError:
-            continue
-        if payload.get("event") == event:
-            events.append(payload)
-    return events
+    from ru_llm_logging import Event
+    return [{"event": event, **r.msg.fields} for r in caplog.records
+            if isinstance(r.msg, Event) and r.msg.action == event]
 
 
 BASH_WITH_UNRELATED_YAML = (
@@ -370,12 +364,8 @@ def test_guardrail_info_events_are_enabled_by_default(caplog):
     )
 
     assert pii_guardrail.logger.level == logging.INFO
-    assert any(
-        isinstance(handler, logging.StreamHandler)
-        and handler.level <= logging.INFO
-        and getattr(handler, "_ru_llm_proxy_guardrail_handler", False)
-        for handler in pii_guardrail.logger.handlers
-    )
+    assert pii_guardrail.logger.propagate
+    assert not pii_guardrail.logger.handlers
     assert _json_log_events(caplog, "gateway_guardrail_audit") == [
         {
             "event": "gateway_guardrail_audit",
@@ -2603,11 +2593,7 @@ class TestPreCallHook:
                             call_type=call_type,
                         )
 
-        audit_records = [
-            json.loads(rec.getMessage())
-            for rec in caplog.records
-            if '"gateway_guardrail_audit"' in rec.getMessage() or '"failure_operation"' in rec.getMessage()
-        ]
+        audit_records = _json_log_events(caplog, "gateway_guardrail_audit")
         assert audit_records
         audit = audit_records[-1]
         assert caught.value.status_code == 503
@@ -2838,7 +2824,7 @@ class TestPreCallHook:
 
         logs = "\n".join(record.getMessage() for record in caplog.records)
         assert "synthetic_pii_allowlist_applied" in logs
-        assert "docs_synthetic_phone" in logs
+        assert "docs_synthetic_phone" not in logs
         assert "PHONE_NUMBER" in logs
         assert "+79031234567" not in logs
 

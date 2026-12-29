@@ -204,6 +204,7 @@ services:
     volumes:
       - ./litellm-config.yaml:/app/config.yaml:ro
       - ../../litellm_guardrails:/app/litellm_guardrails:ro
+      - ../../ru_llm_logging:/app/ru_llm_logging:ro
     depends_on:
       load-db:
         condition: service_healthy

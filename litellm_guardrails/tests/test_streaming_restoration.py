@@ -52,6 +52,76 @@ async def _restore(guardrail, events, request_id="stream-test"):
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mapping", [{}, {"<LOCATION_1>": "Тверь"}])
+@pytest.mark.parametrize("wire", [False, True])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize("terminal,expected", [
+    ("completed", "success"), ("incomplete", "incomplete"),
+    ("failed", "upstream_failure"), ("bridge_length", "incomplete"),
+    ("eof", "stream_error"), ("cancel", "cancelled"),
+])
+async def test_gateway_outcome_is_independent_of_restoration(
+    caplog, mapping, wire, terminal, expected, cleanup_fails,
+):
+    import logging
+    from litellm_guardrails.request_id import RequestIdMiddleware
+    from ru_llm_logging import StructuredFormatter
+
+    guardrail = _guardrail(mapping)
+    if cleanup_fails:
+        guardrail._redis.delete.side_effect = RuntimeError("PRIVATE_CLEANUP")
+    sent = []
+    documents = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            if getattr(record.msg, "action", "") == "gateway_request_completed":
+                documents.append(json.loads(StructuredFormatter("litellm").format(record)))
+
+    async def app(scope, receive, send):
+        events = [{"type": "response.created", "response": _response([], "in_progress")}]
+        if terminal not in {"eof", "cancel"}:
+            kind = "completed" if terminal == "bridge_length" else terminal
+            status = "incomplete" if terminal == "bridge_length" else terminal
+            events.append({"type": f"response.{kind}", "response": _response([], status)})
+        if wire:
+            events = ["data: " + json.dumps(event) + "\n\n" for event in events]
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"content-type", b"text/event-stream")]})
+        stream = guardrail.async_post_call_streaming_iterator_hook(
+            MagicMock(), _chunks(events), {"metadata": {"pii_request_id": "stream-test"}})
+        if terminal == "cancel":
+            await anext(stream)
+            await stream.aclose()
+        else:
+            output = [event async for event in stream]
+            if terminal != "eof":
+                assert f"response.{'incomplete' if terminal == 'bridge_length' else terminal}" in str(output)
+        await send({"type": "http.response.body", "body": b""})
+
+    async def send(message):
+        sent.append(message)
+
+    logger = logging.getLogger("litellm_guardrails.request_id")
+    handler = Capture()
+    logger.addHandler(handler)
+    try:
+        with caplog.at_level(logging.INFO):
+            await RequestIdMiddleware(app)({"type": "http", "method": "POST"}, None, send)
+    finally:
+        logger.removeHandler(handler)
+    records = [row for row in caplog.records
+               if getattr(row.msg, "action", "") == "gateway_request_completed"]
+    assert len(records) == 1
+    doc, = documents
+    uid = dict(sent[0]["headers"])[b"x-ru-llm-proxy-request-id"].decode()
+    assert doc["request_id"] == uid
+    assert doc["http"]["response"]["status_code"] == 200
+    expected = "fail_open" if cleanup_fails and mapping and expected == "success" else expected
+    assert doc["gateway"]["outcome"] == expected
+
+
 def _chat(delta, *, finish=None, choice=0):
     return litellm.ModelResponseStream(
         id="chat-stream-test",

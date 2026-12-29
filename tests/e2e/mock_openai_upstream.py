@@ -455,7 +455,14 @@ class Handler(BaseHTTPRequestHandler):
             }]}),
             ("", "[DONE]"),
         ])
-        self._write_sse(events)
+        if _text_contains(payload, "LOG_STREAM_FAILED"):
+            events[-2:] = [("", {"error": {"type": "server_error", "message": "Synthetic failure"}})]
+        elif _text_contains(payload, "LOG_STREAM_EOF"):
+            events = events[:-2]
+        if _text_contains(payload, "LOG_STREAM_CANCEL"):
+            self._write_sse(events, hold_after_first=4)
+        else:
+            self._write_sse(events)
 
     def do_GET(self):
         if self.path == "/control/requests":
@@ -848,6 +855,21 @@ class Handler(BaseHTTPRequestHandler):
                                            for item in payload.get("input", []) if isinstance(item, dict)
                                            and item.get("type") == "reasoning" and "encrypted_content" in item)
             if payload.get("stream") is True:
+                if _text_contains(payload, "LOG_STREAM_"):
+                    status = ("incomplete" if _text_contains(payload, "LOG_STREAM_INCOMPLETE")
+                              else "failed" if _text_contains(payload, "LOG_STREAM_FAILED") else "completed")
+                    response["status"] = status
+                    if status == "incomplete":
+                        response["incomplete_details"] = {"reason": "max_output_tokens"}
+                    elif status == "failed":
+                        response["error"] = {"code": "server_error", "message": "Synthetic failure"}
+                    events = [("response.created", {"type": "response.created", "sequence_number": 0,
+                               "response": {**response, "status": "in_progress", "output": []}})]
+                    if not _text_contains(payload, "LOG_STREAM_EOF"):
+                        events.append(("response." + status, {"type": "response." + status,
+                                       "sequence_number": 1, "response": response}))
+                    self._write_sse(events, hold_after_first=4 if _text_contains(payload, "LOG_STREAM_CANCEL") else 0)
+                    return
                 if failure_mode == "stream_disconnect":
                     self._write_sse(
                         [

@@ -22,7 +22,8 @@ MOCK = "http://mock-upstream:8080"
 
 
 def request(url, payload=None, *, authenticated=False):
-    headers = {"content-type": "application/json"}
+    headers = {"content-type": "application/json", "User-Agent": "LOG_AGENT_SENTINEL",
+               "Cookie": "example=LOG_COOKIE_SENTINEL"}
     if authenticated:
         headers.update({
             "Authorization": "Bearer sk-test-master",
@@ -89,12 +90,14 @@ def matrix(text, status, audit_code, retry_after=None, *, routes=ROUTES, streams
 
 def negative_controls():
     for base, route in product(TARGETS, ROUTES):
-        status, headers, _ = send(base, route, "Summarize the deployment plan.", False)
-        assert status == 200 and HEADER not in headers, (base, route, status)
-        assert "Retry-After" not in headers, (base, route, status)
+        for stream in (False, True):
+            status, headers, _ = send(base, route, "Summarize the deployment plan.", stream)
+            assert status == 200 and UUID(headers[HEADER]).version == 4, (base, route, status)
+            assert headers[HEADER] == headers["x-litellm-call-id"]
+            assert "Retry-After" not in headers, (base, route, status)
         for expected in (422, 503):
             status, headers, _ = send(base, route, f"REQUEST_ID_PROVIDER_ERROR_{expected}", False)
-            assert status == expected and HEADER not in headers, (base, route, status)
+            assert status == expected and UUID(headers[HEADER]).version == 4, (base, route, status)
             if route == "messages":
                 assert "Retry-After" not in headers, (base, route, status)
 
@@ -133,22 +136,92 @@ def verify_audit(receipt_file, audit_file):
     ids = {receipt["request_id"] for receipt in receipts}
     assert len(ids) == len(receipts) > 0, "duplicate or missing response IDs"
     audit = {}
+    completed = {}
     for line in Path(audit_file).read_text().splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get("event") == "gateway_guardrail_audit":
-            if event.get("status") == "blocked":
+        assert len(line.encode()) <= 8192
+        assert not any(value in line for value in (
+            "LOG_AGENT_SENTINEL", "LOG_COOKIE_SENTINEL", "caller-mapping", "caller-call-id",
+            "provider-owned", "sk-test-master", "sk-test-key", "REQUEST_ID_PROVIDER_ERROR_",
+            "RU_PROXY_FINAL_CANARY", PII, "\\u001b", "\x1b",
+        )), "Sensitive or uncontrolled output in service logs"
+        event = json.loads(line)
+        assert event["service"]["name"] == "litellm" and event["@timestamp"].endswith("Z")
+        if event["event"]["action"] == "gateway_request_completed":
+            assert event["request_id"] not in completed
+            completed[event["request_id"]] = event
+        if event["event"]["action"] == "gateway_guardrail_audit":
+            if event["guardrail"]["status"] == "blocked":
                 audit.setdefault(event["request_id"], []).append(event)
     for receipt in receipts:
         request_id = receipt["request_id"]
+        if "expected_outcome" in receipt:
+            event = completed[request_id]
+            assert event["gateway"]["outcome"] == receipt["expected_outcome"], receipt
+            assert event["http"]["response"]["status_code"] == 200
+            continue
         operation = receipt.get("operation")
         code = receipt["audit_code"]
-        matches = [event for event in audit.get(request_id, []) if event.get("error_code") == code
-                   and (operation is None or event.get("failure_operation") == operation)]
-        assert matches, (request_id, code, operation, audit.get(request_id))
+        matches = [event for event in audit.get(request_id, []) if event.get("error", {}).get("code") == code
+                   and (operation is None or event["guardrail"].get("failure_operation") == operation)]
+        assert len(matches) == 1 and request_id in completed, (request_id, code, operation)
     print(f"Verified {len(receipts)} distinct HTTP request IDs against the guardrail audit")
+
+
+def stream_outcomes():
+    """Observe actual LiteLLM SSE and later join it to exactly one completion."""
+    for model, pii, ending in product(("mock-chat", "mock-chat-bridge"), (False, True),
+                                      ("COMPLETED", "INCOMPLETE", "FAILED", "EOF")):
+        text = f"LOG_STREAM_{ending} " + (PII if pii else "BRIDGE_CLEAN")
+        if model.endswith("bridge"):
+            text = "STOCK_BRIDGE_ECHO " + text
+            if ending == "INCOMPLETE":
+                text += " BRIDGE_LENGTH"
+        status, headers, body = request("http://litellm:4000/v1/responses", {
+            "model": model, "input": text, "stream": True, "store": False,
+        }, authenticated=True)
+        assert status == 200, (model, pii, ending, status)
+        events = []
+        for line in body.decode().splitlines():
+            if line.startswith("data: ") and line[6:] != "[DONE]":
+                events.append(json.loads(line[6:]))
+        kinds = [event.get("type") for event in events]
+        if ending in ("COMPLETED", "INCOMPLETE"):
+            assert "response." + ending.lower() in kinds, (model, pii, ending, kinds)
+        else:
+            assert "response.completed" not in kinds, (model, pii, ending, kinds)
+            if ending == "FAILED":
+                assert any(kind in ("error", "response.failed") for kind in kinds), kinds
+        outcome = {"COMPLETED": "success", "INCOMPLETE": "incomplete",
+                   "FAILED": "upstream_failure", "EOF": "stream_error"}[ending]
+        print(json.dumps({"request_id": headers[HEADER], "expected_outcome": outcome}))
+    # Real TCP disconnect after receiving an SSE event, not just closing an
+    # isolated Python iterator. Keep the provider before its terminal event.
+    import http.client
+    import socket
+    for model, pii in product(("mock-chat", "mock-chat-bridge"), (False, True)):
+        text = "LOG_STREAM_CANCEL " + (PII if pii else "BRIDGE_CLEAN")
+        if model.endswith("bridge"):
+            text = "STOCK_BRIDGE_ECHO " + text
+        connection = http.client.HTTPConnection("litellm", 4000, timeout=30)
+        connection.request("POST", "/v1/responses", json.dumps({
+            "model": model, "input": text, "stream": True, "store": False,
+        }), {"Authorization": "Bearer sk-test-master", "Content-Type": "application/json"})
+        response = connection.getresponse()
+        try:
+            assert response.status == 200
+            while True:
+                line = response.readline()
+                assert line, "SSE ended before cancellation"
+                if line.startswith(b"data: "):
+                    event = json.loads(line[6:])
+                    assert event.get("type") not in {"response.completed", "response.failed", "response.incomplete"}
+                    break
+            uid = response.getheader(HEADER)
+            connection.sock.shutdown(socket.SHUT_RDWR)
+            print(json.dumps({"request_id": uid, "expected_outcome": "client_disconnected"}))
+        finally:
+            response.close()
+            connection.close()
 
 
 def main(mode):
@@ -172,12 +245,14 @@ def main(mode):
         matrix(lambda: f"DISCONNECT_HOLD_ANALYZER DISCONNECT_CASE_{uuid4().hex[:16]}",
                503, "pii_preprocessing_timeout")
         negative_controls()
+    elif mode == "stream-outcomes":
+        stream_outcomes()
     elif mode == "mapping-save":
         matrix(f"Synthetic contact {PII}.", 503, "guardrail_fail_closed", "1",
                routes=("chat/completions", "messages"), operation="mapping_save")
         for base, stream in product(TARGETS, (False, True)):
             status, headers, body = send(base, "responses", f"Synthetic contact {PII}.", stream)
-            assert status == 503 and HEADER not in headers, (base, stream, status)
+            assert status == 503 and UUID(headers[HEADER]).version == 4, (base, stream, status)
             assert b"pii_history_storage_unavailable" in body
     elif mode == "mapping-load":
         matrix(f"Synthetic contact {PII}.", 503, "guardrail_dependency_unavailable", "1",

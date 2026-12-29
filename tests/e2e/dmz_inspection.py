@@ -60,7 +60,8 @@ class Inspected(Inspection):
         if self.server.deny or b"INSPECT_DENY" in body:
             self.send_error(403)
             return
-        headers = {k: self.headers[k] for k in ("Content-Type", "Authorization") if k in self.headers}
+        headers = {k: self.headers[k] for k in ("Content-Type", "Authorization", "X-Request-ID")
+                   if k in self.headers}
         headers["Host"] = self.server.authority
         upstream = http.client.HTTPSConnection(*self.server.destination, context=self.server.trust, timeout=30)
         try:

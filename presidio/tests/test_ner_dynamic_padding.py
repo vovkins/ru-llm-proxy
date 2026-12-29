@@ -82,6 +82,7 @@ def _dynamic_fixture_model(*, dynamic_padding: bool, dynamic_export: bool = True
         size = int(request.headers["Inference-Header-Content-Length"])
         header = json.loads(request.content[:size])
         state["last_inputs"] = header
+        state["request_id_header"] = request.headers.get("X-Ru-LLM-Request-ID")
         shape = header["inputs"][0]["shape"]
         state["all_shapes"].append(tuple(shape))
         payload = request.content[size:]
@@ -213,6 +214,26 @@ def test_default_behavior_is_fixed_386_padding(monkeypatch, env_value):
     assert recognizer.analyze("Привет") == []
     assert state["all_shapes"] == [(1, SEQUENCE_LENGTH)]
     assert state["last_inputs"]["inputs"][0]["parameters"]["binary_data_size"] == SEQUENCE_LENGTH * 8
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_padding_modes_preserve_transport_correlation(dynamic):
+    from uuid import uuid4
+    from ru_llm_logging import request_id
+
+    model, state = _dynamic_fixture_model(dynamic_padding=dynamic)
+    length = 32 if dynamic else SEQUENCE_LENGTH
+    inputs = {name: np.zeros((1, length), dtype=np.int64) for name in INPUT_NAMES}
+    uid = str(uuid4())
+    token = request_id.set(uid)
+    try:
+        result = model(**inputs).logits
+    finally:
+        request_id.reset(token)
+        model.close()
+    assert result.shape == (1, length, len(EXPECTED_ID2LABEL))
+    assert state["last_inputs"]["id"] == state["request_id_header"] == uid
+    assert state["last_inputs"]["inputs"][0]["parameters"]["binary_data_size"] == length * 8
 
 
 def test_dynamic_padding_short_text_sends_short_tensor(monkeypatch):

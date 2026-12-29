@@ -31,6 +31,30 @@ def set_field(container: Any, field: str, value: Any) -> None:
         setattr(container, field, value)
 
 
+class StreamOutcome:
+    """Observe normalized model events, independently of PII restoration."""
+
+    def __init__(self):
+        self.terminated = False
+
+    def observe(self, event: Any) -> str | None:
+        kind = get_field(event, "type")
+        if kind in {"error", "response.failed"}:
+            self.terminated = True
+            return "upstream_failure"
+        if kind in {"response.completed", "response.incomplete", "message_stop"}:
+            self.terminated = True
+            return "incomplete" if kind == "response.incomplete" else None
+        choices = get_field(event, "choices")
+        if isinstance(choices, list):
+            reasons = [get_field(choice, "finish_reason") for choice in choices]
+            if any(reason is not None for reason in reasons):
+                self.terminated = True
+            if "length" in reasons:
+                return "incomplete"
+        return None
+
+
 class ResponsesStreamNormalizer:
     """Repair Responses envelopes per request, without rewriting their payload."""
 

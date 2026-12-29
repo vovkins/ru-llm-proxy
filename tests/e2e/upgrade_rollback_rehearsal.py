@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests/e2e")]
 
 from dynamic_padding_checks import WINDOW_EDGE_NOTE  # noqa: E402
+from ru_llm_logging.startup import startup_event  # noqa: E402
 from ner_test_support import (  # noqa: E402
     check_internal_network,
     docker,
@@ -225,9 +226,10 @@ def _extract_startup_failure_phase(logs: str) -> tuple[str | None, str | None]:
                 parsed = json.loads(line[start:])
             except ValueError:
                 parsed = None
-            if isinstance(parsed, dict) and parsed.get("event") == "presidio_ner_startup_failed":
-                phase = parsed.get("phase")
-                failure_class = parsed.get("failure_class")
+            projected = startup_event(parsed)
+            if projected and projected["event"] == "presidio_ner_startup_failed":
+                phase = projected.get("phase")
+                failure_class = projected.get("failure_class")
                 if isinstance(phase, str) and isinstance(failure_class, str):
                     return phase, failure_class
     match = _PHASE_CLASS_RE.search(logs)

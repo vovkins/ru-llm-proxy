@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "disable_existing_loggers": false,
+  "handlers": {
+    "structured": {"()": "ru_llm_logging.runtime.analyzer_output"}
+  },
+  "root": {"level": "INFO", "handlers": ["structured"]},
+  "loggers": {
+    "uvicorn": {"level": "INFO", "propagate": true},
+    "uvicorn.access": {"level": "WARNING", "propagate": true},
+    "analyzer_server": {"level": "DEBUG", "propagate": true},
+    "ner": {"level": "DEBUG", "propagate": true}
+  }
+}
