@@ -1,6 +1,7 @@
 """The entry module extends the public app and delegates CLI ownership."""
 
 from pathlib import Path
+from contextlib import nullcontext
 import json
 import os
 import runpy
@@ -17,10 +18,18 @@ import litellm
 
 from litellm_guardrails.attachment_policy import RejectFileUploadsMiddleware
 from litellm_guardrails.request_cancellation import RequestCancellationMiddleware
+from litellm_guardrails.session_affinity import SessionMiddleware
 
 
+@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("run_name,invoked", [("__main__", True), ("__mp_main__", False)])
-def test_native_cli_and_spawned_workers(monkeypatch, run_name, invoked):
+def test_native_cli_and_spawned_workers(monkeypatch, run_name, invoked, enabled):
+    from litellm_guardrails import nolim_config
+    from litellm_guardrails.nolim_sync import NolimLifespan
+
+    monkeypatch.setenv("OPENAI_NOLIM_ENABLED", str(enabled).lower())
+    configure = Mock(return_value=nullcontext())
+    monkeypatch.setattr(nolim_config, "cli_config", configure)
     server, cli = ModuleType("litellm.proxy.proxy_server"), ModuleType("litellm.proxy.proxy_cli")
     server.app = Mock()
     cli.run_server = Mock()
@@ -33,7 +42,9 @@ def test_native_cli_and_spawned_workers(monkeypatch, run_name, invoked):
     assert server.app.add_middleware.call_args_list == [
         call(RequestCancellationMiddleware),
         call(RejectFileUploadsMiddleware),
-    ]
+        call(SessionMiddleware, nolim_enabled=enabled),
+    ] + ([call(NolimLifespan)] if enabled else [])
+    assert configure.call_count == int(invoked and enabled)
     assert cli.run_server.call_count == int(invoked)
     assert sys.argv == argv
 

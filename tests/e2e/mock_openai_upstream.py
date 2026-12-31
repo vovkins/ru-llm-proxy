@@ -78,6 +78,7 @@ CAPTURE = {
     "provider_saw_base64_boundary_value": False,
     "provider_saw_private_key_marker": False,
     "provider_saw_raw_phone": False,
+    "responses_saw_internal_mapping_id": False,
     "provider_saw_phone_placeholder": False,
     "provider_saw_pii_placeholder": False,
     "provider_saw_synthetic_marker": False,
@@ -297,6 +298,11 @@ def _record_provider_payload(path, payload):
         CAPTURE["provider_saw_base64_boundary_value"] |= saw_base64_boundary_value
         CAPTURE["provider_saw_private_key_marker"] |= saw_private_key
         CAPTURE["provider_saw_raw_phone"] |= saw_raw_phone
+        if path == "/v1/responses":
+            CAPTURE["responses_saw_internal_mapping_id"] |= any(
+                isinstance(payload.get(field), dict) and "pii_request_id" in payload[field]
+                for field in ("metadata", "litellm_metadata")
+            )
         CAPTURE["provider_saw_phone_placeholder"] |= saw_phone_placeholder
         CAPTURE["provider_saw_pii_placeholder"] |= saw_pii_placeholder
         CAPTURE["provider_saw_synthetic_marker"] |= saw_synthetic_marker

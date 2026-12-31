@@ -453,6 +453,21 @@ def test_resilience_user_recovery_timeout_is_bounded(tmp_path):
         )
 
 
+def test_redis_session_ttl_is_independent_of_caller_pin():
+    snapshot = {
+        "analysis_cache_entries": {"invalid_ttl_count": 0},
+        "deployment_affinity": {"invalid_ttl_count": 0, "max_ttl_ms": 86_400_000},
+        "glm_sessions": {"invalid_ttl_count": 0, "max_ttl_ms": 3_600_000},
+    }
+    assert stateful_checks.routing_ttl_failures(snapshot) == []
+    assert stateful_checks.REDIS_PATTERNS["glm_sessions"] == "ru:zai:session:v1:*"
+    snapshot["glm_sessions"]["max_ttl_ms"] += 1
+    assert stateful_checks.routing_ttl_failures(snapshot) == ["invalid_ttl_glm_sessions"]
+    snapshot["glm_sessions"]["max_ttl_ms"] = 0
+    snapshot["deployment_affinity"]["invalid_ttl_count"] = 1
+    assert stateful_checks.routing_ttl_failures(snapshot) == ["invalid_ttl_deployment_affinity"]
+
+
 def test_resilience_shortens_only_request_mapping_ttls(monkeypatch):
     commands = []
     monkeypatch.setattr(
@@ -487,6 +502,7 @@ def test_resilience_accepts_and_cleans_bounded_mappings_after_redis_outage(
         },
         "analysis_cache_entries": {"invalid_ttl_count": 0},
         "deployment_affinity": {"invalid_ttl_count": 0},
+        "glm_sessions": {"invalid_ttl_count": 0},
     }
     final = {
         **observed,

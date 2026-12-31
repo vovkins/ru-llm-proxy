@@ -363,11 +363,13 @@ routing-smoke: require-stack require-deployment
 		if [ -z "$$token" ]; then echo "❌ LITELLM_MASTER_KEY or LITELLM_ROUTING_TEST_KEY is required"; exit 1; fi && \
 		first_headers=$$(mktemp) && second_headers=$$(mktemp) && first_body=$$(mktemp) && second_body=$$(mktemp) && \
 		trap 'rm -f "$$first_headers" "$$second_headers" "$$first_body" "$$second_body"' EXIT && \
+		session_id="$$( $(PYTHON_LOCAL) -c 'import uuid; print(uuid.uuid4().hex)' )" && \
 		run_completion() { \
 			label="$$1"; headers_file="$$2"; body_file="$$3"; payload="$$4"; \
 			error_file=$$(mktemp); \
 			status=$$(curl -sS -D "$$headers_file" -o "$$body_file" -w "%{http_code}" "$$LITELLM_URL/v1/chat/completions" \
 				-H "Authorization: Bearer $$token" \
+				-H "X-Session-Id: $$session_id" \
 				-H "Content-Type: application/json" \
 				-d "$$payload" 2>"$$error_file"); \
 			curl_exit=$$?; \
@@ -398,7 +400,7 @@ routing-smoke: require-stack require-deployment
 		if [ -z "$$first_model" ] || [ -z "$$second_model" ]; then echo "❌ x-litellm-model-id header not found"; exit 1; fi && \
 		echo "First deployment:  $$first_model" && \
 		echo "Second deployment: $$second_model" && \
-		if [ "$$first_model" = "$$second_model" ]; then echo "✅ Same key stayed on one deployment"; else echo "❌ Deployment changed for the same key"; exit 1; fi
+		if [ "$$first_model" = "$$second_model" ]; then echo "Same session stayed on one deployment"; else echo "Deployment changed for the same session"; exit 1; fi
 
 # === Monitoring diagnostics ===
 metrics: require-stack require-deployment

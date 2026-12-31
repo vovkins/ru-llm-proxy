@@ -38,6 +38,14 @@ class RoutingSmokeMakefileTest(unittest.TestCase):
         self.assertNotIn("echo \"$$token", self.recipe)
         self.assertNotIn("printf '%s' \"$$token", self.recipe)
 
+    def test_both_turns_use_one_fresh_session_and_check_deployment(self):
+        self.assertEqual(self.recipe.count("uuid.uuid4()"), 1)
+        self.assertLess(self.recipe.index("session_id="), self.recipe.index("run_completion()"))
+        self.assertIn('-H "X-Session-Id: $$session_id"', self.recipe)
+        self.assertEqual(self.recipe.count('run_completion "'), 2)
+        self.assertIn("x-litellm-model-id header not found", self.recipe)
+        self.assertIn('[ "$$first_model" = "$$second_model" ]', self.recipe)
+
 
 if __name__ == "__main__":
     unittest.main()

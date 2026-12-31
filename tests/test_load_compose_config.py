@@ -75,6 +75,11 @@ def test_load_contour_cannot_send_requests_to_a_real_provider():
         "deployment_affinity"
     ]
     assert config["router_settings"]["deployment_affinity_ttl_seconds"] == 86400
+    assert config["router_settings"]["model_group_affinity_config"] == {"glm-5.3": []}
+    assert "litellm_guardrails.glm_affinity.guard" in config["litellm_settings"]["callbacks"]
+    assert {item["litellm_params"]["api_base"] for item in config["model_list"]} == {
+        item["litellm_params"]["api_base"] for item in mock_chat
+    }
     assert config["general_settings"]["user_api_key_cache_ttl"] == 5
     assert services["load-litellm"]["environment"]["PII_MAPPING_TTL_SECONDS"] == (
         "${LOAD_PII_MAPPING_TTL_SECONDS:-7200}"
