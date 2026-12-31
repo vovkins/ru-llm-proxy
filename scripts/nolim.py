@@ -16,16 +16,45 @@ import deployment
 
 
 ROOT = deployment.ROOT / "deploy/nolim"
+TIMEOUT = "NOLIM activation timed out. Keep ingress closed: check status, resume activation or perform rollback"
 
 
-def control(ctx, index, action="status"):
+def control(ctx, index, action="status", timeout=None):
     out = ctx.compose("exec", "-T", "--index", str(index), "litellm", "/app/.venv/bin/python",
-                      "-m", "litellm_guardrails.nolim_admin", action, capture=True)
+                      "-m", "litellm_guardrails.nolim_admin", action, capture=True, timeout=timeout)
     return json.loads(out.strip().splitlines()[-1])
 
 
-def statuses(ctx):
-    return [control(ctx, i + 1) for i in range(ctx.counts["litellm"])]
+def statuses(ctx, deadline=None):
+    states = []
+    for i in range(ctx.counts["litellm"]):
+        timeout = None if deadline is None else deadline - time.monotonic()
+        if timeout is not None and timeout <= 0:
+            raise deployment.DeploymentError(TIMEOUT)
+        try:
+            states.append(control(ctx, i + 1, timeout=timeout))
+        except subprocess.TimeoutExpired:
+            raise deployment.DeploymentError(TIMEOUT) from None
+    return states
+
+
+def wait_for_catalogues(ctx, deadline, expected=None):
+    while time.monotonic() < deadline:
+        current = statuses(ctx, deadline)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        busy = any(s.get("sync_in_progress") for s in current)
+        if not busy and (expected is None or all(s["ready"] and not s["pending"] for s in current)):
+            state = approved(current)
+            if expected is not None and state != expected:
+                raise deployment.DeploymentError("Keep ingress closed: unexpected NOLIM selection")
+            print(json.dumps(current, indent=2))
+            return current, state
+        reason = "catalogue sync" if busy else "replica convergence"
+        print(f"Waiting for NOLIM {reason} ({remaining:.0f}s left)", flush=True)
+        time.sleep(min(3, remaining))
+    raise deployment.DeploymentError(TIMEOUT)
 
 
 def approved(states):
@@ -174,11 +203,11 @@ def switch(ctx, action):
         return
     if drain.exists():
         raise deployment.DeploymentError("Finish the interrupted rollback before activating")
-    current = statuses(ctx)
-    print(json.dumps(current, indent=2))
     if action == "status":
+        print(json.dumps(statuses(ctx), indent=2))
         return
-    state = approved(current)
+    deadline = time.monotonic() + ctx.start_timeout
+    current, state = wait_for_catalogues(ctx, deadline)
     if not current[0]["pending"]:
         return
     with tempfile.NamedTemporaryFile("w", dir=ROOT, delete=False) as tmp:
@@ -188,14 +217,7 @@ def switch(ctx, action):
         os.fchmod(tmp.fileno(), 0o644)
     os.replace(tmp.name, path)
     ctx.start(force=True, only_litellm=True)
-    deadline = time.monotonic() + ctx.start_timeout
-    while time.monotonic() < deadline:
-        current = statuses(ctx)
-        if all(s["ready"] and not s["pending"] for s in current) and approved(current) == state:
-            print(json.dumps(current, indent=2))
-            return
-        time.sleep(3)
-    raise deployment.DeploymentError("Keep ingress closed: check status or perform rollback")
+    wait_for_catalogues(ctx, deadline, state)
 
 
 if __name__ == "__main__":

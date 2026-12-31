@@ -1,5 +1,7 @@
 """Session hints are not authorization; continuation ownership is mandatory."""
 
+import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -105,6 +107,56 @@ async def test_authoritative_removal_not_replica_lag_permits_replacement():
                 await ctx.choose([B], AsyncMock(return_value=False))
             assert failure.value.status == 503 and ctx.view_miss
             assert ctx.redis.eval.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize("previous", [False, True])
+async def test_confirmed_model_withdrawal_on_live_slot(monkeypatch, stale, previous):
+    monkeypatch.setenv("OPENAI_NOLIM_BASE_URL", "https://provider.example/v1")
+    ctx = session()
+    if previous:
+        ctx.previous, ctx.required = "previous", A
+    table = AsyncMock()
+    table.find_unique.return_value = SimpleNamespace(credential_name="nolim-001")
+    table.find_many.return_value = [table.find_unique.return_value, SimpleNamespace(credential_name="nolim-002")]
+    monkeypatch.setattr(nolim, "_registry", lambda: SimpleNamespace(table=table))
+    monkeypatch.setattr(nolim, "revision", lambda row: row.credential_name[-1] * 64)
+    monkeypatch.setattr(nolim, "origin", lambda: "b" * 64)
+    routes = [A, B] if stale else [B]
+    rows = [{"model_info": {"id": slot + "-model", "ru_verified": rev},
+             "litellm_params": {"litellm_credential_name": slot}}
+            for slot, rev, _ in (r.split(":") for r in routes)]
+    until = time.time() + 900
+    snapshot = {}
+
+    async def read(keys):
+        if isinstance(snapshot, Exception):
+            raise snapshot
+        return [json.dumps(snapshot) if k == "ru:nolim:v1:withdrawn" else None for k in keys]
+
+    ctx.redis.mget.side_effect = read
+    select = nolim.guard._select
+    slots = [r.split(":")[0] for r in routes]
+    if not stale:
+        for snapshot in (OSError("no snapshot"), {}, {"other": {A: until}}, {"model": {A: 0}},
+                         {"model": {A[:-1] + "a": until}}, {"model": {A.replace("1" * 64, "3" * 64): until}}):
+            ctx.redis.eval.side_effect = [[A, "old"]]
+            with pytest.raises(nolim.litellm.ServiceUnavailableError):
+                await select(ctx, "model", rows, slots)
+            assert ctx.view_miss and not ctx.epoch
+            ctx.view_miss = False
+    snapshot = {"model": {A: until}}
+    ctx.redis.eval.reset_mock()
+    ctx.redis.eval.side_effect = [[A, "old"], [B, "fresh"]]
+    if previous:
+        with pytest.raises(HTTPException) as failure:
+            await select(ctx, "model", rows, slots)
+        assert failure.value.status_code == 409 and not ctx.sent
+        ctx.redis.eval.assert_not_awaited()
+    else:
+        assert await select(ctx, "model", rows, slots) == [rows[-1]]
+        assert ctx.selected == B and ctx.redis.eval.await_args.args[-2:] == ("old", 3600)
 
 
 @pytest.mark.asyncio

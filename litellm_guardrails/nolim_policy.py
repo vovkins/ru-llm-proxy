@@ -6,7 +6,7 @@ from email.utils import parsedate_to_datetime
 import time
 from dataclasses import dataclass, field
 
-from .nolim_config import origin
+from .nolim_config import PREFIX, origin
 
 
 @dataclass(frozen=True)
@@ -110,15 +110,23 @@ def retry_delay(value):
 
 
 async def unavailable_routes(redis, routes, model):
+    """Return temporary exclusions and proven withdrawals, including a nonlocal pin."""
     keys = [k for route in routes for k in backoff_keys(route, model)]
-    if not keys or redis is None:
-        return set()
+    if redis is None:
+        return set(), set()
     try:
-        values = await redis.mget(keys)
+        values = await redis.mget([*keys, PREFIX + "withdrawn"])
     except Exception:
         # Standalone calls can still rely on the router's own health view.
-        return set()
-    return {route for i, route in enumerate(routes) if any(values[2*i:2*i+2])}
+        return set(), set()
+    paused = {route for i, route in enumerate(routes) if any(values[2*i:2*i+2])}
+    try:
+        expiry = json.loads(values[-1] or "{}").get(model, {})
+        now = time.time()
+        withdrawn = {route for route, until in expiry.items() if until > now}
+    except (ValueError, TypeError, AttributeError):
+        withdrawn = set()
+    return paused, withdrawn
 
 
 async def exhausted(redis, model, policies, size):

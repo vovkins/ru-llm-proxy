@@ -12,14 +12,13 @@ import httpx
 from redis.asyncio import Redis
 
 from litellm_guardrails.nolim import SLOT, _registry, fetch_catalog, revision
-from litellm_guardrails.nolim_config import OWNER, SELECTION, legacy_names, origin, selection
+from litellm_guardrails.nolim_config import OWNER, PREFIX, SELECTION, legacy_names, origin, selection
 
 
 logger = logging.getLogger(__name__)
 INTERVAL = 30
 REFRESH = 6 * 3600
 CATALOG_CONCURRENCY = 4
-PREFIX = "ru:nolim:v1:"
 RESERVED = {"standard", "openai", "zai", "openai-nolim", "openai-clb", "all-proxy-models"}
 
 
@@ -133,25 +132,31 @@ class Reconciler:
 
         async for slot, result in catalogues(lock, self.provider, due, versions, state, now):
             old = state.get(slot, {})
+            if old.get("version") != versions[slot] or old.get("origin") != origin():
+                old = {}
+            # A name blocked by a local conflict can also be in "missing",
+            # but the provider still listed it. It is not evidence of withdrawal.
+            absent = set(old.get("missing", ())) - old.get("catalog", {}).keys()
             if isinstance(result, Exception):
                 # Do not log the provider body or an exception containing a URL.
                 logger.warning("nolim_listing_failed slot=%s error=%s", slot, type(result).__name__)
                 failures += 1
                 schedule[slot] = {"origin": origin(), "version": versions[slot], "claimed": self.claimed,
-                                  "next": now + 300, "failed": True, "missing": old.get("missing", [])}
+                                  "next": now + 300, "failed": True, "missing": sorted(absent)}
                 continue
             listing, cached = result
             blocked = {name for name in listing if name in occupied or name.startswith(("clb-", "nolim-"))}
             conflicts += len(blocked)
             accepted = set(listing) - blocked
             # Replaying the same snapshot on cutover is not a second listing.
-            pending = () if cached or old.get("version") != versions[slot] else old.get("missing", ())
+            pending = () if cached else absent | blocked.intersection(old.get("missing", ()))
             desired[slot], missing = inventory(desired[slot], accepted, pending)
+            withdrawn = old.get("withdrawn", []) if cached else sorted(absent - listing.keys())
             for name in accepted:
                 updates[slot, name] = deployment(slot, name, self.base, versions[slot],
                                                  listing[name], name in self.legacy)
             schedule[slot] = {
-                "version": versions[slot], "missing": missing, "catalog": listing,
+                "version": versions[slot], "missing": missing, "withdrawn": withdrawn, "catalog": listing,
                 "origin": origin(), "claimed": self.claimed,
                 "next": old["next"] if cached else now + REFRESH + zlib.crc32(slot.encode()) % 900,
             }
@@ -191,8 +196,16 @@ class Reconciler:
                 result = await self.admin.post("/model/delete", json={"id": slot + "-" + name})
                 result.raise_for_status()
                 removed += 1
+        # Publish only after all mutations succeeded. Routing needs the small
+        # withdrawal index, not a copy of the whole catalogue on every call.
+        withdrawn_routes = {}
+        for slot, entry in schedule.items():
+            for name in entry.get("withdrawn", ()):
+                route = f"{slot}:{entry['version']}:{entry['origin']}"
+                withdrawn_routes.setdefault(name, {})[route] = entry["next"]
         await lock.reacquire()
-        await self.redis.set(PREFIX + "schedule", json.dumps(schedule))
+        await self.redis.mset({PREFIX + "schedule": json.dumps(schedule),
+                               PREFIX + "withdrawn": json.dumps(withdrawn_routes)})
         await self.redis.set(PREFIX + "report", json.dumps({
             "time": int(time.time()), "slots": len(versions), "added": added, "updated": updated,
             "removed": removed, "conflicts": conflicts, "failures": failures,

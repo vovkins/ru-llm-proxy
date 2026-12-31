@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 
 OWNER = "ru-nolim-v1"
+PREFIX = "ru:nolim:v1:"
 SELECTION = Path("/app/nolim/selection.json")
 TEMPLATE = Path("/app/nolim-legacy.yaml")
 

@@ -327,9 +327,10 @@ class NolimGuard(CustomLogger):
                     continue
                 weights[route] = rules.weight
                 routes[route] = deployment
-            for route in await unavailable_routes(session.redis, routes, model):
+            paused, withdrawn = await unavailable_routes(session.redis, routes, model)
+            for route in paused | withdrawn:
                 excluded.add(route)
-                routes.pop(route)
+                routes.pop(route, None)
             if session.sent:
                 excluded.add(session.sent)
                 routes.pop(session.sent, None)
@@ -347,7 +348,7 @@ class NolimGuard(CustomLogger):
                 return random.choices(list(routes.values()), weights=[weights[r] for r in routes])
 
             async def retired(route):
-                if not session.previous and route in excluded:
+                if route in withdrawn or (not session.previous and route in excluded):
                     return True
                 return await _revoked(route)
 

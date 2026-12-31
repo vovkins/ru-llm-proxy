@@ -138,6 +138,7 @@ async def test_simulated_catalog_scale_and_successor_after_lease_loss(monkeypatc
         with pytest.raises(RuntimeError, match="lost"):
             await sync.Reconciler(redis, client, None).reconcile(lease)
         assert added == 3
+        redis.mset.assert_not_called()
         redis.set.assert_not_called()
         successor = sync.Reconciler(redis, client, None)
         start = time.monotonic()
@@ -149,7 +150,7 @@ async def test_simulated_catalog_scale_and_successor_after_lease_loss(monkeypatc
             tracemalloc.stop()
         print(f"{count} slots, {added} routes, {time.monotonic()-start:.3f}s, {peak/2**20:.2f} MiB Python")
         assert added == len(records) == count * 21
-        redis.get.return_value = redis.set.call_args_list[-2].args[1]
+        redis.get.return_value = redis.mset.await_args.args[0][sync.PREFIX + "schedule"]
         await successor.reconcile(Lease())
         assert added == count * 21 and fetch.await_count == count * 2
 
@@ -191,7 +192,7 @@ async def test_reconcile_uses_difference_and_removes_only_revoked_slots(monkeypa
 
         async def tick():
             await worker.reconcile(AsyncMock())
-            redis.get.return_value = redis.set.call_args_list[-2].args[1]
+            redis.get.return_value = redis.mset.await_args.args[0][sync.PREFIX + "schedule"]
 
         await tick()
         await tick()
@@ -219,6 +220,74 @@ async def test_reconcile_uses_difference_and_removes_only_revoked_slots(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_withdraw_only_after_two_distinct_listings_and_successful_delete(monkeypatch):
+    monkeypatch.setenv("OPENAI_NOLIM_BASE_URL", BASE)
+    monkeypatch.setattr(sync, "slots", AsyncMock(return_value={SLOT: "1"}))
+    listing = AsyncMock(return_value={"image": {}})
+    monkeypatch.setattr(sync, "fetch_catalog", listing)
+    redis, admin = AsyncMock(), AsyncMock()
+    redis.get.return_value = None
+    rows = [row(), row(name="image")]
+    admin.get.return_value = httpx.Response(200, json={"data": rows}, request=httpx.Request("GET", BASE))
+    worker = sync.Reconciler(redis, admin, None)
+
+    async def tick(refresh=True):
+        await worker.reconcile(AsyncMock())
+        values = redis.mset.await_args.args[0]
+        state = json.loads(values[sync.PREFIX + "schedule"])
+        if refresh:
+            state[SLOT]["next"] = 0
+        redis.get.return_value = json.dumps(state)
+        return json.loads(values[sync.PREFIX + "withdrawn"])
+
+    assert await tick(refresh=False) == {}
+    worker.claimed = ["image"]
+    assert await tick() == {}
+    listing.assert_awaited_once()
+    admin.post.assert_not_awaited()
+    admin.post.side_effect = OSError("delete failed")
+    with pytest.raises(OSError):
+        await tick()
+    assert redis.mset.await_count == 2
+    admin.post.side_effect = None
+    admin.post.return_value = httpx.Response(200, request=httpx.Request("POST", BASE))
+    withdrawn = await tick(refresh=False)
+    route = f"{SLOT}:1:{sync.origin()}"
+    assert withdrawn["example"][route] > time.time()
+    assert set(withdrawn) == {"example"}
+    admin.get.return_value = httpx.Response(200, json={"data": rows[1:]}, request=httpx.Request("GET", BASE))
+    worker.claimed = []
+    assert await tick() == withdrawn
+    listing.return_value = {"image": {}, "example": {}}
+    assert await tick() == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before", ["conflict", "other_origin", "other_version"])
+async def test_first_absence_is_not_proof_of_withdrawal(monkeypatch, before):
+    monkeypatch.setenv("OPENAI_NOLIM_BASE_URL", BASE)
+    monkeypatch.setattr(sync, "slots", AsyncMock(return_value={SLOT: "1"}))
+    monkeypatch.setattr(sync, "fetch_catalog", AsyncMock(return_value={"image": {}}))
+    old = {"version": "1", "next": 0, "origin": sync.origin(), "catalog": {"image": {}},
+           "missing": ["example"], "claimed": []}
+    if before == "conflict":
+        old["catalog"]["example"] = {}
+    elif before == "other_origin":
+        old["origin"] = "old"
+    else:
+        old["version"] = "old"
+    redis, admin = AsyncMock(), AsyncMock()
+    redis.get.return_value = json.dumps({SLOT: old})
+    admin.get.return_value = httpx.Response(200, json={"data": [row(), row(name="image")]},
+                                           request=httpx.Request("GET", BASE))
+    await sync.Reconciler(redis, admin, None).reconcile(AsyncMock())
+    admin.post.assert_not_awaited()
+    values = redis.mset.await_args.args[0]
+    assert json.loads(values[sync.PREFIX + "schedule"])[SLOT]["missing"] == ["example"]
+    assert json.loads(values[sync.PREFIX + "withdrawn"]) == {}
+
+
+@pytest.mark.asyncio
 async def test_lease_loss_aborts_mutations_and_does_not_commit_schedule(monkeypatch):
     monkeypatch.setenv("OPENAI_NOLIM_BASE_URL", BASE)
     monkeypatch.setattr(sync, "slots", AsyncMock(return_value={SLOT: "1"}))
@@ -230,6 +299,7 @@ async def test_lease_loss_aborts_mutations_and_does_not_commit_schedule(monkeypa
     with pytest.raises(RuntimeError, match="lost"):
         await sync.Reconciler(redis, admin, None).reconcile(lock)
     admin.post.assert_not_called()
+    redis.mset.assert_not_called()
     redis.set.assert_not_called()
 
 
@@ -277,7 +347,7 @@ async def test_refresh_batches_reuse_catalog_without_advancing_removal(monkeypat
     await sync.Reconciler(redis, admin, None, claimed={"new"}).reconcile(AsyncMock())
     assert peak == 4
     assert [c.args[0] for c in admin.post.call_args_list] == ["/model/new"] * 10
-    saved = json.loads(redis.set.call_args_list[-2].args[1])
+    saved = json.loads(redis.mset.await_args.args[0][sync.PREFIX + "schedule"])
     assert saved[SLOT]["missing"] == ["example"]
     assert saved[SLOT]["next"] == state[SLOT]["next"]
 
@@ -306,6 +376,59 @@ async def test_operator_status_only_proposes_real_overlap(monkeypatch, oauth):
     redis.get.side_effect = [json.dumps(state), None]
     stale = await nolim_admin.inspect(redis, admin, data, {SLOT: "rotated"})
     assert not stale["ready"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oauth", [False, True])
+@pytest.mark.parametrize("present", [False, True])
+async def test_claimed_name_requires_verified_route_not_oauth_alias(monkeypatch, oauth, present):
+    monkeypatch.setenv("OPENAI_NOLIM_BASE_URL", BASE)
+    monkeypatch.setattr(nolim_admin, "legacy_names", lambda: {"example"})
+    monkeypatch.setattr(nolim_admin, "selection", lambda: {"example"})
+    redis, admin = AsyncMock(), AsyncMock()
+    admin.get.return_value = httpx.Response(
+        200, json={"credentials": [{"credential_name": SLOT}]}, request=httpx.Request("GET", BASE))
+    name = "example" if present else "other"
+    state = {SLOT: {"version": "1", "origin": sync.origin(), "next": time.time() + 900,
+                    "claimed": ["example"], "catalog": {name: {}}}}
+    data = [row(name=name)]
+    if oauth:
+        data.append({"model_name": "clb-example", "model_info": {}, "litellm_params": {}})
+    redis.get.side_effect = [json.dumps(state), None] * 2
+    result = await nolim_admin.inspect(redis, admin, data, {SLOT: "1"})
+    assert result["claimed"] == ["example"] and not result["pending"]
+    assert result["ready"] is present
+    assert result["unavailable"] == ([] if present else ["example"])
+    data[0]["model_info"]["ru_verified"] = "old"
+    stale = await nolim_admin.inspect(redis, admin, data, {SLOT: "1"})
+    assert not stale["ready"] and stale["unavailable"] == ["example"]
+
+
+@pytest.mark.asyncio
+async def test_status_reports_busy_without_waiting_or_swallowing_lock_errors(monkeypatch):
+    monkeypatch.setenv("OPENAI_NOLIM_ENABLED", "true")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "test")
+    redis = MagicMock()
+    redis.__aenter__.return_value = redis
+    lock = redis.lock.return_value = AsyncMock()
+    monkeypatch.setattr(nolim_admin.Redis, "from_url", lambda *a, **kw: redis)
+    client = MagicMock()
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client)
+    lock.acquire.return_value = False
+    assert await nolim_admin.operate("status") == {"ready": False, "sync_in_progress": True}
+    assert redis.lock.call_args.kwargs["blocking"] is False
+    client.__aenter__.return_value.get.assert_not_called()
+    lock.release.assert_not_awaited()
+    lock.acquire.side_effect = OSError("redis failed")
+    with pytest.raises(OSError, match="redis failed"):
+        await nolim_admin.operate("status")
+    lock.acquire.side_effect = None
+    lock.acquire.return_value = True
+    client.__aenter__.return_value.get = AsyncMock(side_effect=OSError("admin failed"))
+    with pytest.raises(OSError, match="admin failed"):
+        await nolim_admin.operate("status")
+    lock.release.assert_awaited_once()
 
 
 @pytest.mark.asyncio

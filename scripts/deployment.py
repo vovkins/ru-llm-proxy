@@ -358,10 +358,11 @@ class Context:
             error = node_bundle.docker_error(exc, stage)
             raise DeploymentError(error.diagnostic(self.node_role)) from exc
 
-    def compose(self, *args, capture=False):
+    def compose(self, *args, capture=False, timeout=None):
         if self.node_role and capture and args[:1] == ("config",):
             return self._docker_query(self.command + list(args), "compose", env=self.environment, cwd=ROOT)
-        result = subprocess.run(self.command + list(args), env=self.environment, cwd=ROOT, text=True, capture_output=capture)
+        result = subprocess.run(self.command + list(args), env=self.environment, cwd=ROOT, text=True,
+                                capture_output=capture, timeout=timeout)
         if result.returncode:
             # Do not relay config output or environment values containing credentials.
             raise DeploymentError(f"Docker Compose завершился с кодом {result.returncode}")

@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+from contextlib import AsyncExitStack
 
 import httpx
 from redis.asyncio import Redis
@@ -39,7 +40,12 @@ async def inspect(redis, admin, rows, versions=None):
                 if name not in occupied}
     active = {(slot, name) for slot, models in managed.items() for name, row in models.items()
               if row["model_info"].get("ru_verified") == confirmed.get(slot, {}).get("version")}
-    ready = (ready and not conflicts and active == expected and not previous.intersection(occupied)
+    # OAuth aliases identify new overlaps only. Already transferred names
+    # must still work when the operator removes the entire legacy pool.
+    available = {name for slot, name in active & expected
+                 if versions is None or versions.get(slot) == confirmed[slot]["version"]}
+    unavailable = previous - available
+    ready = (ready and not unavailable and not conflicts and active == expected and not previous.intersection(occupied)
              and all(entry.get("claimed") == sorted(previous) for entry in confirmed.values()))
     provided = {name for entry in confirmed.values() for name, info in entry["catalog"].items()
                 if any(field in info for field in LIMIT_FIELDS)}
@@ -52,7 +58,7 @@ async def inspect(redis, admin, rows, versions=None):
         "pending": sorted(matched - previous), "legacy_only": sorted(aliases - matched - previous),
         "name_conflicts": sorted(conflicts), "models_with_limits": len(provided),
         "advertised_methods": methods,
-        "unavailable": sorted(previous - matched), "last_sync": report,
+        "unavailable": sorted(unavailable), "last_sync": report,
     }
 
 
@@ -63,8 +69,16 @@ async def operate(action):
         Redis.from_url(os.environ["REDIS_URL"], socket_timeout=5) as redis,
         httpx.AsyncClient(base_url="http://127.0.0.1:4000", trust_env=False, timeout=15,
                           headers={"Authorization": "Bearer " + os.environ["LITELLM_MASTER_KEY"]}) as admin,
-        redis.lock(PREFIX + "leader", timeout=90, blocking_timeout=60) as lock,
+        AsyncExitStack() as stack,
     ):
+        # A large sync may renew its lease for minutes. Only the operator
+        # running the cutover knows the remaining budget across all replicas.
+        lock = redis.lock(PREFIX + "leader", timeout=90, blocking=action != "status", blocking_timeout=60)
+        if not await lock.acquire():
+            if action == "status":
+                return {"ready": False, "sync_in_progress": True}
+            raise RuntimeError("Cannot acquire NOLIM drain lock")
+        stack.push_async_callback(lock.release)
         result = await admin.get("/v1/model/info")
         result.raise_for_status()
         rows = result.json()["data"]
@@ -85,7 +99,7 @@ async def operate(action):
             if db.execute('SELECT 1 FROM "LiteLLM_ProxyModelTable" LIMIT 1').fetchone():
                 raise ValueError("Review remaining database routes before rollback")
         await lock.reacquire()
-        await redis.delete(PREFIX + "schedule", PREFIX + "report")
+        await redis.delete(PREFIX + "schedule", PREFIX + "withdrawn", PREFIX + "report")
         return {"removed": sum(map(len, managed.values()))}
 
 

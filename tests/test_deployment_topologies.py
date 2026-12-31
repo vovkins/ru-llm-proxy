@@ -124,11 +124,16 @@ def test_nolim_operation_lock_and_protected_checkpoint(nolim_control):
         admin.read_plan(plan)
 
 
-def test_nolim_cutover_checks_both_replicas_and_saves_no_credentials(nolim_control):
+@pytest.fixture
+def nolim_pending():
+    return {"ready": True, "origin": "test", "claimed": ["model"], "slots": 2, "routes": 0,
+            "pending": ["model"], "catalog_models": 1, "legacy_only": [], "unavailable": [],
+            "advertised_methods": {"model": []}}
+
+
+def test_nolim_cutover_checks_both_replicas_and_saves_no_credentials(nolim_control, nolim_pending):
     admin, ctx = nolim_control
-    state = {"ready": True, "origin": "test", "claimed": ["model"], "slots": 2, "routes": 0,
-             "pending": ["model"], "catalog_models": 1, "legacy_only": [], "unavailable": [],
-             "advertised_methods": {"model": []}}
+    state = nolim_pending
     ctx.compose.side_effect = [json.dumps(s) for s in (state, dict(state, slots=1))]
     with pytest.raises(deployment.DeploymentError, match="differs"):
         admin.run("activate")
@@ -141,6 +146,62 @@ def test_nolim_cutover_checks_both_replicas_and_saves_no_credentials(nolim_contr
     ctx.start.assert_called_once_with(force=True, only_litellm=True)
     assert json.loads(selection.read_text()) == {"origin": "test", "claimed": ["model"]}
     assert stat.S_IMODE(selection.stat().st_mode) == 0o644
+
+
+def test_nolim_activation_waits_for_long_sync_and_resumes(nolim_control, nolim_pending, monkeypatch, capsys):
+    admin, ctx = nolim_control
+    busy = {"ready": False, "sync_in_progress": True}
+    final = dict(nolim_pending, pending=[], routes=2)
+    clock = MagicMock()
+    clock.monotonic.return_value = 0
+
+    def advance(seconds):
+        clock.monotonic.return_value += seconds
+
+    clock.sleep.side_effect = advance
+    monkeypatch.setattr(admin, "time", clock)
+    ctx.start_timeout = 65
+
+    def probe(*args, **kwargs):
+        if not ctx.start.called:
+            return json.dumps(nolim_pending)
+        if clock.monotonic() < 70 and args[3] == "2":
+            return json.dumps(busy)
+        return json.dumps(final)
+
+    ctx.compose.side_effect = probe
+    with pytest.raises(deployment.DeploymentError, match="ingress closed"):
+        admin.run("activate")
+    assert clock.monotonic() == 65
+    assert "sync" in capsys.readouterr().out.lower()
+    path = admin.ROOT / "selection.json"
+    saved = path.stat().st_ino
+    admin.run("activate")
+    assert clock.monotonic() >= 70
+    assert path.stat().st_ino == saved
+    ctx.start.assert_called_once()
+
+
+def test_nolim_activation_does_not_retry_real_status_failure(nolim_control, nolim_pending):
+    admin, ctx = nolim_control
+    ctx.compose.side_effect = [json.dumps(nolim_pending)] * 2 + [deployment.DeploymentError("unreachable")]
+    with pytest.raises(deployment.DeploymentError, match="unreachable"):
+        admin.run("activate")
+    assert ctx.compose.call_count == 3
+    ctx.start.assert_called_once()
+
+
+def test_nolim_activation_limits_each_probe_to_remaining_budget(nolim_control, nolim_pending, monkeypatch):
+    admin, ctx = nolim_control
+    clock = MagicMock()
+    clock.monotonic.side_effect = [0, 0, 0, 23]
+    monkeypatch.setattr(admin, "time", clock)
+    ctx.compose.side_effect = [json.dumps(nolim_pending), admin.subprocess.TimeoutExpired("compose", 7)]
+    with pytest.raises(deployment.DeploymentError, match="timed out"):
+        admin.run("activate")
+    assert [call.kwargs["timeout"] for call in ctx.compose.call_args_list] == [30, 7]
+    ctx.start.assert_not_called()
+    assert not (admin.ROOT / "selection.json").exists()
 
 
 def test_nolim_rollback_failure_keeps_drain_and_allows_retry(nolim_control):
