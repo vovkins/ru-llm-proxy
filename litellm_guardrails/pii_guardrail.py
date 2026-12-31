@@ -24,6 +24,7 @@ import yaml
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.caching.caching import DualCache
+from litellm.types.utils import ImageResponse
 
 from litellm_guardrails.dictionary_policy import (
     DictionaryOutputCollisionError,
@@ -59,6 +60,7 @@ from litellm_guardrails.request_cancellation import (
     ClientDisconnected, until_client_disconnect, register_request_cleanup, unregister_request_cleanup,
     bind_guardrail_audit_id, mark_guardrail_http_refusal,
 )
+from litellm_guardrails.session_affinity import GLM_ROUTES, current as routing_session
 from litellm_guardrails.responses_state import (
     STATE_METADATA_KEY,
     ResponsesStateError,
@@ -3642,13 +3644,21 @@ class RuPIIGuardrail(CustomGuardrail):
                 raise missing_state() from None
         return response_id
 
+    @staticmethod
+    def _is_responses_request(data: dict, call_type: Optional[str] = None) -> bool:
+        return call_type in ("responses", "aresponses") or (
+            "input" in data and "messages" not in data
+        )
+
     async def _prepare_responses_state(
         self, data: dict, auth: UserAPIKeyAuth, call_type: Optional[str],
     ) -> dict[str, str]:
-        is_responses = call_type in ("responses", "aresponses") or (
-            "input" in data and "messages" not in data
-        )
-        if not is_responses:
+        session = routing_session.get()
+        model = data.get("model")
+        if session and isinstance(model, str) and (session.nolim_enabled or model in GLM_ROUTES):
+            session.bind(self._analysis_cache_scope(auth), data, LITELLM_SALT_KEY.encode(),
+                         await self._get_redis())
+        if not self._is_responses_request(data, call_type):
             return {}
         identity = self._analysis_cache_scope(auth)
         previous = data.get("previous_response_id")
@@ -3660,12 +3670,22 @@ class RuPIIGuardrail(CustomGuardrail):
             return {}
         if not LITELLM_SALT_KEY:
             raise unavailable_state()
-        model = data.get("model")
         if not isinstance(model, str) or not model or len(model) > 256:
             raise unavailable_state()
         store = await self._responses_state_store()
         owner = store.owner(identity)
-        mapping = await store.load(owner, model, self._canonical_responses_id(previous)) if previous else {}
+        mapping = {}
+        if previous:
+            reference = self._canonical_responses_id(previous)
+            if not session or session.glm or not session.nolim_enabled:
+                mapping = await store.load(owner, model, reference)
+            else:
+                session.previous = reference
+                mapping, session.required = await store.load_with_route(owner, model, reference)
+                if session.required:
+                    from litellm_guardrails.nolim import check_history_route
+
+                    await check_history_route(session.required)
         data.setdefault("litellm_metadata", {})[STATE_METADATA_KEY] = {
             "owner": owner, "model": model, "published": False,
         }
@@ -3685,11 +3705,19 @@ class RuPIIGuardrail(CustomGuardrail):
             identity = self._analysis_cache_scope(auth)
             if not identity or store.owner(identity) != context["owner"]:
                 raise missing_state()
+            session = routing_session.get()
+            # A GLM pin is not a provider-side Responses history reference.
+            route = session.sent if session and session.nolim_enabled and not session.glm else None
+            if session and session.required and session.required != route:
+                raise missing_state()
             await store.save(
                 context["owner"], context["model"],
                 self._canonical_responses_id(self._get_container_field(response, "id")), mapping,
+                **({"route": route} if route else {}),
             )
             context["published"] = True
+            if session:
+                session.completed = True
         except ResponsesStateError as error:
             self._raise_responses_state_error(error, decision=decision)
 
@@ -3697,10 +3725,23 @@ class RuPIIGuardrail(CustomGuardrail):
         """Generate a server-side mapping ID for request-scoped PII."""
         return str(uuid.uuid4())
 
-    @staticmethod
-    def _get_response_request_id(data: dict) -> Optional[str]:
+    @classmethod
+    def _bind_mapping_id(cls, data: dict, call_type: Optional[str], request_id: str) -> None:
+        # Responses forwards metadata to the provider. Only use LiteLLM's private
+        # context there, including when the mapping was inherited without input.
+        field = "litellm_metadata" if cls._is_responses_request(data, call_type) else "metadata"
+        if not isinstance(data.get(field), dict):
+            data[field] = {}
+        data[field][PII_REQUEST_ID_METADATA_KEY] = request_id
+
+    @classmethod
+    def _get_response_request_id(cls, data: dict) -> Optional[str]:
         """Return request ID used for post-call response restoration."""
-        metadata = data.get("metadata", {})
+        metadata = data.get("litellm_metadata")
+        if not (isinstance(metadata, dict) and PII_REQUEST_ID_METADATA_KEY in metadata):
+            if cls._is_responses_request(data):
+                return None
+            metadata = data.get("metadata")
         if not isinstance(metadata, dict):
             return None
         request_id = metadata.get(PII_REQUEST_ID_METADATA_KEY)
@@ -3732,6 +3773,7 @@ class RuPIIGuardrail(CustomGuardrail):
         if isinstance(transport_metadata, dict):
             transport_metadata.pop(TRANSPORT_ID, None)
             transport_metadata.pop(STATE_METADATA_KEY, None)
+            transport_metadata.pop(PII_REQUEST_ID_METADATA_KEY, None)
         metadata = data.get("metadata")
         if not isinstance(metadata, dict):
             return
@@ -4186,6 +4228,22 @@ class RuPIIGuardrail(CustomGuardrail):
                         request_id, request_targets,
                     )
                 )
+                session = routing_session.get()
+                if session and (session.key or session.required):
+                    if session.glm:
+                        from litellm_guardrails.glm_affinity import reserve_session
+                    else:
+                        from litellm_guardrails.nolim import reserve_session
+
+                    try:
+                        await until_client_disconnect(lambda: reserve_session(session))
+                    except (ClientDisconnected, TimeoutError):
+                        raise
+                    except Exception:
+                        await _finish_stream_cleanup(
+                            self._abort_preprocessing(data, originals, request_id)
+                        )
+                        raise
                 # Synchronous masking/policy work can overrun without a checkpoint.
                 if time.perf_counter() - started_at >= PII_GUARDRAIL_ANALYZER_TIMEOUT_SECONDS:
                     raise TimeoutError
@@ -4304,9 +4362,7 @@ class RuPIIGuardrail(CustomGuardrail):
                     await self._save_mapping(request_id, inherited_mapping)
                 except Exception:
                     self._raise_responses_state_error(unavailable_state())
-                if not isinstance(data.get("metadata"), dict):
-                    data["metadata"] = {}
-                data["metadata"][PII_REQUEST_ID_METADATA_KEY] = request_id
+                self._bind_mapping_id(data, call_type, request_id)
             self._run_final_payload_leak_check(
                 data,
                 request_targets,
@@ -4808,10 +4864,7 @@ class RuPIIGuardrail(CustomGuardrail):
                     return self._handle_dictionary_failure("mapping save", e, data, request_id=request_id)
                 return self._handle_failure("mapping save", e, data, request_id=request_id)
 
-            # Store internal mapping ID in data for post-call hooks.
-            if not isinstance(data.get("metadata"), dict):
-                data["metadata"] = {}
-            data["metadata"][PII_REQUEST_ID_METADATA_KEY] = request_id
+            self._bind_mapping_id(data, call_type, request_id)
             entity_counts_for_log = entity_counts_for_audit
             if pii_mapping:
                 self._record_entities(entity_counts_for_log)
@@ -4913,6 +4966,11 @@ class RuPIIGuardrail(CustomGuardrail):
         token = _STANDARD_LOGGING_DECISION.set(decision)
         try:
             await self._post_call_success_with_logging(data, user_api_key_dict, response)
+            session = routing_session.get()
+            if session and session.pool:
+                session.pool.usage(self._get_container_field(response, "usage"))
+            if session and not data.get("stream") and not self._responses_state_context(data):
+                session.completed = True
         except BaseException as error:
             if decision.get("status") not in {reporting.FAILED, "guardrail_intervened"}:
                 self._set_logging_decision(
@@ -4971,6 +5029,10 @@ class RuPIIGuardrail(CustomGuardrail):
                 targets = self._iter_responses_api_text_targets(response)
             elif is_anthropic_message(response):
                 targets = anthropic_message_targets(response)
+            elif isinstance(response, ImageResponse):
+                # Never substitute placeholders in a URL or encoded image.
+                targets = [(image, "revised_prompt") for image in response.data or ()
+                           if isinstance(self._get_container_field(image, "revised_prompt"), str)]
             else:
                 PII_POST_CALLS.labels(result="unsupported_response").inc()
                 self._set_logging_decision("unsupported_response")
@@ -5156,6 +5218,16 @@ class RuPIIGuardrail(CustomGuardrail):
             anthropic = AnthropicStreamRestorer(mapping)
             def process_event(event):
                 kind = self._get_container_field(event, "type")
+                session = routing_session.get()
+                if session and session.pool:
+                    source = self._get_container_field(event, "response") if kind == "response.completed" else event
+                    session.pool.usage(self._get_container_field(source, "usage"))
+                if session and session.glm and kind == "message_stop":
+                    session.completed = True
+                if session and not kind:
+                    choices = self._get_container_field(event, "choices") or ()
+                    if any(self._get_container_field(c, "finish_reason") for c in choices):
+                        session.completed = True
                 if kind == "error" or (kind in {"response.failed", "response.incomplete"}
                                        and (restorer is None or not mapping)):
                     payload = self._get_container_field(event, "error")

@@ -152,18 +152,36 @@ class ResponsesStateStore:
             raise unavailable_state() from None
 
     async def load(self, owner: str, model: str, response_id: str) -> dict[str, str]:
+        mapping, route = await self.load_with_route(owner, model, response_id)
+        if route is not None:
+            raise missing_state()
+        return mapping
+
+    async def load_with_route(self, owner: str, model: str, response_id: str):
         result = await self._execute(owner, "load", self._reference(model, response_id))
         if not result or result[0] != "found":
             raise missing_state()
         try:
-            mapping = decode_mapping(result[1])
+            body = result[1]
+            route = None
+            if body.startswith("nolim:v1:"):
+                header, _, body = body.partition("\n")
+                route = header.removeprefix("nolim:v1:")
+                if not route:
+                    raise ValueError("missing route")
+            mapping = decode_mapping(body)
             self.serialize(mapping)
-            return mapping
+            return mapping, route
         except (ValueError, TypeError, ResponsesStateError):
             raise unavailable_state() from None
 
-    async def save(self, owner: str, model: str, response_id: str, mapping: dict[str, str]) -> None:
+    async def save(self, owner: str, model: str, response_id: str, mapping: dict[str, str],
+                   *, route: str | None = None) -> None:
         body = self.serialize(mapping)
+        if route is not None:
+            # One immutable snapshot, not two writes. Older readers reject
+            # this non-JSON envelope instead of replaying it on another pool.
+            body = f"nolim:v1:{route}\n{body}"
         result = await self._execute(
             owner, "save", self._reference(model, response_id),
             self._digest("responses-snapshot:v1", body), body, self.ttl,

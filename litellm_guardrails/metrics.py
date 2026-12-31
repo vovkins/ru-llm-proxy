@@ -55,6 +55,13 @@ PII_POST_CALLS = _build_metric(
     "PII guardrail post-call requests.",
     ["result"],
 )
+NOLIM_ROUTING = _build_metric(
+    Counter, "ru_nolim_routing", "NOLIM routing and admission events.", ["event"],
+)
+NOLIM_SELECTION = _build_metric(
+    Histogram, "ru_nolim_selection_seconds", "NOLIM candidate filter duration, including reservations.",
+    buckets=(.001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2, 5),
+)
 UPSTREAM_STREAMS = _build_metric(
     Counter, "ru_upstream_streams", "Verified upstream streams by API and outcome.", ["api", "outcome"],
 )

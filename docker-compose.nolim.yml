@@ -1,0 +1,5 @@
+services:
+  litellm:
+    volumes:
+      - ./deploy/nolim:/app/nolim:ro
+      - ./litellm-config.codex-lb.yaml:/app/nolim-legacy.yaml:ro
