@@ -20,7 +20,7 @@
 | Обновить версию, не потеряв данные | [Выбор процедуры](upgrades/README.md) |
 | Добавить вычислительный узел | [Подключение B](two-node.md#подключение-b-к-работающему-production) · [Возврат к одному узлу](two-node.md#возврат-к-одному-узлу) |
 | Настроить доступ | [Роли и ключи](admin-access.md) · [Ограничения сети](egress-controls.md) |
-| Настроить провайдеров | [Маршрутизация GLM](routing.md) · [ChatGPT через codex-lb](codex-lb.md) · [Другие провайдеры](../examples/litellm-config.optional-providers.yaml) |
+| Настроить провайдеров | [Маршрутизация GLM](routing.md) · [NOLIM](routing.md#пул-nolim) · [ChatGPT через codex-lb](codex-lb.md) · [Другие провайдеры](../examples/litellm-config.optional-providers.yaml) |
 | Проверить состояние и разобрать отказ | [Мониторинг](monitoring.md) · [Поиск по симптомам](troubleshooting.md) · [503](troubleshooting.md#разбор-всплеска-и-http-503) |
 | Проверить состав и готовность модели | [Tiny2/Triton](ner-triton.md) |
 
