@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock
 
 import redis.asyncio as redis
 
+from litellm_guardrails.session_affinity import GLM_ROUTES, Session, TTL
+from litellm_guardrails.nolim_policy import Budget, Limits, Policy, exhausted, scopes
 from litellm_guardrails.responses_state import (
     KEY_PREFIX, MAX_MAPPING_BYTES, MAX_OWNER_BYTES, MAX_OWNER_REFERENCES,
     ResponsesStateError, ResponsesStateStore,
@@ -27,8 +29,82 @@ class StateContract(unittest.IsolatedAsyncioTestCase):
         self.owner = self.store.owner("synthetic-key-" + uuid.uuid4().hex)
 
     async def asyncTearDown(self):
+        if hasattr(self, "pin_key"):
+            await self.client.delete(self.pin_key)
         await self.client.delete(KEY_PREFIX + self.owner)
         await self.client.aclose()
+
+    async def test_session_race_cancellation_and_late_completion(self):
+        routes = [f"nolim-00{i}:" + str(i) * 64 + ":" + "a" * 64 for i in (1, 2)]
+        await self.check_session_race("model", routes)
+
+    async def test_glm_race_cancellation_and_late_completion(self):
+        for model, routes in GLM_ROUTES.items():
+            with self.subTest(model=model):
+                await self.check_session_race(model, sorted(routes))
+
+    async def check_session_race(self, model, routes):
+        sessions = [Session([]) for _ in range(6)]
+        for state in sessions:
+            state.bind(self.owner, {"model": model, "metadata": {"session_id": "turn"}},
+                       self.store.secret, self.client)
+        key = sessions[0].key
+        self.pin_key = key
+        active = AsyncMock(return_value=False)
+        winners = await asyncio.gather(*[
+            state.choose(routes if i % 2 else routes[::-1], active) for i, state in enumerate(sessions)
+        ])
+        self.assertEqual(len(set(winners)), 1)
+        self.assertEqual(await self.client.hget(key, "pending"), "6")
+        for state in sessions[1:]:
+            await state.finish(False)
+        self.assertEqual(await self.client.hget(key, "route"), winners[0])
+        replacement = next(route for route in routes if route != winners[0])
+        await sessions[1].choose([replacement], AsyncMock(return_value=True))
+        await sessions[1].finish(True)
+        await sessions[0].finish(True)
+        self.assertEqual(await self.client.hget(key, "route"), replacement)
+        self.assertEqual(await self.client.hget(key, "pending"), "0")
+        self.assertTrue(TTL - 2 <= await self.client.ttl(key) <= TTL)
+        await self.client.delete(key)
+        await sessions[0].choose(routes, active)
+        await sessions[0].finish(False)
+        self.assertFalse(await self.client.exists(key))
+
+    async def test_concurrent_admission_and_token_correction(self):
+        from unittest.mock import patch
+        name = "nolim-" + self.owner
+        limit = Policy(slot=Limits(4, 40), model=Limits(2, 20))
+        with patch("litellm_guardrails.nolim_policy.origin", return_value="isolated"):
+            keys = set(scopes(name, "a", limit)) | set(scopes(name, "b", limit))
+            try:
+                # Avoid straddling two fixed windows at the minute boundary.
+                if (await self.client.time())[0] % 60 >= 58:
+                    await asyncio.sleep(2)
+                wave = [Budget(estimate=10) for _ in range(12)]
+                results = await asyncio.gather(*(
+                    b.admit(self.client, name, "a", limit) for b in wave))
+                self.assertEqual(sum(results), 2)
+                self.assertEqual(await exhausted(self.client, "a", {name: limit}, 1), {name})
+                winner = wave[results.index(True)]
+                await winner.settle(self.client, 18)
+                self.assertTrue(await Budget(12).admit(self.client, name, "b", limit))
+                self.assertFalse(await Budget(1).admit(self.client, name, "b", limit))
+                for key in keys:
+                    self.assertTrue(0 < await self.client.pttl(key) <= 60_000)
+            finally:
+                await self.client.delete(*keys)
+
+    async def test_route_and_mapping_are_one_immutable_snapshot(self):
+        for idx, mapping in enumerate(({}, {"<A_1>": "synthetic"})):
+            args = self.owner, "model", f"ref-{idx}"
+            route = "nolim-001:" + "1" * 64 + ":" + "2" * 64
+            await self.store.save(*args, mapping, route=route)
+            with self.assertRaises(ResponsesStateError):
+                await self.store.save(*args, mapping, route=route.replace("001:", "002:"))
+            with self.assertRaises(ResponsesStateError):
+                await self.store.load(*args)
+            self.assertEqual(await self.store.load_with_route(*args), (mapping, route))
 
     async def measure(self, case, operation, samples=50):
         before = (await self.client.info("commandstats")).get("cmdstat_eval", {})

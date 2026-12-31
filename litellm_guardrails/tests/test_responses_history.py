@@ -84,6 +84,9 @@ async def complete(harness, text, response_id, output, *, previous=None, stream=
         data["previous_response_id"] = previous
     await guardrail.async_pre_call_hook(auth, None, data, "aresponses")
     captured = data["input"]
+    assert "metadata" not in data
+    if temporary:
+        assert data["litellm_metadata"]["pii_request_id"] in temporary
     result = response(response_id, output, arguments=arguments)
     if stream:
         field = "function_call_arguments" if arguments else "output_text"
@@ -106,6 +109,31 @@ async def complete(harness, text, response_id, output, *, previous=None, stream=
     assert data["store"] is False
     assert not temporary
     return captured, deltas, final
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["beta@example.test", "clean", None])
+async def test_mapping_id_never_uses_responses_client_metadata(harness, text):
+    guardrail, _store, temporary, auth = harness
+    data = {"model": "gpt-6-luna", "metadata": {"test": "retain", "pii_request_id": "fake"},
+            "litellm_metadata": {"pii_request_id": "fake-private"}}
+    if text is None:
+        await complete(harness, "alpha@example.test", "parent", "<EMAIL_ADDRESS_1>")
+        data["previous_response_id"] = "parent"
+    else:
+        data["input"] = text
+    await guardrail.async_pre_call_hook(auth, None, data, "responses")
+    assert data["metadata"] == {"test": "retain"}
+    internal = guardrail._get_response_request_id(data)
+    if text == "clean":
+        assert internal is None and not temporary
+        return
+    assert internal not in (None, "fake", "fake-private")
+    assert internal in temporary and data["litellm_metadata"]["pii_request_id"] == internal
+    reply = response("completed", "<EMAIL_ADDRESS_1>")
+    await guardrail.async_post_call_success_hook(data, auth, reply)
+    assert reply["output"][0]["content"][0]["text"] == (text or "alpha@example.test")
+    assert not temporary
 
 
 @pytest.mark.asyncio

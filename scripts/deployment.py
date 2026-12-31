@@ -27,6 +27,7 @@ import litellm_pool
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from presidio.model_contract import REMOVED_SETTINGS, reject_removed_settings
+from litellm_guardrails.nolim_config import valid_base as valid_nolim_base
 STACKS = {"litellm-presidio", "litellm-presidio-codex-lb"}
 NODE_ROLES = {"primary", "compute"}
 READ_ONLY_CONFIG = {(), ("--quiet",), ("--format", "json"), ("--services",), ("--images",)}
@@ -204,6 +205,15 @@ class Context:
             if self.extended and not self.remote:
                 self.files.append("docker-compose.production.primary.codex-lb.yml")
         self.environment = dict(os.environ, **self.values)
+        nolim = setting(self.env_file, "OPENAI_NOLIM_ENABLED", "false").lower()
+        if nolim not in ("true", "false"):
+            raise DeploymentError("OPENAI_NOLIM_ENABLED must be true or false")
+        if nolim == "true":
+            if self.node_role == "compute" or not valid_nolim_base(setting(self.env_file, "OPENAI_NOLIM_BASE_URL")):
+                raise DeploymentError("NOLIM requires LiteLLM and an HTTPS OPENAI_NOLIM_BASE_URL ending in /v1")
+            self.files.append("docker-compose.nolim.yml")
+        for name in ("OPENAI_NOLIM_ENABLED", "OPENAI_NOLIM_BASE_URL"):
+            self.environment.pop(name, None)
         self.environment.pop("CODEX_LB_RESTORE_ID", None)
         if self.remote:
             # A shell override must not silently change the inspected destination.
@@ -348,10 +358,11 @@ class Context:
             error = node_bundle.docker_error(exc, stage)
             raise DeploymentError(error.diagnostic(self.node_role)) from exc
 
-    def compose(self, *args, capture=False):
+    def compose(self, *args, capture=False, timeout=None):
         if self.node_role and capture and args[:1] == ("config",):
             return self._docker_query(self.command + list(args), "compose", env=self.environment, cwd=ROOT)
-        result = subprocess.run(self.command + list(args), env=self.environment, cwd=ROOT, text=True, capture_output=capture)
+        result = subprocess.run(self.command + list(args), env=self.environment, cwd=ROOT, text=True,
+                                capture_output=capture, timeout=timeout)
         if result.returncode:
             # Do not relay config output or environment values containing credentials.
             raise DeploymentError(f"Docker Compose завершился с кодом {result.returncode}")

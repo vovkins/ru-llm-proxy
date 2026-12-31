@@ -374,7 +374,7 @@ make test-final-leak-proxy
 make routing-smoke STACK=litellm-presidio
 ```
 
-Команда отправляет два запроса одним ключом и сравнивает
+Команда отправляет два запроса одним ключом в рамках одного диалога и сравнивает
 `x-litellm-model-id`. Подробности: [routing.md](routing.md).
 
 ## Метрики и защитные слои

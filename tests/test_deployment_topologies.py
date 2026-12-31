@@ -57,13 +57,179 @@ def test_inspected_origins(authority):
     deployment.check_remote_url(f"https://{authority}/v1", "http://proxy", "db,redis")
 
 
+@pytest.mark.parametrize("stack", ["litellm-presidio", "litellm-presidio-codex-lb"])
+@pytest.mark.parametrize("topology", ["functional", "production"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_nolim_only_on_litellm_from_env_file(tmp_path, monkeypatch, stack, topology, enabled):
+    path = tmp_path / ".env"
+    base = "https://provider.example/v1" if enabled else ""
+    options = f"OPENAI_NOLIM_ENABLED=true\nOPENAI_NOLIM_BASE_URL={base}\n" if enabled else ""
+    path.write_text("CODEX_LB_API_KEY=test\nCODEX_LB_POSTGRES_PASSWORD=test\n" + options)
+    monkeypatch.setenv("TOPOLOGY", topology)
+    monkeypatch.setenv("OPENAI_NOLIM_ENABLED", str(not enabled).lower())
+    monkeypatch.setenv("OPENAI_NOLIM_BASE_URL", "https://wrong.example/v1")
+    ctx = deployment.Context(env_file=str(path), stack=stack)
+    services = ctx.model["services"]
+    env = services["litellm"]["environment"]
+    assert env["OPENAI_NOLIM_ENABLED"] == str(enabled).lower()
+    assert env["OPENAI_NOLIM_BASE_URL"] == base
+    for name, service in services.items():
+        if name != "litellm":
+            assert not any(k.startswith("OPENAI_NOLIM_") for k in service.get("environment", {}))
+
+
+@pytest.mark.parametrize("enabled,base,role", [
+    ("maybe", "https://provider.example/v1", None),
+    ("true", "", None),
+    ("true", "http://provider.example/v1", None),
+    ("true", "https://provider.example/v1", "compute"),
+])
+def test_nolim_invalid_before_deployment(tmp_path, monkeypatch, enabled, base, role):
+    path = tmp_path / ".env"
+    path.write_text(f"OPENAI_NOLIM_ENABLED={enabled}\nOPENAI_NOLIM_BASE_URL={base}\n")
+    monkeypatch.setenv("TOPOLOGY", "production")
+    if role:
+        monkeypatch.setenv("NODE_ROLE", role)
+    with pytest.raises(deployment.DeploymentError, match="NOLIM"):
+        deployment.Context(env_file=str(path))
+
+
+@pytest.fixture
+def nolim_control(monkeypatch, tmp_path):
+    spec = importlib.util.spec_from_file_location("operator_nolim", ROOT / "scripts/nolim.py")
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "deployment", deployment)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    ctx = MagicMock(files=["docker-compose.nolim.yml"], counts={"litellm": 2}, start_timeout=30)
+    ctx.env_file = tmp_path / ".env"
+    ctx.env_file.write_text("OPENAI_NOLIM_ENABLED=true\n")
+    monkeypatch.setattr(deployment, "Context", lambda: ctx)
+    return module, ctx
+
+
+def test_nolim_operation_lock_and_protected_checkpoint(nolim_control):
+    admin, ctx = nolim_control
+    plan = admin.ROOT / "example.plan"
+    with admin.installation_lock():
+        for action in ("activate", "rollback", "rotate"):
+            with pytest.raises(deployment.DeploymentError, match="operation"):
+                admin.run(action)
+    ctx.compose.assert_not_called()
+    admin.save_plan(plan, {"phase": "waiting"})
+    assert stat.S_IMODE(plan.stat().st_mode) == 0o600
+    assert admin.read_plan(plan) == {"phase": "waiting"}
+    plan.chmod(0o644)
+    with pytest.raises(deployment.DeploymentError, match="Unsafe"):
+        admin.read_plan(plan)
+
+
+@pytest.fixture
+def nolim_pending():
+    return {"ready": True, "origin": "test", "claimed": ["model"], "slots": 2, "routes": 0,
+            "pending": ["model"], "catalog_models": 1, "legacy_only": [], "unavailable": [],
+            "advertised_methods": {"model": []}}
+
+
+def test_nolim_cutover_checks_both_replicas_and_saves_no_credentials(nolim_control, nolim_pending):
+    admin, ctx = nolim_control
+    state = nolim_pending
+    ctx.compose.side_effect = [json.dumps(s) for s in (state, dict(state, slots=1))]
+    with pytest.raises(deployment.DeploymentError, match="differs"):
+        admin.run("activate")
+    ctx.start.assert_not_called()
+    selection = admin.ROOT / "selection.json"
+    assert not selection.exists()
+    final = dict(state, routes=2, pending=[])
+    ctx.compose.side_effect = [json.dumps(s) for s in (state, state, final, final)]
+    admin.run("activate")
+    ctx.start.assert_called_once_with(force=True, only_litellm=True)
+    assert json.loads(selection.read_text()) == {"origin": "test", "claimed": ["model"]}
+    assert stat.S_IMODE(selection.stat().st_mode) == 0o644
+
+
+def test_nolim_activation_waits_for_long_sync_and_resumes(nolim_control, nolim_pending, monkeypatch, capsys):
+    admin, ctx = nolim_control
+    busy = {"ready": False, "sync_in_progress": True}
+    final = dict(nolim_pending, pending=[], routes=2)
+    clock = MagicMock()
+    clock.monotonic.return_value = 0
+
+    def advance(seconds):
+        clock.monotonic.return_value += seconds
+
+    clock.sleep.side_effect = advance
+    monkeypatch.setattr(admin, "time", clock)
+    ctx.start_timeout = 65
+
+    def probe(*args, **kwargs):
+        if not ctx.start.called:
+            return json.dumps(nolim_pending)
+        if clock.monotonic() < 70 and args[3] == "2":
+            return json.dumps(busy)
+        return json.dumps(final)
+
+    ctx.compose.side_effect = probe
+    with pytest.raises(deployment.DeploymentError, match="ingress closed"):
+        admin.run("activate")
+    assert clock.monotonic() == 65
+    assert "sync" in capsys.readouterr().out.lower()
+    path = admin.ROOT / "selection.json"
+    saved = path.stat().st_ino
+    admin.run("activate")
+    assert clock.monotonic() >= 70
+    assert path.stat().st_ino == saved
+    ctx.start.assert_called_once()
+
+
+def test_nolim_activation_does_not_retry_real_status_failure(nolim_control, nolim_pending):
+    admin, ctx = nolim_control
+    ctx.compose.side_effect = [json.dumps(nolim_pending)] * 2 + [deployment.DeploymentError("unreachable")]
+    with pytest.raises(deployment.DeploymentError, match="unreachable"):
+        admin.run("activate")
+    assert ctx.compose.call_count == 3
+    ctx.start.assert_called_once()
+
+
+def test_nolim_activation_limits_each_probe_to_remaining_budget(nolim_control, nolim_pending, monkeypatch):
+    admin, ctx = nolim_control
+    clock = MagicMock()
+    clock.monotonic.side_effect = [0, 0, 0, 23]
+    monkeypatch.setattr(admin, "time", clock)
+    ctx.compose.side_effect = [json.dumps(nolim_pending), admin.subprocess.TimeoutExpired("compose", 7)]
+    with pytest.raises(deployment.DeploymentError, match="timed out"):
+        admin.run("activate")
+    assert [call.kwargs["timeout"] for call in ctx.compose.call_args_list] == [30, 7]
+    ctx.start.assert_not_called()
+    assert not (admin.ROOT / "selection.json").exists()
+
+
+def test_nolim_rollback_failure_keeps_drain_and_allows_retry(nolim_control):
+    admin, ctx = nolim_control
+    ctx.compose.side_effect = [deployment.DeploymentError("busy"), '{"removed": 2}']
+    with pytest.raises(deployment.DeploymentError, match="busy"):
+        admin.run("rollback")
+    assert (admin.ROOT / "drain").is_file()
+    with pytest.raises(deployment.DeploymentError, match="rollback"):
+        admin.run("activate")
+    ctx.start.assert_not_called()
+    assert deployment.setting(ctx.env_file, "OPENAI_NOLIM_ENABLED") == "true"
+    admin.run("rollback")
+    assert not (admin.ROOT / "drain").exists()
+    assert deployment.setting(ctx.env_file, "OPENAI_NOLIM_ENABLED") == "false"
+    ctx.start.assert_called_once_with(force=True, only_litellm=True)
+
+
+@pytest.mark.parametrize("nolim", [False, True])
 @pytest.mark.parametrize("role", [None, "primary"])
 @pytest.mark.parametrize("url", ["https://pool.example.org/v1", "https://pool.example.org:2455/v1", "https://192.0.2.40:2455/v1"])
-def test_production_remote_uses_only_the_existing_api_key(tmp_path, monkeypatch, role, url):
+def test_production_remote_uses_only_the_existing_api_key(tmp_path, monkeypatch, role, url, nolim):
     path = tmp_path / ".env"
     path.write_text(f"CODEX_LB_MODE=remote\nCODEX_LB_BASE_URL={url}\n"
                     "HTTPS_PROXY=http://squid:3128\nCODEX_LB_API_KEY=fake-key\n"
                     "POSTGRES_PASSWORD=test\nUI_PASSWORD=test\nLITELLM_SALT_KEY=test\nLITELLM_MASTER_KEY=test\n")
+    if nolim:
+        path.write_text(path.read_text() + "OPENAI_NOLIM_ENABLED=true\nOPENAI_NOLIM_BASE_URL=https://provider.example/v1\n")
     monkeypatch.setenv("CODEX_LB_BASE_URL", "http://wrong")
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setenv("TOPOLOGY", "production")
@@ -80,6 +246,8 @@ def test_production_remote_uses_only_the_existing_api_key(tmp_path, monkeypatch,
     assert llm["scale"] == 2
     assert llm["environment"]["CODEX_LB_BASE_URL"] == url
     assert llm["environment"]["CODEX_LB_API_KEY"] == "fake-key"
+    assert llm["environment"]["OPENAI_NOLIM_ENABLED"] == str(nolim).lower()
+    assert any(m["target"] == "/app/nolim" and m["read_only"] for m in llm["volumes"]) == nolim
     assert llm["environment"]["https_proxy"] == "http://squid:3128"
     assert "codex-lb" not in llm.get("depends_on", {})
 
@@ -950,6 +1118,8 @@ def test_documentation_and_mock_gate_cover_context_contract():
     assert all(item["litellm_params"]["api_base"] == "http://mock-upstream:8080/v1" for item in config["model_list"])
     assert config["general_settings"]["database_url"] == "os.environ/DATABASE_URL"
     assert "deployment_affinity" in config["router_settings"]["optional_pre_call_checks"]
+    assert config["router_settings"]["model_group_affinity_config"] == {"glm-5.3-flash": []}
+    assert "litellm_guardrails.glm_affinity.guard" in config["litellm_settings"]["callbacks"]
     makefile = (ROOT / "Makefile").read_text()
     assert "$(NER_TEST) proxy" in makefile.split("test-ner-proxy:", 1)[1].split("test-ner-integration:", 1)[0]
     runner = (ROOT / "tests/e2e/ner_integration.py").read_text()

@@ -27,6 +27,7 @@ REDIS_PATTERNS = {
     "pii_mappings": "pii_mapping:*",
     "analysis_cache_entries": "pii_analysis_cache:v1:*",
     "deployment_affinity": "deployment_affinity:v1:*",
+    "glm_sessions": "ru:zai:session:v1:*",
 }
 REDIS_SCAN_SCRIPT = """
 local cursor = '0'
@@ -321,10 +322,50 @@ def run_protocol_case(
     }
 
 
+def routing_ttl_failures(snapshot):
+    failures = []
+    for name, limit in (("analysis_cache_entries", None), ("deployment_affinity", 86400),
+                        ("glm_sessions", 3600)):
+        data = snapshot[name]
+        if data["invalid_ttl_count"] or (limit and (data.get("max_ttl_ms") or 0) > limit * 1000):
+            failures.append(f"invalid_ttl_{name}")
+    return failures
+
+
+def check_glm_sessions(args: argparse.Namespace) -> None:
+    # One caller, two dialogues. Both may legitimately land on the same slot.
+    before = wait_for_no_mappings(args.compose_file)
+    for _ in range(2):
+        sid = uuid.uuid4().hex
+        route = None
+        for stream in (False, True):
+            marker = "statechat-glm@example.test"
+            payload = request_payload("chat", marker, model="glm-5.3", stream=stream)
+            payload["metadata"] = {"session_id": sid}
+            result = http_request(args.base_url, "/v1/chat/completions", token=args.master_key,
+                                  payload=payload)
+            if result.status != 200 or response_text(result, "chat", stream) != marker:
+                raise AssertionError("GLM mock response not restored")
+            current = result.headers.get("x-litellm-model-id")
+            if current not in ("glm-5-3-zai-coding-primary", "glm-5-3-zai-coding-secondary"):
+                raise AssertionError("unexpected GLM route")
+            if route and current != route:
+                raise AssertionError("GLM session changed route")
+            route = current
+    after = wait_for_no_mappings(args.compose_file)
+    if after["glm_sessions"]["count"] != before["glm_sessions"]["count"] + 2:
+        raise AssertionError("expected two independent GLM session pins")
+    if after["deployment_affinity"]["count"] != before["deployment_affinity"]["count"]:
+        raise AssertionError("GLM created a caller pin")
+    if routing_ttl_failures(after) or after["glm_sessions"]["max_ttl_ms"] < 3_500_000:
+        raise AssertionError("incorrect affinity lifetime")
+
+
 def preflight(args: argparse.Namespace) -> None:
     before = wait_for_no_mappings(args.compose_file)
     for service in ("load-mock-upstream-a", "load-mock-upstream-b"):
         reset_provider_capture(args.compose_file, service)
+    check_glm_sessions(args)
     cases: list[dict[str, Any]] = []
     for api in ("chat", "responses"):
         for stream in (False, True):
@@ -575,9 +616,7 @@ def validate(args: argparse.Namespace) -> None:
     final_redis = wait_for_no_mappings(args.compose_file)
     if final_redis["deployment_affinity"]["count"] < args.expected_users:
         failures.append("missing_deployment_affinity_entries")
-    for name in ("analysis_cache_entries", "deployment_affinity"):
-        if final_redis[name]["invalid_ttl_count"]:
-            failures.append(f"invalid_ttl_{name}")
+    failures.extend(routing_ttl_failures(final_redis))
 
     captures = {
         name: safe_provider_capture(provider_capture(args.compose_file, name))

@@ -3313,7 +3313,8 @@ class TestPreCallHook:
                 )
 
         assert result["input"] == "Мой телефон <PHONE_NUMBER_1>"
-        assert result["metadata"]["pii_request_id"]
+        assert "metadata" not in result
+        assert result["litellm_metadata"]["pii_request_id"] == save_mapping.call_args[0][0]
         assert save_mapping.call_args[0][1] == {
             "<PHONE_NUMBER_1>": "+79031234567",
         }
@@ -6729,6 +6730,23 @@ class TestPostCallHook:
 
         assert response.output[0].content[0].text == "Готово"
         guardrail._redis.delete.assert_awaited_once_with("pii_mapping:req-clean")
+
+    @pytest.mark.asyncio
+    async def test_image_restores_only_revised_prompt(self, guardrail):
+        from litellm.types.utils import ImageResponse
+
+        guardrail._redis.get.return_value = json.dumps({"<EMAIL_ADDRESS_1>": "test@example.org"})
+        response = ImageResponse(created=1, data=[{
+            "revised_prompt": "For <EMAIL_ADDRESS_1>", "url": "https://example.org/<EMAIL_ADDRESS_1>",
+        }, {"b64_json": "YWJj"}])
+        await guardrail.async_post_call_success_hook(
+            data={"metadata": {"pii_request_id": "req-image"}},
+            user_api_key_dict=MagicMock(), response=response,
+        )
+        assert response.data[0].revised_prompt == "For test@example.org"
+        assert response.data[0].url == "https://example.org/<EMAIL_ADDRESS_1>"
+        assert response.data[1].b64_json == "YWJj"
+        guardrail._redis.delete.assert_awaited_once_with("pii_mapping:req-image")
 
     @pytest.mark.asyncio
     async def test_unsupported_non_stream_response_still_cleans_mapping(

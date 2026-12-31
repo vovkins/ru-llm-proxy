@@ -83,7 +83,9 @@ def run(base="http://localhost:4000", key="sk-test-master"):
     # Check the mapping limit independently from NER cost using the existing
     # deterministic Analyzer fixture; a rejected request must never reach the model.
     with urllib.request.urlopen("http://mock-upstream:8080/capture", timeout=5) as result:
-        before = json.load(result)["provider_requests"]
+        capture = json.load(result)
+        assert not capture["responses_saw_internal_mapping_id"], "Internal mapping ID reached the provider"
+        before = capture["provider_requests"]
     large = "statechat" + "a" * (1024 * 1024) + "@example.test"
     for stream in (False, True):
         status, body = request(base, key, {

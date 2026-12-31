@@ -115,6 +115,10 @@ router_settings:
   routing_strategy: simple-shuffle
   optional_pre_call_checks:
     - deployment_affinity
+  # The project filter reserves GLM sessions before dispatch. No caller pin.
+  model_group_affinity_config:
+    glm-5.3-flash: []
+    glm-5.3: []
   deployment_affinity_ttl_seconds: 86400
   num_retries: 3
   timeout: 600
@@ -200,6 +204,7 @@ general_settings:
 litellm_settings:
   callbacks:
     - prometheus
+    - litellm_guardrails.glm_affinity.guard
     - litellm_guardrails.upstream_stream_adapter
   require_auth_for_metrics_endpoint: false
   drop_params: true

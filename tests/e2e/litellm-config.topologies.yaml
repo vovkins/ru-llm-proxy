@@ -1,4 +1,22 @@
 model_list:
+  - model_name: glm-5.3-flash
+    litellm_params:
+      model: openai/glm-5.3-flash
+      api_base: http://mock-upstream:8080/v1
+      api_key: os.environ/OPENAI_API_KEY
+      use_chat_completions_api: true
+    model_info:
+      id: glm-5-3-flash-zai-coding-primary
+      base_model: glm-5.3-flash
+  - model_name: glm-5.3-flash
+    litellm_params:
+      model: openai/glm-5.3-flash
+      api_base: http://mock-upstream:8080/v1
+      api_key: os.environ/OPENAI_API_KEY
+      use_chat_completions_api: true
+    model_info:
+      id: glm-5-3-flash-zai-coding-secondary
+      base_model: glm-5.3-flash
   - model_name: mock-chat
     litellm_params:
       model: openai/mock-chat
@@ -26,6 +44,8 @@ router_settings:
   routing_strategy: simple-shuffle
   optional_pre_call_checks:
     - deployment_affinity
+  model_group_affinity_config:
+    glm-5.3-flash: []
   deployment_affinity_ttl_seconds: 86400
   num_retries: 0
 
@@ -50,6 +70,7 @@ general_settings:
 litellm_settings:
   callbacks:
     - prometheus
+    - litellm_guardrails.glm_affinity.guard
     - litellm_guardrails.upstream_stream_adapter
   require_auth_for_metrics_endpoint: false
   drop_params: true

@@ -239,7 +239,9 @@ async def test_path_span_mask_roundtrip_with_provider(
     ):
         masked = await guardrail.async_pre_call_hook(MagicMock(), MagicMock(), data)
 
-    mapping_id = masked["metadata"]["pii_request_id"]
+    if api != "chat":
+        assert "pii_request_id" not in masked.get("metadata", {})
+    mapping_id = masked["metadata" if api == "chat" else "litellm_metadata"]["pii_request_id"]
     mapping = json.loads(store[f"pii_mapping:{mapping_id}"])
     placeholder = f"<{label}_1>"
     stored_values = mapping["values"] if isinstance(mapping.get("values"), dict) else mapping
@@ -895,7 +897,9 @@ async def _round_trip_through_litellm_parser(
     for key, value in expected_tool_options.items():
         assert masked[key] == value
     provider_value = "Зетта Групп" if dictionary else f"<{entity_type}_1>"
-    mapping_id = masked["metadata"]["pii_request_id"]
+    if api != "chat":
+        assert "pii_request_id" not in masked.get("metadata", {})
+    mapping_id = masked["metadata" if api == "chat" else "litellm_metadata"]["pii_request_id"]
     mapping = json.loads(store[f"pii_mapping:{mapping_id}"])
     if json_string:
         assert mapping == {'version': 3, 'values': {'<PERSON_1>': r'Ivan\nPetrov\"'},

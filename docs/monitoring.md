@@ -172,10 +172,26 @@ make monitor-smoke STACK=litellm-presidio
 | `litellm_total_tokens_metric_total` | Токены |
 | `litellm_callback_logging_failures_metric_total` | Ошибки наблюдаемости LiteLLM |
 
-`make routing-smoke` отправляет два запроса одним ключом и сравнивает
+`make routing-smoke` отправляет два запроса одним ключом с общим
+`X-Session-Id` и сравнивает
 `x-litellm-model-id`. Для постоянной синтетической проверки используйте отдельный
 пользовательский ключ. Рост ошибок по одному провайдеру модели может законно
 привести к выбору другого; `model_info.id` должны оставаться стабильными.
+У GLM отслеживайте обе группы [по отдельности](routing.md#проверка).
+Разные диалоги одного пользователя могут попадать на разные ключи.
+Проверяйте TTL завершённых привязок `ru:zai:session:v1:*` (до 3600 секунд)
+отдельно от `deployment_affinity:v1:*` других маршрутов (до 86400 секунд).
+
+При включённом NOLIM сверяйте `python3 scripts/nolim.py status` на primary:
+`slots`, `catalog_models`, `routes`, `ready` и `last_sync` (секунды,
+изменения и ошибки последнего цикла). `ru_nolim_selection_seconds`
+измеряет фильтрацию кандидатов, включая предварительное резервирование,
+а не полное время ответа. `ru_nolim_routing_total{event}` показывает допуски
+к отправке (`initial`, `retry`), исчерпание лимита (`quota`, `quota_race`),
+исключения (`exclude_key`, `exclude_model`) и ошибки (`invalid_policy`,
+`backoff_error`). Допуск не доказывает доставку. Метки не содержат слот,
+модель или идентификатор сессии. Ход [ротации](routing.md#массовая-замена-ключей-nolim)
+проверяйте по сводке команды и итоговому статусу каждой реплики.
 
 ### codex-lb
 

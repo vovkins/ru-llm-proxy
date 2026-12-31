@@ -252,6 +252,22 @@ class Gate:
     def redis(self, ctx, *args):
         return ctx.compose("exec", "-T", "redis", "redis-cli", "--raw", *args, capture=True).strip()
 
+    def check_glm_session(self, ctx, url, token, previous):
+        payload = {"model": "glm-5.3-flash", "metadata": {"session_id": "gate-dialogue"},
+                   "messages": [{"role": "user", "content": "ok"}]}
+        for _ in range(2):
+            status, body, headers = request(url, "/v1/chat/completions", payload, token, headers=True)
+            require_http_status(status, body, 200, "/v1/chat/completions")
+            route = headers.get("x-litellm-model-id")
+            assert route in ("glm-5-3-flash-zai-coding-primary", "glm-5-3-flash-zai-coding-secondary")
+            assert previous is None or previous == route, "GLM session changed during topology switch"
+            previous = route
+        pin, = self.redis(ctx, "KEYS", "ru:zai:session:v1:*").splitlines()
+        assert self.redis(ctx, "HGET", pin, "route") == previous
+        assert self.redis(ctx, "HGET", pin, "pending") == "0"
+        assert 3500 < int(self.redis(ctx, "TTL", pin)) <= 3600
+        return previous
+
     def verify_state(self, ctx, first=False):
         self.result["operation"] = "verify-state"
         if first:
@@ -519,6 +535,7 @@ class Gate:
             for stack in ("litellm-presidio", "litellm-presidio-codex-lb"):
                 token = None
                 affinity = None
+                glm_route = None
                 for topology, mode, count in (("functional", "mask", 1), ("production", "mask", 1),
                                               ("production", "mask", 2), ("production", "block", 2),
                                               ("functional", "block", 1)):
@@ -537,7 +554,7 @@ class Gate:
                     self.verify_state(ctx, first=token is None)
                     url = self.url(ctx, "nginx", 80)
                     if token is None:
-                        status, body = request(url, "/key/generate", {"models": ["mock-chat", "mock-responses"], "key_alias": "topology-gate"})
+                        status, body = request(url, "/key/generate", {"models": ["mock-chat", "mock-responses", "glm-5.3-flash"], "key_alias": "topology-gate"})
                         require_http_status(status, body, 200, "/key/generate")
                         token = json.loads(body)["key"]
                         status, body = request(url, "/key/generate", {"models": ["mock-chat", "mock-responses"], "key_alias": "topology-gate-other"})
@@ -548,7 +565,10 @@ class Gate:
                     current = headers.get("x-litellm-model-id")
                     assert current and (affinity is None or affinity == current), "Affinity changed after topology/policy switch"
                     affinity = current
-                    assert self.redis(ctx, "KEYS", "deployment_affinity:v1:*")
+                    caller_pins = self.redis(ctx, "KEYS", "deployment_affinity:v1:*").splitlines()
+                    assert caller_pins and all(0 < int(self.redis(ctx, "TTL", k)) <= 86400 for k in caller_pins)
+                    glm_route = self.check_glm_session(ctx, url, token, glm_route)
+                    assert set(self.redis(ctx, "KEYS", "deployment_affinity:v1:*").splitlines()) == set(caller_pins)
                     if ctx.extended and topology == "production" and mode == "mask" and count == 2:
                         check_replica_recovery(self, ctx, token)
                         ctx = self.resilience(ctx, token)

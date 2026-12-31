@@ -21,6 +21,7 @@ from stateful_checks import (
     http_request,
     provider_capture,
     redis_snapshot,
+    routing_ttl_failures,
     safe_provider_capture,
     wait_for_no_mappings,
     write_json,
@@ -800,9 +801,7 @@ def validate(args: argparse.Namespace) -> None:
         )
     )
     failures.extend(mapping_failures)
-    for name in ("analysis_cache_entries", "deployment_affinity"):
-        if final_redis[name]["invalid_ttl_count"]:
-            failures.append(f"invalid_ttl_{name}")
+    failures.extend(routing_ttl_failures(final_redis))
 
     captures = {
         name: safe_provider_capture(provider_capture(args.compose_file, name))

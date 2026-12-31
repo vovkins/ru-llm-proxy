@@ -8,9 +8,12 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize("filename", ("litellm-config.yaml", "litellm-config.codex-lb.yaml"))
 @pytest.mark.parametrize("model", ("glm-5.3-flash", "glm-5.3"))
-def test_glm_models_each_use_two_coding_plan_credentials(model):
-    config = yaml.safe_load((ROOT / "litellm-config.yaml").read_text(encoding="utf-8"))
+def test_glm_models_each_use_two_coding_plan_credentials(filename, model):
+    config = yaml.safe_load((ROOT / filename).read_text(encoding="utf-8"))
+    assert config["router_settings"]["model_group_affinity_config"][model] == []
+    assert config["litellm_settings"]["callbacks"].count("litellm_guardrails.glm_affinity.guard") == 1
     deployments = [item for item in config["model_list"] if item["model_name"] == model]
 
     assert len(deployments) == 2
